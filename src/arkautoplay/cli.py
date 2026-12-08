@@ -612,6 +612,8 @@ def settings_from(a):
                  stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
+    if getattr(a, "fast_drag", False):
+        s.fast_drag = True
     if getattr(a, "fixed_lead", False):
         s.auto_lead = False
     if a.no_auto_side:
@@ -875,6 +877,7 @@ def main(argv=None):
     p.add_argument("--ui", type=float, default=90)
     p.add_argument("--lead", type=int, default=6, help="提前几帧暂停（开头的值；之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
     p.add_argument("--fixed-lead", action="store_true", help="提前量固定用 --lead，不自动调")
+    p.add_argument("--fast-drag", action="store_true", help="快速拖卡：按住卡后光标直接跳到目标格，停 0.22 秒就松手（没在真机上验证）")
     p.add_argument("--offset", type=int, default=0, help="时钟帧 = 轴帧 + 轴文件偏移 + 这个数")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)

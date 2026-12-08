@@ -68,6 +68,13 @@ class InputBackend:
             self.move(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
             time.sleep(ms / 1000.0 / steps)
 
+    def jump(self, points, gap_ms=16):
+        """按住时光标直接跳过这几个点（绝对坐标，一下一个点），每两下之间隔 gap_ms（至少一个渲染帧）。快速拖卡用。"""
+        for i, p in enumerate(points):
+            if i:
+                time.sleep(gap_ms / 1000.0)
+            self.move(*p)
+
 
 class NullInput(InputBackend):
     """不发任何输入，只记下来。传 fake_clock 时，按空格会切换模拟时钟的暂停（离线演练暂停步进的逻辑）。"""
@@ -124,6 +131,9 @@ class NullInput(InputBackend):
 
     def drag_to(self, a, b, ms=300, steps=20):
         self._rec("drag", (round(a[0]), round(a[1])), "->", (round(b[0]), round(b[1])))
+
+    def jump(self, points, gap_ms=16):
+        self._rec("jump", *[(round(p[0]), round(p[1])) for p in points])
 
 
 class PcInput(InputBackend):

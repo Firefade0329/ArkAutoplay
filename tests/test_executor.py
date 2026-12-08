@@ -181,6 +181,55 @@ class AutoLead(unittest.TestCase):
         self.assertLess(g[1]["steps_taken"], g[0]["steps_taken"])
 
 
+class FastDrag(unittest.TestCase):
+    """快速拖卡（参考 AI 打图录像：按卡后光标一两帧就到目标格，停约 0.2 秒松手，2–3 帧划完朝向）。"""
+    AX = "卡栏: 伊内丝 望\n40 部署 伊内丝 D5 右\n60 部署 望 E3 上\n"
+
+    def test_default_is_normal_drag(self):
+        self.assertFalse(Settings().fast_drag)
+        rep, inp, _, _ = run(self.AX)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertFalse(any(r[0] == "jump" for r in inp.records))
+        self.assertFalse(any(s["fast"] for g in rep["groups"] for s in g["steps"]))
+
+    def test_jumps_instead_of_dragging(self):
+        rep, inp, _, _ = run(self.AX, fast_drag=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        kinds = [r[0] for r in inp.records if r[0] in ("down", "up", "drag", "jump")]
+        # 每次部署：按卡 → 跳（提一下、目标格）→ 松手；再划朝向：按下 → 划 → 松手
+        self.assertEqual(kinds, ["down", "jump", "up", "down", "drag", "up"] * 2)
+        jumps = [r for r in inp.records if r[0] == "jump"]
+        self.assertTrue(all(len(r) == 3 for r in jumps))                    # 两个点
+        steps = [s for g in rep["groups"] for s in g["steps"]]
+        self.assertTrue(all(s["fast"] for s in steps))
+        self.assertIn("快速拖卡", steps[0]["side"]["how"])
+
+    def test_first_deploy_calibrates_then_fast(self):
+        """有截图、开着自动标定、还没有标定好的侧视：第一次照常提卡、截图标定（没过也算试过），之后都走快速。"""
+        from unittest import mock
+        from arkautoplay import camera as CAM
+        ax = make_axis("卡栏: 伊内丝 望\n40 部署 伊内丝 D5\n60 部署 望 E3\n")
+        ck = FakeClock(paused=True, start_frame=40)
+        inp = NullInput(ck)
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**{**FAST, "fast_drag": True}), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        ex.grab = object()                                                   # 当作有截图
+        ex._cur = ex._target = 40
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        pr = CAM.Projector(ex.stage, 1920, 1080, CAM.side_pose_guesses(ex.stage, 1920, 1080)[0])
+        side = mock.Mock(return_value=(pr, {"how": "默认侧视模型", "fail": "测试：没认出绿格"}))
+        with mock.patch.object(ex, "_shot", return_value=img), \
+                mock.patch.object(ex, "_find_card", return_value=(0, 100.0, "记账")), \
+                mock.patch.object(ex, "_side", side):
+            r1, r2 = {}, {}
+            ex._deploy(ax.steps[0], r1)
+            ex._deploy(ax.steps[1], r2)
+        self.assertEqual((r1["fast"], r2["fast"]), (False, True))
+        self.assertEqual(side.call_count, 1)
+        kinds = [r[0] for r in inp.records if r[0] in ("down", "up", "drag", "jump")]
+        self.assertEqual(kinds, ["down", "drag", "drag", "up", "down", "jump", "up"])
+
+
 class AuditRuntime(unittest.TestCase):
     """2026-12-08 外部审计报的执行问题（A3、A4、A5、B2）。"""
 

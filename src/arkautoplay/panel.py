@@ -60,6 +60,7 @@ class Panel:
         self.v_auto_lead = tk.BooleanVar(value=cfg.get("auto_lead", True))
         self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
         self.v_shots = tk.BooleanVar(value=cfg.get("save_shots", False))
+        self.v_fast = tk.BooleanVar(value=cfg.get("fast_drag", False))
         self.v_from = tk.StringVar(value="1")
         sel = cfg.get("select")
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
@@ -99,6 +100,7 @@ class Panel:
         ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 8))
         ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left")
         ttk.Checkbutton(r, text="存排查截图", variable=self.v_shots).pack(side="left", padx=(8, 0))
+        ttk.Checkbutton(r, text="快速拖卡", variable=self.v_fast).pack(side="left", padx=(8, 0))
 
         r = ttk.Frame(f)
         r.grid(row=9, column=0, columnspan=4, sticky="w", pady=2)
@@ -150,7 +152,7 @@ class Panel:
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_start": self._num(self.v_lead, 6), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
-             "save_shots": bool(self.v_shots.get()),
+             "save_shots": bool(self.v_shots.get()), "fast_drag": bool(self.v_fast.get()),
              "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode()}
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -358,7 +360,7 @@ class Panel:
         s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 6), frame_offset=self._num(self.v_offset, 0),
                      auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
-                     save_shots=bool(self.v_shots.get()),
+                     save_shots=bool(self.v_shots.get()), fast_drag=bool(self.v_fast.get()),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
                      stop_key=self.stop_key, server=self._server(),
                      menu_check=self._menu_mode())

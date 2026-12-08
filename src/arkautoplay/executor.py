@@ -154,6 +154,14 @@ class Settings:
     swipe_ms: int = 150
     swipe_px: float = 260.0         # 朝向手势沿屏幕轴线划多少像素（摇杆半径 213、过 106.5 才算选上，见 direction_swipe）
     after_deploy_ms: int = 450      # 部署完等镜头转回普通视角
+    fast_drag: bool = False         # 快速拖卡（参考 AI 打图录像，没在真机上验证）：按住卡后光标两下跳到目标格，
+    #                                 停 fast_hold_ms 等镜头转成侧视就松手；侧视用已接受的位姿（还没有时这一次照常提卡、截图标定）
+    fast_jump_gap_ms: int = 16      # 两下跳之间隔多久（至少一个渲染帧）
+    fast_hold_ms: int = 220         # 跳到目标格后停多久再松手（参考录像约 0.2 秒）
+    fast_swipe_wait_ms: int = 150   # 松手后等朝向选择出现（参考录像约 0.18 秒后开始划）
+    fast_swipe_ms: int = 45         # 朝向划多久（参考录像 2–3 帧）
+    fast_swipe_steps: int = 3
+    fast_after_deploy_ms: int = 250 # 部署完等镜头转回普通视角
     select_wait_ms: int = 300       # 点选单位后等面板出来
     action_gap_ms: int = 200
     card_threshold: float = 0.6
@@ -206,6 +214,7 @@ class Executor:
         self.lead = self.s.lead                             # 现在用的提前量（auto_lead 时按实测调）
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
         self._pressed_pause = False
+        self._fast_ready = False                            # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
         self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：只记日志
         self._src0 = None                                   # 开始时的时钟来源：中途从印章条退回费用条就停
@@ -782,23 +791,45 @@ class Executor:
             raise StepError(f"卡栏上找不到 {self._name(st.card)}（召唤物用完、主人还没上场，或者“卡栏:”写得不对）")
         a = hud.card_center(slot, cw)
         lift = (a[0], a[1] - self.s.lift_px * hud.s)
-        self.inp.move(*a)
-        self._sleep(30)
-        self.inp.down(*a)
-        rec["drag_phase"] = "holding_card"
-        self.inp.drag_to(a, lift, ms=80, steps=6)
-        self._sleep(self.s.hold_wait_ms)
-        pr, side = self._side(st.card)
-        b = pr.tile(st.col, st.row)
-        if not all(map(math.isfinite, b)) or not (0 <= b[0] < w and 0 <= b[1] < h):
-            self.inp.up(*lift)
-            rec["drag_phase"] = "cancelled"
-            raise StepError(f"格子 ({st.col},{st.row}) 投到了画面外 {b}")
-        self.inp.drag_to(lift, b, ms=self.s.drag_ms, steps=20)
-        rec["drag_phase"] = "at_target"
-        self._sleep(60)
-        self.inp.up(*b)
-        rec["drag_phase"] = "released"
+        fast = self.s.fast_drag and (self.side_accepted or self._fast_ready or not (self.s.auto_side and self.grab is not None))
+        if fast:                                              # 快速拖卡：侧视位姿先定好，按下后两下跳到目标格
+            ref = self.side_pose or CAM.side_pose_guesses(self.stage, w, h)[0]
+            pr = CAM.Projector(self.stage, w, h, ref)
+            side = {"how": "快速拖卡，" + ("已接受的侧视位姿" if self.side_accepted else "默认侧视模型")}
+            b = pr.tile(st.col, st.row)
+            if not all(map(math.isfinite, b)) or not (0 <= b[0] < w and 0 <= b[1] < h):
+                raise StepError(f"格子 ({st.col},{st.row}) 投到了画面外 {b}（还没按卡）")
+            self.inp.move(*a)
+            self._sleep(30)
+            self.inp.down(*a)
+            rec["drag_phase"] = "holding_card"
+            self.inp.jump([lift, b], gap_ms=self.s.fast_jump_gap_ms)
+            rec["drag_phase"] = "at_target"
+            self._sleep(self.s.fast_hold_ms)
+            self.inp.up(*b)
+            rec["drag_phase"] = "released"
+        else:
+            if self.s.fast_drag:
+                self.log("  快速拖卡：还没有标定好的侧视位姿，这一次照常提卡、截图标定")
+            self.inp.move(*a)
+            self._sleep(30)
+            self.inp.down(*a)
+            rec["drag_phase"] = "holding_card"
+            self.inp.drag_to(a, lift, ms=80, steps=6)
+            self._sleep(self.s.hold_wait_ms)
+            pr, side = self._side(st.card)
+            if self.s.fast_drag and (side.get("how") == "绿格自动标定" or "fail" in side):
+                self._fast_ready = True                       # 标定试过一次（没过就用默认侧视模型），之后都走快速
+            b = pr.tile(st.col, st.row)
+            if not all(map(math.isfinite, b)) or not (0 <= b[0] < w and 0 <= b[1] < h):
+                self.inp.up(*lift)
+                rec["drag_phase"] = "cancelled"
+                raise StepError(f"格子 ({st.col},{st.row}) 投到了画面外 {b}")
+            self.inp.drag_to(lift, b, ms=self.s.drag_ms, steps=20)
+            rec["drag_phase"] = "at_target"
+            self._sleep(60)
+            self.inp.up(*b)
+            rec["drag_phase"] = "released"
         e = None
         if st.direction and self.names is not None and self.names.needs_direction(st.card) is False:
             rec["direction_skipped"] = "这种卡游戏直接朝左、不让选朝向（客户端数据），不划"
@@ -808,18 +839,21 @@ class Executor:
             if math.hypot(e[0] - b[0], e[1] - b[1]) < SWIPE_MIN_PX:               # 划之前就停：摇杆要过 106.5 像素才认
                 raise StepError(f"朝{st.direction}的手势被画面边缘截得太短（{math.hypot(e[0] - b[0], e[1] - b[1]):.0f} 像素），没划。"
                                 "卡已经放下、游戏多半停在选朝向，请手动选朝向，再从下一组接着跑")
-            self._sleep(self.s.swipe_wait_ms)
+            self._sleep(self.s.fast_swipe_wait_ms if self.s.fast_drag else self.s.swipe_wait_ms)
             self._gate("划朝向", paused_at=self._cur)
             if self.s.save_shots:                                # 真机排查：划之前的画面，标上按下点和终点
                 img = self._shot()
                 if img is not None:
                     self._save(mark_swipe(img, b, e), f"swipe_{st.line}")
-            self.inp.drag(b, e, ms=self.s.swipe_ms, steps=8)
+            if self.s.fast_drag:
+                self.inp.drag(b, e, ms=self.s.fast_swipe_ms, steps=self.s.fast_swipe_steps)
+            else:
+                self.inp.drag(b, e, ms=self.s.swipe_ms, steps=8)
         self.bar.deploy(st.card, (st.col, st.row), line=st.line, frame=self._cur)   # 只是记账：有没有真的放下没法确认
         if (st.col, st.row) in self.bar.on_tile:              # 书刀、字卡放下后自己离场，不算占格
             self.occupied.add((st.col, st.row))
-        self._sleep(self.s.after_deploy_ms)
-        rec.update(card_slot=slot, card_how=how, card_width=None if cw is None else round(float(cw), 1),
+        self._sleep(self.s.fast_after_deploy_ms if self.s.fast_drag else self.s.after_deploy_ms)
+        rec.update(fast=fast, card_slot=slot, card_how=how, card_width=None if cw is None else round(float(cw), 1),
                    card_at=[round(a[0]), round(a[1])], drop_at=[round(b[0]), round(b[1])],
                    swipe_to=None if e is None else [round(e[0]), round(e[1])], side=side)
 
