@@ -1,0 +1,239 @@
+"""轴文件：时间写法（第 10 秒 31 帧）、格子写法（D5）、文本 / CSV / 引擎 JSON 三种输入、转回文本。"""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from arkautoplay import axis as AX  # noqa: E402
+from arkautoplay.names import Names  # noqa: E402
+from arkautoplay.paths import DATA  # noqa: E402
+
+
+class TimeTile(unittest.TestCase):
+    def test_tenth_second_has_31_frames(self):
+        self.assertEqual(AX.parse_time("9秒29帧", None), 299)
+        self.assertEqual(AX.parse_time("10秒0帧", None), 300)
+        self.assertEqual(AX.parse_time("10秒30帧", None), 330)
+        self.assertEqual(AX.parse_time("11秒0帧", None), 331)
+        self.assertEqual(AX.parse_time("14s18", None), 439)
+        self.assertEqual(AX.fmt_time(439).replace(" ", ""), "14秒18帧")
+
+    def test_forms(self):
+        self.assertEqual(AX.parse_time("439", None), 439)
+        self.assertEqual(AX.parse_time("439帧", None), 439)
+        self.assertEqual(AX.parse_time("f439", None), 439)
+        self.assertEqual(AX.parse_time("00:14:18", None), 439)
+        self.assertEqual(AX.parse_time("01:00:00", None), AX.parse_time("60秒0帧", None))
+        self.assertEqual(AX.parse_time("同帧", 500), 500)
+        self.assertEqual(AX.parse_time("+15", 500), 515)
+        self.assertEqual(AX.parse_time("+2秒", 500), 560)
+        with self.assertRaises(AX.AxisError):
+            AX.parse_time("同帧", None)
+        with self.assertRaises(AX.AxisError):
+            AX.parse_time("十秒", None)
+
+    def test_tiles(self):
+        self.assertEqual(AX.parse_tile("4,3"), (4, 3))
+        self.assertEqual(AX.parse_tile("(4，3)"), (4, 3))
+        self.assertEqual(AX.parse_tile("D5"), (4, 3))
+        self.assertEqual(AX.parse_tile("d5"), (4, 3))
+        self.assertEqual(AX.parse_tile("G3"), (2, 6))
+        self.assertIsNone(AX.parse_tile("伊内丝"))
+
+    def test_grid_mods(self):
+        self.assertEqual(AX.parse_tile("3,4", ["行列"]), (4, 3))
+        self.assertEqual(AX.parse_tile("5,4", ["从1"]), (4, 3))
+        self.assertEqual(AX.parse_tile("4,4", ["从上数"], 8), (4, 3))
+        self.assertEqual(AX.parse_tile("E4", ["字母是列"]), (4, 3))
+        self.assertEqual(AX.parse_tile("E5", ["字母是列", "从上数"], 8), (4, 3))
+        self.assertEqual(AX.parse_tile("E5", ["从上数"], 8), (4, 3))       # 字母 E = 从上数第 5 行 = 行 3
+
+
+class AuditFixes(unittest.TestCase):
+    """2026-12-08 外部审计报的解析问题。"""
+
+    def setUp(self):
+        self.names = Names.default()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, text, suffix=".txt", enc="utf-8"):
+        p = self.d / f"t{suffix}"
+        p.write_bytes(text.encode(enc))
+        return AX.load(p, self.names)
+
+    def test_time_modes(self):
+        self.assertEqual(AX.parse_time("14:18", None, ["纯30帧"]), 438)
+        self.assertEqual(AX.parse_time("14:19", None, ["帧从1"]), 439)
+        self.assertEqual(AX.parse_time("1分05秒12帧", None), AX.parse_time("65秒12帧", None))
+        self.assertEqual(AX.parse_time("10秒30帧", None), 330)
+        with self.assertRaises(AX.AxisError):
+            AX.parse_time("9秒45帧", None)                       # 秒内帧超范围
+        with self.assertRaises(AX.AxisError):
+            AX.parse_time("10秒30帧", None, ["纯30帧"])
+        with self.assertRaises(AX.AxisError) as cm:
+            AX.parse_time("20:18:00", None)                      # 超过 15 分钟
+        self.assertIn("Excel", str(cm.exception))
+        with self.assertRaises(AX.AxisError) as cm:              # 帧全是 00：Excel 改成了时:分:秒
+            self.load("卡栏,伊内丝\n时间,动作,干员,位置,朝向\n6:18:00,部署,伊内丝,D5,右\n9:20:00,技能,,D5,\n14:18:00,技能,,D5,\n", ".csv")
+        self.assertIn("Excel", str(cm.exception))
+        ax = self.load("时间写法: 纯30帧\n卡栏: 伊内丝\n14:18 部署 伊内丝 D5 右\n")
+        self.assertEqual(ax.steps[0].frame, 438)
+
+    def test_settings_order_and_values(self):
+        with self.assertRaises(AX.AxisError):
+            self.load("卡栏: 伊内丝\n10 部署 伊内丝 D5 右\n格子写法: 从上数\n")
+        with self.assertRaises(AX.AxisError):
+            self.load("偏移: 1.0\n")
+        ax = self.load("卡栏: 伊内丝，望、酒神,真言\n")
+        self.assertEqual(len(ax.bar), 4)
+
+    def test_csv_min_sec_frame_columns(self):
+        ax = self.load("卡栏,伊内丝\n分,秒,帧,动作,干员,位置,朝向\n0,14,18,部署,伊内丝,D5,右\n", ".csv")
+        self.assertEqual(ax.steps[0].frame, 439)
+        with self.assertRaises(AX.AxisError) as cm:
+            self.load("卡栏,伊内丝\n时间,帧,动作,干员,位置\n439,500,部署,伊内丝,D5\n", ".csv")
+        self.assertIn("同一种意思", str(cm.exception))
+        with self.assertRaises(AX.AxisError):
+            self.load("卡栏,伊内丝\n时间,动作,干员,位置,说明,备注\n439,部署,伊内丝,D5,a,b\n", ".csv")
+
+    def test_engine_conditions_block_check(self):
+        from arkautoplay.cli import check_axis, load_stage
+        ops = {"ops": [{"frame": 6, "op": "spawn", "card": "char_4087_ines", "row": 3, "col": 4, "direction": 1},
+                       {"frame": 290, "op": "skill", "row": 3, "col": 4, "when": {"cost": 14}},
+                       {"frame": 300, "op": "skill", "row": 3, "col": 4, "delay": 5}]}
+        p = self.d / "e.json"
+        p.write_text(json.dumps(ops), encoding="utf-8")
+        ax = AX.load(p, self.names)
+        self.assertIn(AX.TODO_MARK, ax.steps[1].note)
+        self.assertIn(AX.TODO_MARK, ax.steps[2].note)
+        ax.bar = ["char_4087_ines"]
+        errs, _ = check_axis(ax, load_stage(ax.level_id), self.names)
+        self.assertEqual(sum(AX.TODO_MARK in e for e in errs), 2)
+
+    def test_direction_by_client_data(self):
+        from arkautoplay.cli import check_axis, load_stage
+        self.assertIs(self.names.needs_direction("char_4087_ines"), True)
+        for cid in ("token_10064_wang_stone1", "token_10066_closur_ourbase", "trap_286_tjgsd", "trap_289_zicai",
+                    "trap_291_zibin", "trap_290_zishi", "trap_292_zishan"):
+            self.assertIs(self.names.needs_direction(cid), False, cid)
+        self.assertIs(self.names.needs_direction("char_9999_nobody"), True)         # 表外干员也要选朝向
+        self.assertIsNone(self.names.needs_direction("token_9999_nobody"))          # 表外召唤物不知道
+        ax = self.load("卡栏: 望 伊内丝\n召唤: 棋子=望:9\n10 部署 望 E3 上\n20 部署 棋子 E5 上\n30 部署 棋子 E6\n40 部署 伊内丝 D5\n")
+        errs, warns = check_axis(ax, load_stage(ax.level_id), self.names)
+        self.assertTrue(any("棋子" in w and "直接朝左" in w for w in warns), warns)      # 写了也会忽略
+        self.assertTrue(any("伊内丝" in e and "要选朝向" in e for e in errs), errs)     # 干员没写朝向 = 问题
+
+    def test_convert_drops_impossible_directions(self):
+        from arkautoplay import cli
+        ops = {"ops": [{"frame": 6, "op": "spawn", "card": "char_2027_wang", "row": 2, "col": 4, "direction": 0},
+                       {"frame": 20, "op": "spawn", "card": "token_10064_wang_stone1", "row": 4, "col": 4, "direction": 2},
+                       {"frame": 30, "op": "spawn", "card": "trap_286_tjgsd", "row": 1, "col": 1, "direction": 1}]}
+        p = self.d / "e.json"
+        p.write_text(json.dumps(ops), encoding="utf-8")
+        out = self.d / "e.txt"
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli.main(["convert", str(p), "-o", str(out)])
+        self.assertIn("棋子 1 处", buf.getvalue())
+        ax = AX.load(out, self.names)
+        self.assertEqual([s.direction for s in ax.steps], ["up", None, None])
+
+
+class GridGuess(unittest.TestCase):
+    def test_recovers_scrambled_convention(self):
+        """把一条真轴的格子改写成“字母是列、行从上数”，grid-guess 应该认出来。"""
+        import contextlib
+        import io
+        from arkautoplay import cli
+        names = Names.default()
+        src = Path(__file__).resolve().parents[1] / "examples" / "six_7012.txt"
+        if not src.exists():
+            self.skipTest("没有 examples/six_7012.txt")
+        ax = AX.load(src, names)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.csv"
+            lines = ["关卡," + ax.level_id, "卡栏," + " ".join(names.display(c) for c in ax.bar),
+                     "召唤," + " ".join(f"{names.display(t)}={names.display(v['owner']) if v['owner'] else '关卡'}:{v['stock']}" for t, v in ax.tokens.items()),
+                     "帧,操作,干员,格,朝向"]
+            for s in ax.steps:
+                tile = f"{chr(ord('A') + s.col)}{8 - s.row}"
+                lines.append(f"{s.frame},{ {'deploy': '部署', 'skill': '技能', 'retreat': '撤退'}[s.op]},{names.display(s.card) if s.card else ''},{tile},{AX.DIR_CN.get(s.direction, '')}")
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.main(["grid-guess", str(p)])
+        out = buf.getvalue()
+        self.assertIn("建议在轴文件里写：格子写法: 从上数 字母是列", out, out)
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.names = Names.default()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_examples_agree(self):
+        a = AX.load(DATA / "examples" / "mini.txt", self.names)
+        b = AX.load(DATA / "examples" / "mini.csv", self.names)
+        key = lambda ax: [(s.frame, s.op, s.col, s.row, s.card, s.direction) for s in ax.steps]  # noqa: E731
+        self.assertEqual(key(a), key(b))
+        self.assertEqual(a.bar, b.bar)
+        self.assertEqual(a.steps[2].frame, 439)
+        self.assertEqual(a.steps[3].frame, 439)                       # 同帧
+        self.assertEqual(a.steps[3].card, "token_10066_closur_ourbase")
+        self.assertEqual(a.tokens["token_10066_closur_ourbase"]["owner"], "char_4228_closur")
+        self.assertEqual([len(ss) for _, ss in a.groups()], [1, 1, 2, 1])
+
+    def test_csv_split_columns_gbk(self):
+        text = "关卡,level_crisis_v2_05-01\n卡栏,伊内丝 望\n召唤,书刀=关卡:4\n分,秒,帧内,操作,单位,列,行,方向\n0,0,6,部署,伊内丝,4,3,右\n0,14,18,开技能,,4,3,\n,,,撤退,,4,3,\n"
+        p = self.d / "t.csv"
+        p.write_bytes(text.encode("gbk"))
+        ax = AX.load(p, self.names)
+        self.assertEqual([(s.frame, s.op) for s in ax.steps], [(6, "deploy"), (439, "skill"), (439, "retreat")])
+        self.assertEqual(ax.steps[0].direction, "right")
+        self.assertEqual(ax.tokens["trap_286_tjgsd"], {"owner": "", "stock": 4})
+
+    def test_errors_name_the_line(self):
+        p = self.d / "bad.txt"
+        p.write_text("卡栏: 伊内丝\n100 部署 伊内丝 4,3 右\n90 技能 4,3\n", encoding="utf-8")
+        with self.assertRaises(AX.AxisError) as cm:
+            AX.load(p, self.names)
+        self.assertIn("第 3 行", str(cm.exception))
+        self.assertIn("时间倒退", str(cm.exception))
+
+    def test_engine_json_roundtrip(self):
+        ops = {"ops": [{"frame": 6, "op": "spawn", "card": "char_4087_ines", "row": 3, "col": 4, "direction": 1, "id": "a"},
+                       {"frame": 439, "op": "spawn", "card": "char_4228_closur", "row": 3, "col": 3, "direction": 0, "id": "b"},
+                       {"frame": 439, "op": "spawn", "card": "token_10066_closur_ourbase", "row": 6, "col": 2, "id": "c", "after_prev": True},
+                       {"frame": 290, "op": "skill", "row": 3, "col": 4, "id": "d", "retry": 120},
+                       {"frame": 632, "op": "withdraw", "row": 6, "col": 2, "id": "e"}]}
+        p = self.d / "e.json"
+        p.write_text(json.dumps(ops), encoding="utf-8")
+        ax = AX.load(p, self.names)
+        self.assertEqual([s.frame for s in ax.steps], [6, 290, 439, 439, 632])
+        self.assertEqual(ax.steps[2].card, "char_4228_closur")       # 同帧保持原顺序
+        self.assertIn(AX.TODO_MARK, ax.steps[1].note)
+        self.assertNotIn(AX.TODO_MARK, ax.steps[0].note)
+        ax.bar = ["char_4087_ines", "char_4228_closur"]
+        ax.tokens = {"token_10066_closur_ourbase": {"owner": "char_4228_closur", "stock": 1}}
+        t = self.d / "e.txt"
+        t.write_text(AX.dump_text(ax, self.names), encoding="utf-8")
+        back = AX.load(t, self.names)
+        key = lambda a: [(s.frame, s.op, s.col, s.row, s.card, s.direction) for s in a.steps]  # noqa: E731
+        self.assertEqual(key(back), key(ax))
+        self.assertEqual(back.tokens, ax.tokens)
+
+
+if __name__ == "__main__":
+    unittest.main()

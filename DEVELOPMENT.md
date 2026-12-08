@@ -1,0 +1,127 @@
+# 开发说明
+
+给接手改代码的人。用法看 README.md，轴格式看 docs/轴格式说明.md。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `src/arkautoplay/` | 本产品的代码 |
+| `src/arkautoplay/data/` | 内置数据：`names.json`（卡名 ↔ id、部署位置）、`stages/`（关卡几何）、`examples/`（写法示例） |
+| `ark-dimo-costruler/` | 队友的印章费用尺完整源码（队友授权随意使用和修改；模块清单和队友 exe 里恢复出的一致，只多 `__main__.py`）。**原样保留，不在这里改**；要改的地方在本产品里包一层。真要改它，照它自己的 `AGENTS.md`：`core/` 里不引入 Windows API / ADB / Qt，算法改动补单元测试，核心测试只用标准库（加可选 PyYAML）能跑 |
+| `tests/` | 单元测试（标准库 unittest）；`test_safety.py` 是第二轮审计的回归测试 |
+| `audits/` | 外部审计的原文和逐条裁定（不随包发） |
+| `examples/` | 仓库里的真轴（不随包发） |
+| `scripts/build_exe.py` | 打包 |
+| `scripts/gen_direction_table.py` | 从研究项目的预制体重新生成“哪些卡要选朝向”表（客户端更新后跑一次，加卡时也跑；要有研究项目从客户端解出的预制体目录，路径作参数给） |
+| `recovered/` | 早先从队友 exe 里还原的字节码，只作对照，不进 git |
+| `ref/` | 参考仓库（帧操小助手，GPL-3.0），只读、不运行，不进 git；**不要把它的代码复制进本产品**（本产品要发给队友，GPL 代码会带上 GPL 义务） |
+| `work/` | 源码运行时的输出（日志、截图、标定），不进 git；打包后是 exe 旁边的 `ArkAutoplay_work/` |
+
+## 模块
+
+| 模块 | 做什么 |
+|---|---|
+| `axis.py` | 读轴（文本 / CSV / 引擎 JSON）、时间和格子写法、`格子写法:` 换算、转回文本 |
+| `names.py` | 卡名、别名、部署位置；召唤物 → 主人（转换器草稿用） |
+| `bar.py` | 卡栏记账（模板认不到时的后备） |
+| `hud.py` | 战斗界面元素位置（暂停键、费用条、卡栏） |
+| `camera.py` | 透视相机、格子 → 屏幕投影、普通视角和侧视的位姿、拟合 |
+| `vision.py` | 截图识别：绿格、卡宽、卡片模板、暂停图标、费用条 |
+| `sidecal.py` | 拖卡时用绿格自动标定侧视（ICP + Nelder-Mead），以及手工点对标定 |
+| `clock.py` | 时钟：`SealClock`（在本进程跑队友的 RulerEngine）、`HttpClock`（读开着的尺子 exe）、`FakeClock`（演练和测试） |
+| `capture.py` | 整幅截图（队友的 WGC / PrintWindow 后端） |
+| `winapi.py` | 找窗口、客户区、前台、SendInput 键鼠、触摸注入、急停看门（读键盘状态 `key_pressed`，键可改，默认 P）、面板鼠标穿透 |
+| `inputs.py` | 输入层：`PcInput`（带前台 / 急停 / 左上角检查）、`NullInput`（只记录）、`AdbInput`（模拟器，没做完） |
+| `executor.py` | 执行器：等帧 → 暂停 → 步进 → 暂停中做完同帧的步 → 继续 |
+| `draw.py` | 格子图、叠格线、演示标注、截图读数 |
+| `cli.py` | 命令行；`panel.py` 小面板；`selftest.py` 自检；`paths.py` 源码 / 打包两种运行方式的路径 |
+
+## 从源码运行
+
+在仓库根目录里（Windows、Python 3.12；tkinter 用系统 Python 自带的）。第一次先建环境、装依赖：
+
+```powershell
+py -3.12 -m venv .venv
+```
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+自检、测试：
+
+```powershell
+$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m arkautoplay selftest
+```
+
+```powershell
+$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s tests
+```
+
+依赖见 `requirements.txt`：numpy、PyYAML（队友代码读配置用），打包要 PyInstaller。
+
+## 打包
+
+```powershell
+.\.venv\Scripts\python.exe scripts\build_exe.py
+```
+
+结果在 `dist/ArkAutoplay/`。队友的配置按它自己代码找的位置放进 exe（`configs/profiles`、`configs/lut`），本产品的数据放 `arkautoplay_data`（见 `paths.py`）。
+
+## 数据和结论从哪来
+
+| 内容 | 来源 | 可信度 |
+|---|---|---|
+| 战斗界面位置（`hud.py`） | 客户端 2.7.81 `battle/[pack]common.ab` 里 `UI` 预制体的 RectTransform；本机录像（720p、界面 90%）核对 | 客户端数据 + 录像核对 |
+| 卡宽范围 109–178 | `UICardList._cardWidthRange` | 客户端数据 |
+| 相机（视角 40°、俯角 30°、涤墨相机位置 (0, −6.1, −9.76)） | 关卡场景和客户端数据；普通视角录像目测核对 | 客户端数据 + 录像核对 |
+| 侧视（拖卡时）位姿 | 引擎已搬的 SideBy 逻辑做初值，录像第 30840 帧拟合，最大误差 0.22 格 | 录像核对 |
+| 第 10 秒 31 帧 | 队友 `ark_costruler.compat.timeline` | 队友文档 |
+| 印章条 1200 帧一圈、开局偏移 540 | 队友代码；和本项目机器码读出的印章打印时刻 600 + 1200k 一致 | 队友 + 机器码 |
+| 棋子部署位置 = 全部位 | PRTS 原文（并注明游戏内显示的仅近战位不对）；`character_table` 写 MELEE | 页面原文，和客户端数据冲突，按实际用法取 PRTS |
+| PC 键位（空格暂停、E 技能、Q 撤退） | 录像画面上的按键提示；开跑前从注册表 `HKCU\Software\HyperGryph\Arknights` 的 `KEYBOARD_SETTING_V*` 读实际键位（`gamesettings.py`），本机读出来就是这三个 | 注册表实读 |
+| 游戏帧率 | 同一处的 `common_setting_*`：`fpsStrategy` 0/1/2 = 30/60/120，`enableVSync` 开时按显示器刷新率；本机读出 120、垂直同步关 | 注册表实读 |
+| 步进用“ESC 按下取消暂停、暂停键按下再暂停”，战斗里 ESC 也切换暂停 | 帧操小助手（CloudTracey/arknights-frame-assistant，GPL-3.0）的过帧实现，只借做法 | 社区工具（推断，没实测） |
+| 暂停时直接点单位选不中，要“取消暂停—点单位—再暂停”一瞬间做完 | 帧操小助手的“暂停选中 / 暂停技能 / 暂停撤退”实现：触摸注入点暂停键左半、点单位、点暂停键右半。默认 `--select touch` 照这个做（`winapi.touch_tap`，自己按微软文档写的结构体，布局和它一致：144 字节）；`mouse` 是我们按同样意思改成 ESC + 鼠标 + 暂停键；`click` 暂停中直接点 | 社区工具（推断，没实测） |
+| 哪些卡放下后要选朝向（`data/build_direction.json`） | `scripts/gen_direction_table.py` 从研究项目导出的预制体（客户端资源 26-10-22-13-56-52-86025105，游戏 2.7.81）读 `_buildCondition.needSpecifyDirection`；客户端代码读这个字段，为 0 时直接按朝左（3）调 `_OnDirectionSelected`，不进选朝向 | 客户端数据 + 机器码（研究项目读的） |
+| 卡栏从左到右：每个干员后面紧跟它的召唤物卡（编队顺序），关卡卡（`predefines.tokenCards` 的顺序）在最后；平时不重排，挂卡组光环时费用一变按 `Deck.Compare`（费用升序，同费用干员在前）重排 | 研究项目 C++ 模拟器建牌组的顺序；队友真机：按研究项目 Python 版 `Deck` 构造（干员卡全部在前）记账时指挥中心位置不对。`Deck.OnCardCostChanged`、`Deck.Compare`、`SortDeckRuntime`；界面 `UICardList._RefreshCardList` 没读完 | 推断（两个引擎不一致，按真机反馈选）；召唤物卡第一次出现时信截图 |
+| 召唤物剩 0 张时卡不显示 | `TokenCard.readyToSpawn` 先看 `isMaxDeployed`，剩 0 张 `isHiddenByCardState`（研究项目的界面审计） | 机器码（审计转述） |
+| 指挥中心撤退后不离场 | `RallyPoint.Withdraw`：召唤物形态撤退 = 转战术点形态，单位不结束、卡不回收（同一审计）；引擎 b139 回放 7457 轴四次撤回都没离场 | 机器码（审计转述）+ 模拟器 |
+| 书刀用完回卡栏、每次挖出一张字卡；字卡开局 0 张，用掉并进格子 | 引擎 b139 回放 7457 轴的每秒快照（书刀剩余一直是 1；财字 0 → 1 → 0）；书刀 `_withdrawable` 0 不能撤（审计 retreat.md） | 模拟器（照客户端还原）；字卡 id 按 `trap_<数字>_zi…` 认，只核对过财字 |
+| 选中单位后时钟读数 `orange_frozen` | 队友费用尺 `OrangeClock`：印章条完全被挡住时冻结在上一个帧（`ark_costruler/core/clock.py`） | 队友代码；什么会挡住印章条没实测 |
+| 点中单位、打开操作菜单时游戏进慢动作，关菜单恢复 | 研究项目读机器码：`UICharacterMenuState.OnEnter` 调 `SetSlowMotion(MENU_STATE)`，关菜单时恢复。选中后截图看菜单开 / 关（`executor.menu_diff`，默认只记日志），每段运行的帧速记进 `info.run_segments`（只记，不据此停或按键） | 机器码（研究项目读的）；截图界限 0.10 是估的，分不清菜单和特效 |
+| 暂停键点击体 140×150（参考单位），触摸两下点在中心左右各 35 | `toggle_pause/collider`（研究项目原型的说明） | 客户端数据 |
+| 游戏 keyId 的写法（`alphaE`、`keySpace`、`charSemicolon`、`keypadPlus`…） | 帧操小助手的映射表（只看数据格式），本机注册表实读 | 社区工具 + 注册表实读 |
+| 朝向选择器 = ETC 静态摇杆，跟着放下的单位走。半径 = 预制体 `joystick` 的 sizeDelta.x 426 × 0.5 = 213；偏移 = 取整(手指当前 − 按下位置)，**屏幕像素、不按画布缩放**，超过半径按半径截；送给 `OnJoystickMove` 的值 = 偏移 / 半径；先看 x 超没超 ±0.5（右 / 左），再看 y（上 / 下），都没超松手什么也不做 → 主方向要划过 106.5 像素，和分辨率无关；点底板 = 取消 | `ETCJoystick.GetRadius`（radiusBase 0 = 按宽）、`OnDrag`（isNoReturnThumb / isNoOffsetThumb 为 0 走 position − pressPosition）、`UpdateJoystick`（thumb 位置 / 半径 → `ETCAxis.UpdateAxis`，预制体参数下原样传）、`UIDirectionSelector.OnJoystickMove`、`OnJoystickUp`（机器码）；`battle/[pack]common.ab` 的 `panel_direction_selector`（`_follower`、底板按钮 OnClick → `OnCancelled`、缩放 2.5）、`joystick`（`joystickType` 1，sizeDelta 426，onMove → `OnJoystickMove`，onTouchUp → `OnJoystickUp`）、子物体 `collider`（426 见方转 45°，可按范围）、`Thumb`（客户端数据）。可按范围在屏幕上多大、松手后镜头（`CameraController.PutDown` 转给子控制器的虚函数）没读完 | 机器码 + 客户端数据 |
+
+## 关卡数据
+
+`data/stages/<level_id>.json`：宽高、高台格、可部署格（MELEE / RANGED）、相机世界坐标。由 `stagegen.build(level_json, camera_world)` 从游戏数据的关卡 JSON 生成（ArknightsGameData 的 `levels/…/level_*.json`）。相机位置要从客户端读，或者用普通视角截图拟合（`camera.fit_pose`）。现在只有涤墨这一关。
+
+## 踩过的坑
+
+- **同名函数互相覆盖**：856e33f 在 `winapi.py` 里加了发送按键的 `key_down`，和 6c61778 读键盘状态的 `key_down` 重名，后定义的覆盖了前一个。结果急停看门每 15 毫秒往前台窗口发一次 F12 按下（从不松开），急停键也从没生效（鼠标甩左上角不受影响）。后来把读状态的改名为 `key_pressed`，并加了两个测试：`tests/test_gamesettings.py` 的 `NoShadowing`（扫所有模块的顶层同名定义）和 `test_watcher_only_reads_keyboard`（看门线程发任何输入就失败）。
+- **急停键和程序自己按的键**：`GetAsyncKeyState` 也读得到 SendInput 发出的键，所以急停键不能是暂停、ESC、技能、撤退键（`cli.stop_key_problem` 开跑前查，也查游戏里所有绑了的键）。
+- **成对动作做到一半**：第二轮审计时改成后一半带 `force=True` 照发（怕游戏一直在跑）；第三轮审计（研究项目的代码审计）指出这会在失焦以后把输入发给别的窗口、急停以后还在发。现在后一半照样查前台、急停、甩角；被拦下时 `_pause_if_running` 只在游戏还在前台、读数新鲜、明确在跑时补按一次暂停（`force` 只越过急停和甩角，不越过前台），否则什么都不发、日志如实写。测试在 `tests/test_safety.py`（真的 `PcInput` + 能分清前台的假 winapi；NullInput 没有保护，测不到这条路）。
+- **清理松开**：急停时原地松开鼠标（不移动），拖卡停在有效格上时游戏可能当成放下了；日志写“可能已经放下”。游戏里的取消拖卡手势没试过。
+- **状态门槛**：`Executor._gate` 在每个新输入前查读数有效、新鲜（`fresh_s`）、在战斗、来源没从印章条退回费用条，需要暂停的动作还要求帧没动。
+- **朝向手势按像素，不按格**（队友真机反馈：高台的可露希尔朝向拖不动，地面的伊内丝正常）：摇杆比的是屏幕像素（主方向过 106.5），按格算的长度随窗口大小、远近变，往上划最短（1280×720 下 1ea436c 的 1.5 格：可露希尔 (3,3) 往上约 99 像素，伊内丝 (4,3) 往右约 119 像素）。cdfd522 试过“终点和起点同一高度、2 格”，1280×720 下最上一行往上仍不够。现在 `executor.direction_swipe` 沿屏幕横竖方向划 `swipe_px`（260，超过半径 213），截到 `SWIPE_MIN_PX`（130）以下就不划；`--save-shots` 时划之前存一张标了按下点和终点的截图。测试 `tests/test_safety.py` 的 `HighlandSwipe` 照客户端判法逐步算悬停方向，两种窗口大小、所有可放格、四个方向都要选中。是不是队友遇到的原因没在真机上验证（推断）。
+- **计划帧不是执行帧**：引擎计划表的 `frame` 是请求帧，`after_prev`、重试会让实际执行晚；执行报告（`settled` / `attempt_log`）才有实际帧。`axis.load_engine_json` 分两种导入。只带 `after_prev`、紧跟同一帧且自己不带条件的上一步，不标【待改】（`axis._plain_same_frame`；分享包的“实际执行帧”计划表里有 3 步这样，以前会被 check 挡住）。
+- **旧包**：第二轮审计发现 dist 里的 exe 还是修急停之前打的。现在打包时把提交号写进 exe，面板标题和 `selftest` 第一行会显示。审计记录在 `audits/`。
+
+## 还没做的
+
+- 真机验证（README 第 5 节）。真机测完要定的数：截图核对界限 `menu_diff_limit`（要么换成看菜单固定位置的锚点）、mouse 选中两下之间的间隔、拖卡的取消手势。
+- 部署 / 撤退是否做成的确认（看卡栏、菜单）：现在只记“已发输入”，记账照轴记。
+- 菜单没关时自动关掉：点空地还是 ESC 哪个安全没试过，现在只停下。真机测出来以后再决定要不要做。
+- 区服自动识别：现在几个区服键位不同时要人指定。参考工具按游戏 exe 所在目录判断，要的话可以照这个思路做。
+- 从帧操小助手还能借的做法（等真机测完再看要不要）：
+  - 开局自动暂停：它识别“进了关卡”就立刻按暂停，我们第一步在第 6 帧时可能用得上；
+  - 一键打包脱敏日志：队友远程反馈时方便。
+- 模拟器（ADB）输入：技能、撤退要点按钮，没做。
+- 选目标的技能。
+- **卡栏顺序**（队友真机两轮：以为召唤物在最右，其实最右是书刀；b9eba26 按 Python `Deck` 构造记成右数第 2 张也不对）：`bar.BarTracker._deck_order` 按 C++ 引擎建牌组的顺序排（干员后紧跟它的召唤物卡），`visible` 每次变动后按它排序。C++ 和 Python 在牌组顺序上不一致，要定论得读完客户端的 `UICardList._RefreshCardList`。`executor._find_card`：召唤物 / 关卡卡第一次出现时，截图里唯一一张认不出的卡和记账位置不一致，信截图（干员卡照旧信记账）。`save_shots`（面板“存排查截图”）时每次拖卡前存 `*_card_行号.png`，红框是要拖的卡。测试 `TeamBookkeeping.test_card_order_follows_deck`、`test_new_token_card_trusts_screenshot`。
+- **记账和轴对不上时信轴**（队友真机反馈，c7a3dd3 之后）：`bar.py` 的规则见文件开头；`check` 里“卡栏上没有这张卡”除了“召唤物的主人还没上过场”都降为提示；撤退的格上没有自己放的单位时照轴里的格去点。测试 `tests/test_safety.py` 的 `TeamBookkeeping`。
+- **选中后时钟被挡住**（队友真机反馈）：选中单位后印章条可能被单位面板挡住，读数来源变 `orange_frozen`、帧冻结；队友费用尺这时只要图标说在跑，就按右下角费用条的走动推帧（`ark_costruler/core/clock.py` 的 ORANGE_FROZEN 一支、`CostBarFallback.observe_step`）。`_select_unit` 用 `_settle(occluded_ok=True)`：被挡住的读数不看图标，帧连续 `occluded_still_ms`（400）不动算停着（记 `_occl_still_at`，`_gate` 按技能键前据此放行），帧在涨才补按暂停。`_pause_if_running` 仍然只在有帧走动的证据时补按（`_occluded_only`）。盲区：费用满了费用条不走，会把在跑看成停着（推断）。测试 `SelectOccluded`。
+- 非 1080p / 1440p 时钟：队友的尺子只有这两套配置。

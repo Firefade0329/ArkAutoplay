@@ -1,0 +1,545 @@
+"""小面板（tkinter，置顶）：时钟读数、下一步、进度、载入轴、开始 / 停止、急停键（默认 P，可改）。
+
+三种模式：
+- 跟看（默认）：读游戏时钟，到了每一步的帧就在日志里写该做什么，不发任何输入。先用它对时、核对轴。
+- 实战：会发键鼠。开始后面板变成鼠标穿透（免得拖卡划过面板被面板截走），这时只能用急停键或鼠标甩到左上角停。
+- 离线演练：不连游戏，用模拟时钟把整条轴走一遍，看流程和每步的坐标。
+"""
+from __future__ import annotations
+
+import json
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from arkautoplay import axis as AX
+from arkautoplay.paths import DATA, work_dir
+
+MODES = (("watch", "跟看（不发输入）"), ("live", "实战（发键鼠）"), ("dry", "离线演练（不连游戏）"))
+SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"), ("click", "暂停中直接点"))
+STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
+SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
+MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
+
+
+class Panel:
+    def __init__(self, root):
+        self.root = root
+        from arkautoplay import build_label
+        root.title(f"ArkAutoplay {build_label()}")
+        root.attributes("-topmost", True)
+        root.resizable(True, True)
+        self.cfg_path = work_dir() / "panel.json"
+        cfg = self._load_cfg()
+        self.q = queue.Queue()
+        self.stop_event = threading.Event()
+        self.hwnd = None
+        self.clock = None
+        self.ex = None
+        self.worker = None
+        self.status = {}
+        self.hotkey = None
+        self.axis = None
+        self.panel_hwnd = None
+
+        f = ttk.Frame(root, padding=6)
+        f.pack(fill="both", expand=True)
+        self.v_clock = tk.StringVar(value="时钟：未连接")
+        self.v_next = tk.StringVar(value="下一步：—")
+        self.v_prog = tk.StringVar(value="")
+        self.v_axis = tk.StringVar(value=cfg.get("axis", ""))
+        self.v_mode = tk.StringVar(value="watch")
+        self.v_ui = tk.StringVar(value=str(cfg.get("ui", 90)))
+        self.v_offset = tk.StringVar(value=str(cfg.get("offset", 0)))
+        self.v_lead = tk.StringVar(value=str(cfg.get("lead", 20)))
+        self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
+        self.v_shots = tk.BooleanVar(value=cfg.get("save_shots", False))
+        self.v_from = tk.StringVar(value="1")
+        sel = cfg.get("select")
+        self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
+        self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
+        self.v_stop = tk.StringVar(value=self.stop_key.upper())
+        srv = cfg.get("server")
+        self.v_server = tk.StringVar(value=next((t for k, t in SERVER_CHOICES if k == srv), SERVER_CHOICES[0][1]))
+        mc = cfg.get("menu_check")
+        self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
+        self.v_hot = tk.StringVar(value="")
+
+        ttk.Label(f, textvariable=self.v_clock, font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
+        ttk.Label(f, textvariable=self.v_next, font=("Microsoft YaHei UI", 11), wraplength=460).grid(row=1, column=0, columnspan=4, sticky="w")
+        ttk.Label(f, textvariable=self.v_prog).grid(row=2, column=0, columnspan=4, sticky="w")
+
+        r = ttk.Frame(f)
+        r.grid(row=3, column=0, columnspan=4, sticky="we", pady=(6, 2))
+        ttk.Button(r, text="载入轴", command=self.pick_axis).pack(side="left")
+        ttk.Entry(r, textvariable=self.v_axis, width=36).pack(side="left", padx=4, fill="x", expand=True)
+        ttk.Button(r, text="检查", command=self.check_axis).pack(side="left")
+
+        r = ttk.Frame(f)
+        r.grid(row=4, column=0, columnspan=4, sticky="w", pady=2)
+        for key, label in MODES:
+            ttk.Radiobutton(r, text=label, value=key, variable=self.v_mode).pack(side="left", padx=(0, 6))
+
+        r = ttk.Frame(f)
+        r.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
+        ttk.Label(r, text="界面缩放").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 8))
+        ttk.Label(r, text="偏移(帧)").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 8))
+        ttk.Label(r, text="提前(帧)").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_lead, from_=5, to=90, width=4).pack(side="left", padx=(2, 8))
+        ttk.Label(r, text="从第几组").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 8))
+        ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left")
+        ttk.Checkbutton(r, text="存排查截图", variable=self.v_shots).pack(side="left", padx=(8, 0))
+
+        r = ttk.Frame(f)
+        r.grid(row=9, column=0, columnspan=4, sticky="w", pady=2)
+        ttk.Label(r, text="技能 / 撤退前选中单位：").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_select, values=[t for _, t in SELECT_MODES], width=16, state="readonly").pack(side="left")
+        ttk.Label(r, text="  急停键：").pack(side="left")
+        cb = ttk.Combobox(r, textvariable=self.v_stop, values=STOP_KEY_SUGGEST, width=5)
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
+        cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
+        cb.bind("<Return>", lambda _e: self.apply_stop_key())
+
+        r = ttk.Frame(f)
+        r.grid(row=10, column=0, columnspan=4, sticky="w", pady=2)
+        ttk.Label(r, text="区服（读游戏按键用）：").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=9, state="readonly").pack(side="left")
+        ttk.Label(r, text="  单位菜单截图核对：").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=14, state="readonly").pack(side="left")
+
+        r = ttk.Frame(f)
+        r.grid(row=6, column=0, columnspan=4, sticky="we", pady=(4, 4))
+        self.b_start = ttk.Button(r, text="开始", command=self.start)
+        self.b_start.pack(side="left")
+        ttk.Button(r, text="停止", command=self.stop).pack(side="left", padx=4)
+        ttk.Button(r, text="连接游戏", command=self.connect).pack(side="left", padx=4)
+        ttk.Button(r, text="截图", command=self.shot).pack(side="left", padx=4)
+        ttk.Button(r, text="标定侧视", command=self.calib).pack(side="left", padx=4)
+        ttk.Button(r, text="格子图", command=self.grid_map).pack(side="left", padx=4)
+        ttk.Label(f, textvariable=self.v_hot, foreground="#a33").grid(row=7, column=0, columnspan=4, sticky="w")
+
+        self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
+        self.logbox.grid(row=8, column=0, columnspan=4, sticky="nsew")
+        f.rowconfigure(8, weight=1)
+        f.columnconfigure(0, weight=1)
+
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._start_hotkey()
+        self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“跟看”对时，再用“实战”。说明见 README。")
+        root.after(300, self.connect)
+        root.after(50, self.poll)
+
+    # —— 杂项 ——
+    def _load_cfg(self):
+        try:
+            return json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_cfg(self):
+        d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
+             "lead": self._num(self.v_lead, 20), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
+             "save_shots": bool(self.v_shots.get()),
+             "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode()}
+        try:
+            self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _menu_mode(self):
+        return next((k for k, t in MENU_MODES if t == self.v_menu_check.get()), "warn")
+
+    def _server(self):
+        return next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+
+    @staticmethod
+    def _num(var, default):
+        try:
+            return int(float(var.get()))
+        except ValueError:
+            return default
+
+    def log(self, s):
+        self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
+
+    def _start_hotkey(self):
+        """急停看门：只在“开始”以后管用（空闲时按了也不算、不刷日志）；急停键只在游戏或面板在前台时算数。
+        armed / focus 在看门线程里调用，所以只读普通属性，不碰 tkinter。"""
+        try:
+            from arkautoplay.winapi import StopWatcher
+            self.hotkey = StopWatcher(self.stop_event, key=self.stop_key, log=self.log,
+                                      armed=lambda: self.worker is not None,
+                                      focus=lambda: {self.hwnd, self.panel_hwnd})
+            self.hotkey.start()
+            self._show_hot()
+        except Exception as e:  # noqa: BLE001
+            self.v_hot.set(f"急停不可用：{e}（不要用实战）")
+            self.hotkey = None
+
+    def _show_hot(self):
+        self.v_hot.set(f"急停：游戏在前台时按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角（点“开始”以后才管用）")
+
+    def apply_stop_key(self):
+        """急停键改了：核对（不能和游戏的键、程序要按的键撞），能用就换上并记住；不能用就退回原来的键。返回能不能用。"""
+        k = self.v_stop.get().strip().lower()
+        if k == self.stop_key:
+            self.v_stop.set(k.upper())
+            return True
+        if self.worker is not None:
+            self.log("正在跑，急停键先不改（停下以后再改）")
+            self.v_stop.set(self.stop_key.upper())
+            return False
+        from arkautoplay.cli import stop_key_check
+        problem = stop_key_check(k, self.hwnd, self._server())
+        if problem:
+            self.log(problem)
+            self.v_stop.set(self.stop_key.upper())
+            return False
+        self.stop_key = k
+        self.v_stop.set(k.upper())
+        if self.hotkey is not None:
+            self.hotkey.key = k
+        self._show_hot()
+        self._save_cfg()
+        self.log(f"急停键改成 {k.upper()}（命令行不加 --stop-key 时也用它）")
+        return True
+
+    def _panel_hwnd(self):
+        try:
+            return int(self.root.wm_frame(), 16)
+        except (ValueError, tk.TclError):
+            return None
+
+    # —— 游戏连接与时钟 ——
+    def connect(self):
+        try:
+            from arkautoplay import winapi
+            from arkautoplay.clock import SealClock
+        except Exception as e:  # noqa: BLE001
+            self.log(f"连接失败：{e}")
+            return
+        hwnd = winapi.find_game_window()
+        if not hwnd:
+            self.v_clock.set("时钟：没找到游戏窗口")
+            return
+        alive = self.clock is not None and self.clock.error is None and self.clock._thread is not None and self.clock._thread.is_alive()
+        if hwnd == self.hwnd and alive:
+            return
+        if self.worker is not None:
+            self.log("正在跑，不重连时钟")
+            return
+        if self.clock is not None:
+            if self.clock.error:
+                self.log(f"时钟坏了（{self.clock.error}），重新连接")
+            self.clock.stop()
+        self.hwnd = hwnd
+        _, _, w, h = winapi.client_rect(hwnd)
+        self.log(f"找到游戏窗口：画面 {w}×{h}")
+        self.clock = SealClock(hwnd=hwnd, log=self.log)
+        self.clock.start()
+
+    def poll(self):
+        if self.panel_hwnd is None:                    # 在主线程里取面板窗口句柄，给急停看门线程用
+            self.panel_hwnd = self._panel_hwnd()
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "log":
+                    self.logbox.insert("end", val + "\n")
+                    if int(self.logbox.index("end-1c").split(".")[0]) > 600:
+                        self.logbox.delete("1.0", "100.0")
+                    self.logbox.see("end")
+                elif kind == "done":
+                    self._finished(val)
+        except queue.Empty:
+            pass
+        ck = self.ex.clock if (self.ex is not None and self.worker is not None) else self.clock
+        if ck is not None:
+            r = ck.latest()
+            if r.frame is not None:
+                st = "暂停" if r.paused else ("运行" if r.paused is False else "")
+                self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  [{r.source}]")
+            else:
+                self.v_clock.set(f"时钟：{'不在战斗' if not r.in_battle else '读不到'}  [{r.source}] {r.note[:40]}")
+            self._show_next(r.frame)
+        if self.stop_event.is_set() and self.worker is None:
+            self.stop_event.clear()
+        self.root.after(50, self.poll)
+
+    def _show_next(self, frame):
+        s = self.status
+        if self.worker is not None and s:
+            nxt = s.get("next") or s.get("doing") or ""
+            tgt = s.get("target")
+            left = f"，还有 {tgt - frame} 帧" if (tgt is not None and frame is not None and tgt >= frame) else ""
+            self.v_next.set(f"[{s.get('state', '')}] 下一步：" + (f"第 {tgt} 帧 " if tgt is not None else "") + nxt + left)
+            self.v_prog.set(f"进度 {s.get('idx', 0) + 1}/{s.get('total', 0)} 组   步进间隔 {s.get('gap', '')} 毫秒")
+
+    # —— 轴 ——
+    def pick_axis(self):
+        from arkautoplay.paths import FROZEN
+        start_dir = Path(sys.executable).resolve().parent / "examples" if FROZEN else DATA / "examples"
+        cur = self.v_axis.get().strip()
+        if cur and Path(cur).parent.is_dir():
+            start_dir = Path(cur).parent
+        p = filedialog.askopenfilename(title="选轴文件", initialdir=str(start_dir),
+                                       filetypes=(("轴", "*.txt *.csv *.tsv *.json"), ("全部", "*.*")))
+        if p:
+            self.v_axis.set(p)
+            self.check_axis()
+
+    def check_axis(self):
+        from arkautoplay.cli import check_axis, load_stage
+        from arkautoplay.names import Names
+        p = self.v_axis.get().strip()
+        if not p:
+            return None
+        try:
+            names = Names.default()
+            ax = AX.load(p, names)
+            stage = load_stage(ax.level_id)
+        except (AX.AxisError, OSError, SystemExit) as e:
+            self.log(f"轴读不了：{e}")
+            return None
+        errs, warns = check_axis(ax, stage, names)
+        self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
+        for w in warns[:20]:
+            self.log("提示：" + w)
+        if len(warns) > 20:
+            self.log(f"……还有 {len(warns) - 20} 条提示（命令行 check 能看全）")
+        for e in errs:
+            self.log("问题：" + e)
+        if not errs and ax.groups():
+            f, steps = ax.groups()[0]
+            self.v_next.set(f"下一步：第 {f} 帧 " + "；".join(s.text(names) for s in steps))
+        self.axis = ax if not errs else None
+        return self.axis
+
+    # —— 运行 ——
+    def start(self):
+        if self.worker is not None:
+            self.log("已经在跑了")
+            return
+        if self.check_axis() is None:
+            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看日志")
+            return
+        if not self.apply_stop_key():
+            messagebox.showwarning("ArkAutoplay", "急停键不能用，看日志")
+            return
+        mode = self.v_mode.get()
+        if mode != "dry" and (self.hwnd is None or self.clock is None):
+            self.connect()
+            if self.hwnd is None:
+                messagebox.showwarning("ArkAutoplay", "没找到游戏窗口")
+                return
+        if mode == "live" and (self.hotkey is None or not self.hotkey.thread.is_alive()):
+            messagebox.showwarning("ArkAutoplay", "急停看门没在运行（看面板上的红字），不能用实战：实战开始后面板点不动，"
+                                   "没有急停就停不下来。重开面板再试")
+            return
+        if mode == "live":
+            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n"
+                                       f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到屏幕左上角；\n"
+                                       "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
+                                       "· 可以在编队界面或战斗开始前点开始，它会等战斗开始。\n\n继续？"):
+                return
+        from arkautoplay.cli import build_run
+        from arkautoplay.executor import Settings
+        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 20), frame_offset=self._num(self.v_offset, 0),
+                     auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
+                     save_shots=bool(self.v_shots.get()),
+                     select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
+                     stop_key=self.stop_key, server=self._server(),
+                     menu_check=self._menu_mode())
+        self._save_cfg()
+        self.stop_event.clear()
+        logs = work_dir("logs")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self.logfile = (logs / f"run-{stamp}-{mode}.txt").open("w", encoding="utf-8")
+        self.report_path = logs / f"run-{stamp}-{mode}.json"
+
+        def runlog(msg):
+            self.log(msg)
+            try:
+                self.logfile.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+                self.logfile.flush()
+            except (OSError, ValueError):
+                pass
+
+        try:
+            self.ex, self.cleanup = build_run(self.v_axis.get().strip(), mode, s, runlog, self._on_status, self.stop_event,
+                                              clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
+                                              report_path=self.report_path)
+        except (SystemExit, Exception) as e:  # noqa: BLE001
+            self.log(f"开始不了：{e}")
+            self.logfile.close()
+            return
+        runlog({"dry": "离线演练开始（模拟时钟）", "watch": "跟看开始：不发任何输入", "live": "实战开始"}[mode])
+        if mode == "live":
+            from arkautoplay import winapi
+            ph = self._panel_hwnd()
+            if ph:
+                winapi.set_click_through(ph, True)
+            winapi.bring_to_front(self.hwnd)
+        self.b_start.state(["disabled"])
+        self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
+        self.worker.start()
+
+    def _on_status(self, d):
+        self.status = d
+
+    def _work(self):
+        try:
+            rep = self.ex.run()
+        except Exception as e:  # noqa: BLE001
+            rep = {"result": f"程序出错：{type(e).__name__}: {e}"}
+        self.q.put(("done", rep))
+
+    def _finished(self, rep, closing=False):
+        """后台线程跑完（或关面板时）收尾。closing=True：面板要关了，线程可能还没真正退出，急停信号保持着不清。"""
+        from arkautoplay.executor import save_report
+        try:
+            self.cleanup()
+        except Exception:  # noqa: BLE001
+            pass
+        ph = self._panel_hwnd()
+        if ph:
+            try:
+                from arkautoplay import winapi
+                winapi.set_click_through(ph, False)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            save_report(self.report_path, rep)
+            self.logfile.write(f"结果：{rep.get('result')}\n")
+            self.logfile.close()
+        except (OSError, ValueError):
+            pass
+        self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
+        self.worker = None
+        self.b_start.state(["!disabled"])
+        if not closing:
+            self.stop_event.clear()
+
+    def stop(self):
+        self.stop_event.set()
+        self.log("停止")
+
+    # —— 工具按钮 ——
+    def shot(self, delay=0.0, tag="shot"):
+        if self.hwnd is None:
+            self.connect()
+            if self.hwnd is None:
+                return None
+        from arkautoplay import imgio
+        from arkautoplay.capture import Grabber
+        g = Grabber(self.hwnd).start()
+        img = g.grab()
+        g.stop()
+        if img is None:
+            self.log("没截到图")
+            return None
+        p = work_dir("shots") / time.strftime(f"{tag}_%H%M%S.png")
+        imgio.write_png(img, p)
+        self.log(f"截图 {img.shape[1]}×{img.shape[0]} → {p}")
+        return img, p
+
+    def calib(self):
+        self.log("3 秒后截图：现在去游戏里暂停，按住一张卡往上拖一点不松手（能放的格亮绿），等截完再松")
+        self.root.after(3000, self._calib_do)
+
+    def _calib_do(self):
+        res = self.shot(tag="calib")
+        if res is None:
+            return
+        img, p = res
+        from arkautoplay import camera as CAM
+        from arkautoplay import draw, imgio, sidecal
+        from arkautoplay.cli import load_stage, side_pose_file
+        from arkautoplay.hud import Hud
+        stage = load_stage(self.axis.level_id if self.axis else "level_crisis_v2_05-01")
+        h, w = img.shape[:2]
+        best = None
+        score = lambda r: r.get("recall", 0) - 0.15 * (1 - r.get("precision", 0))  # noqa: E731
+        for pos in ("MELEE", "RANGED"):
+            r = sidecal.auto_calibrate(img, stage, Hud(w, h, self._num(self.v_ui, 90)), pos)
+            if "pose" in r and (best is None or score(r) > score(best[1])):
+                best = (pos, r)
+        if best is None:
+            self.log("标定失败：截图里没认出绿格")
+            return
+        pos, r = best
+        out = p.with_name(p.stem + "_grid.png")
+        imgio.write_png(draw.grid_overlay(img.copy(), stage, r["pose"]), out)
+        d = sidecal.pose_shift_tiles(stage, w, h, r["pose"], CAM.side_pose_guesses(stage, w, h)[0])
+        if r["ok"] and d > 0.6:
+            self.log(f"侧视标定的结果和默认侧视模型差 {d:.2f} 格，太大，不存。看叠格线图 {out}；多半是截图时没按住卡")
+        elif r["ok"]:
+            CAM.save_pose(side_pose_file(), stage, w, h, r["pose"], how=f"面板标定 {p.name}", recall=r["recall"])
+            self.log(f"侧视标定成功（按{'近战' if pos == 'MELEE' else '远程'}位，绿格覆盖 {r['recall']:.0%}），存好了。叠格线图 {out}")
+        else:
+            self.log(f"侧视标定没过：{r.get('why')}。叠格线图 {out}")
+
+    def grid_map(self):
+        from arkautoplay import draw, imgio
+        from arkautoplay.cli import load_stage
+        stage = load_stage(self.axis.level_id if self.axis else "level_crisis_v2_05-01")
+        p = work_dir("out") / f"map_{stage.level_id}.png"
+        imgio.write_png(draw.map_png(stage), p)
+        self.log(f"格子图 {p}")
+        try:
+            import os
+            os.startfile(p)                                      # noqa: S606（用系统看图软件打开）
+        except OSError:
+            pass
+
+    def close(self):
+        self.stop_event.set()
+        if self.worker is not None:
+            self.worker.join(timeout=5)
+            try:                                                  # 运行中关窗口：结果写进明细和日志
+                while True:
+                    kind, val = self.q.get_nowait()
+                    if kind == "done":
+                        self._finished(val, closing=True)
+            except queue.Empty:
+                pass
+            if self.worker is not None:                           # 5 秒还没停：急停信号一直留着，线程再发输入也会被拦住
+                self._finished({"result": "面板关闭时还没停下", "groups": getattr(self.ex, "report", [])}, closing=True)
+        if self.clock is not None:
+            self.clock.stop()
+        if self.hotkey is not None:
+            self.hotkey.stop()
+        self._save_cfg()
+        self.root.destroy()
+
+
+def main():
+    import sys
+    import traceback
+    if sys.stdout is None or sys.stderr is None:                   # 没有黑框的 exe：输出写到文件
+        f = (work_dir("logs") / "panel-console.txt").open("a", encoding="utf-8")
+        sys.stdout = sys.stdout or f
+        sys.stderr = sys.stderr or f
+    try:
+        import ctypes
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
+    except (OSError, AttributeError):
+        pass
+    root = tk.Tk()
+    p = Panel(root)
+    root.report_callback_exception = lambda *exc: p.log("出错：" + "".join(traceback.format_exception(*exc))[-800:])
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

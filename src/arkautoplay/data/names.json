@@ -1,0 +1,124 @@
+{
+ "char_1042_phatm2": {
+  "name": "酒神",
+  "position": "RANGED",
+  "profession": "SUPPORT"
+ },
+ "char_1052_kalts2": {
+  "name": "凯尔希·思衡托",
+  "position": "RANGED",
+  "profession": "MEDIC"
+ },
+ "char_2027_wang": {
+  "name": "望",
+  "position": "RANGED",
+  "profession": "SPECIAL"
+ },
+ "char_248_mgllan": {
+  "name": "麦哲伦",
+  "position": "RANGED",
+  "profession": "SUPPORT"
+ },
+ "char_249_mlyss": {
+  "name": "缪尔赛思",
+  "position": "RANGED",
+  "profession": "PIONEER"
+ },
+ "char_4056_titi": {
+  "name": "缇缇",
+  "position": "RANGED",
+  "profession": "MEDIC"
+ },
+ "char_4087_ines": {
+  "name": "伊内丝",
+  "position": "MELEE",
+  "profession": "PIONEER"
+ },
+ "char_4179_monstr": {
+  "name": "Mon3tr",
+  "position": "RANGED",
+  "profession": "MEDIC"
+ },
+ "char_4204_mantra": {
+  "name": "真言",
+  "position": "RANGED",
+  "profession": "CASTER"
+ },
+ "char_4228_closur": {
+  "name": "可露希尔",
+  "position": "RANGED",
+  "profession": "PIONEER"
+ },
+ "char_476_blkngt": {
+  "name": "夜半",
+  "position": "RANGED",
+  "profession": "PIONEER"
+ },
+ "char_479_sleach": {
+  "name": "琴柳",
+  "position": "MELEE",
+  "profession": "PIONEER"
+ },
+ "token_10005_mgllan_drone1": {
+  "name": "龙腾.F",
+  "position": "ALL",
+  "profession": "TOKEN"
+ },
+ "token_10021_blkngt_hypnos": {
+  "name": "眠兽",
+  "position": "MELEE",
+  "profession": "TOKEN"
+ },
+ "token_10030_mlyss_wtrman": {
+  "name": "流形",
+  "position": "ALL",
+  "profession": "TOKEN"
+ },
+ "token_10050_monstr_prosts": {
+  "name": "重构体",
+  "position": "MELEE",
+  "profession": "TOKEN"
+ },
+ "token_10054_phatm2_encdool": {
+  "name": "本能的召唤",
+  "position": "MELEE",
+  "profession": "TOKEN"
+ },
+ "token_10055_phatm2_mndclv": {
+  "name": "迷狂牢笼",
+  "position": "MELEE",
+  "profession": "TOKEN",
+  "note": "酒神技能抓到敌人时在敌人所在格自动生成，没有可以拖的卡，只会出现在“撤退”里（character_table a550f5e）"
+ },
+ "token_10064_wang_stone1": {
+  "name": "棋子",
+  "position": "ALL",
+  "profession": "TOKEN",
+  "note": "character_table 写 MELEE；PRTS 原文“部署位置=全部位”，并注明游戏内显示的仅近战位与实际不符；六人轴也放在远程格 (5,5)。按全部位。"
+ },
+ "token_10066_closur_ourbase": {
+  "name": "指挥中心",
+  "position": "ALL",
+  "profession": "TOKEN"
+ },
+ "trap_286_tjgsd": {
+  "name": "书刀",
+  "position": "NONE",
+  "profession": "TRAP"
+ },
+ "trap_289_zicai": {
+  "name": "财字",
+  "position": "NONE",
+  "profession": "TRAP"
+ },
+ "trap_291_zibin": {
+  "name": "兵字",
+  "position": "NONE",
+  "profession": "TRAP"
+ },
+ "trap_292_zishan": {
+  "name": "山字",
+  "position": "NONE",
+  "profession": "TRAP"
+ }
+}

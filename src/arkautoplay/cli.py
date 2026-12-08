@@ -1,0 +1,912 @@
+"""ArkAutoplay 命令行。不带参数（或 panel）打开小面板；其余子命令见 `ArkAutoplay-cli.exe 子命令 -h`。
+
+不发输入的：selftest、check、grid-guess、convert、map、demo、probe、calib-side、shot、clock、
+run（不加 --live 时是“跟看”，加 --dry 是离线演练）。
+会发输入的只有：run --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
+以及面板里选“实战”点开始。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+from arkautoplay import __version__
+from arkautoplay import axis as AX
+from arkautoplay import camera as CAM
+from arkautoplay.names import Names
+from arkautoplay.paths import DATA, stage_file, work_dir
+
+
+def _out(p, default_name):
+    return Path(p) if p else work_dir("out") / default_name
+
+
+def _load_axis(path, names):
+    ax = AX.load(path, names)
+    return ax
+
+
+def load_stage(level_id):
+    p = stage_file(level_id)
+    if not p.exists():
+        have = ", ".join(x.stem for x in (DATA / "stages").glob("*.json"))
+        raise SystemExit(f"没有关卡 {level_id} 的几何数据（现有：{have}）。别的关卡要先用开发者工具生成，见 DEVELOPMENT.md。")
+    return CAM.Stage.load(p)
+
+
+def side_pose_file():
+    return work_dir() / "side_pose.json"
+
+
+def load_side_pose(w, h, log=print):
+    p = side_pose_file()
+    if not p.exists():
+        return None
+    try:
+        pose, meta = CAM.load_pose(p, w, h)
+        log(f"用侧视标定 {p}（{meta.get('how', '')}）")
+        return pose
+    except (ValueError, KeyError) as e:
+        log(f"侧视标定没用上：{e}")
+        return None
+
+
+# —— 检查 ——
+def check_axis(ax, stage, names):
+    """返回 (问题列表, 提示列表)。问题 = 实战一定会出错；提示 = 可能写错了。"""
+    errs, warns = [], []
+    known = set(ax.bar) | set(ax.tokens)
+    if not ax.bar:
+        errs.append("没写“卡栏:”（开局卡栏从左到右），实战找卡要用它")
+    from arkautoplay.bar import SPAWNED_BY_SKILL, BarTracker, is_dig_card
+    bar = BarTracker(ax.bar, ax.tokens, ax.steps)
+    dirs = {}                                                    # 表里没有的卡 → {写了朝向的行, 没写的行}
+    nodir = {}                                                   # 游戏不让选朝向、轴里却写了的卡 → 行号
+    for f, steps in ax.groups():
+        for s in steps:
+            where = f"第 {s.line} 行（{AX.fmt_time(s.frame)}，{s.text(names)}）"
+            if AX.TODO_MARK in s.note:
+                errs.append(f"{where}：注释里有“{AX.TODO_MARK}”——原表这一步有条件或顺延，帧不可信；改成实际执行的帧后删掉这个标记")
+            if s.op == "deploy":
+                need = names.needs_direction(s.card)
+                if need is True and not s.direction:
+                    src = "客户端数据" if s.card in names.direction else "干员都要选"
+                    errs.append(f"{where}：这张卡部署后游戏要选朝向（{src}），轴里没写；不写的话程序不划，游戏会停在选朝向")
+                elif need is False and s.direction:
+                    nodir.setdefault(s.card, []).append(s.line)
+                elif need is None and not s.card.startswith("char_"):
+                    dirs.setdefault(s.card, ([], []))[0 if s.direction else 1].append(s.line)
+            if not (0 <= s.col < stage.width and 0 <= s.row < stage.height):
+                errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
+                continue
+            if s.op == "deploy":
+                if s.card not in known:
+                    errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
+                elif bar.slot_of(s.card) is None:
+                    if bar.on_field(s.card):
+                        warns.append(f"{where}：按记账 {names.display(s.card)} 还在场上，没写撤退；当它被打倒回了卡栏（实战按截图找卡）")
+                    elif bar.owner_missing(s.card):
+                        owner = names.display(ax.tokens[s.card]["owner"])
+                        errs.append(f"{where}：{names.display(s.card)} 的主人 {owner} 在这之前没上过场，卡栏上不会有这张卡")
+                    elif is_dig_card(s.card):
+                        warns.append(f"{where}：按记账前面没有书刀挖出 {names.display(s.card)}（挖出哪个字看书刀放在哪一格），"
+                                     "这时卡栏上应该没有它；照轴执行，实战按截图找卡，找不到这步停下")
+                    else:
+                        warns.append(f"{where}：按记账这时卡栏上没有 {names.display(s.card)}（召唤物用完？“召唤:”里的库存可能是草稿）；"
+                                     "照轴执行，实战按截图找卡，找不到这步停下")
+                pos = names.position(s.card)
+                if pos in ("MELEE", "RANGED", "ALL") and (s.col, s.row) not in stage.deploy_tiles(pos):
+                    kind = {"MELEE": "近战位", "RANGED": "远程位", "ALL": "任何单位（不是可部署格）"}[pos]
+                    warns.append(f"{where}：({s.col},{s.row}) 按关卡数据不能放{kind}，看看格子是不是写反了")
+                bar.deploy(s.card, (s.col, s.row), line=s.line)
+            elif s.op == "retreat":
+                if (s.col, s.row) not in bar.on_tile and s.card not in SPAWNED_BY_SKILL:
+                    warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位；如果是游戏自己生成的召唤物"
+                                 "（比如酒神的迷狂牢笼），照轴里写的格去点，实战照样执行")
+                bar.retreat((s.col, s.row))
+            elif s.op == "skill":
+                if (s.col, s.row) not in bar.on_tile:
+                    warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位")
+    for card, lines in nodir.items():
+        warns.append(f"{names.display(card)}：游戏里这种卡部署后不让选朝向、直接朝左（客户端数据），轴里有 {len(lines)} 次写了朝向"
+                     f"（如第 {lines[0]} 行）；程序会忽略这些朝向、不划")
+    for card, (with_d, without_d) in dirs.items():
+        if with_d and without_d:
+            warns.append(f"{names.display(card)}：{len(with_d)} 次写了朝向（如第 {with_d[0]} 行）、{len(without_d)} 次没写（如第 {without_d[0]} 行）。"
+                         "这张卡不在客户端数据表里，不知道游戏要不要选朝向；写了朝向就会多划一下，没写就不划，统一一下")
+        elif without_d and not with_d:
+            warns.append(f"{names.display(card)}：这张卡不在客户端数据表里，不知道部署后游戏要不要选朝向，轴里一次都没写朝向"
+                         f"（如第 {without_d[0]} 行）。确认游戏里放下就是朝左再跑；要选朝向的话，游戏会停在选朝向")
+    return errs, warns
+
+
+def cmd_check(a):
+    names = Names.default()
+    ax = _load_axis(a.axis, names)
+    stage = load_stage(ax.level_id)
+    errs, warns = check_axis(ax, stage, names)
+    print(f"轴 {a.axis}：关卡 {ax.level_id}，{len(ax.steps)} 步 / {len(ax.groups())} 组，偏移 {ax.offset}")
+    print("卡栏（左→右）：" + " ".join(names.display(c) for c in ax.bar))
+    if ax.tokens:
+        from arkautoplay.bar import is_dig_card
+        print("召唤：" + " ".join(f"{names.display(t)}（书刀挖出，开局 0 张）" if is_dig_card(t) else
+                                  f"{names.display(t)}（{names.display(v['owner']) or '开局就有'}，{v['stock']} 个）"
+                                  for t, v in ax.tokens.items()))
+    if a.list:
+        from arkautoplay.draw import team_label
+        for s in ax.steps:
+            print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")
+    for e in errs:
+        print("问题：" + e)
+    for w in warns:
+        print("提示：" + w)
+    print("检查通过" if not errs else f"有 {len(errs)} 个问题要改")
+    return 1 if errs else 0
+
+
+def cmd_grid_guess(a):
+    """格子写法拿不准时：把每种写法都试一遍，数一数有多少步的格子跑到地图外、或者干员放到了它不能放的格。"""
+    import itertools
+    names = Names.default()
+    base = AX.load(a.axis, names)
+    stage = load_stage(base.level_id)
+    n_known = sum(1 for s in base.steps if s.op == "deploy" and names.position(s.card) in ("MELEE", "RANGED", "ALL"))
+    mods = list(AX.GRID_MODS)
+    rows = []
+    for k in range(len(mods) + 1):
+        for combo in itertools.combinations(mods, k):
+            try:
+                ax = AX.load(a.axis, names, grid=list(combo))
+            except AX.AxisError as e:
+                rows.append((10 ** 6, combo, str(e).splitlines()[0]))
+                continue
+            errs, warns = check_axis(ax, stage, names)
+            bad = [e for e in errs if "地图外" in e] + [w for w in warns if "不能放" in w]
+            rows.append((len(bad), combo, bad[0] if bad else ""))
+    rows.sort(key=lambda r: (r[0], len(r[1])))
+    print(f"轴 {a.axis}：{len(base.steps)} 步，其中 {n_known} 步是部署知道近战/远程的干员（判断的依据，越多越可信）")
+    print(f"文件里现在写的格子写法：{' '.join(base.grid) or '默认'}")
+    shown = set()
+    for n, combo, ex in rows:
+        if n >= 10 ** 6:
+            continue
+        key = (n, tuple(sorted(combo)))
+        if key in shown:
+            continue
+        shown.add(key)
+        print(f"  {n:3d} 步不对   格子写法: {' '.join(combo) or '默认'}" + (f"    例：{ex}" if ex else ""))
+        if len(shown) >= a.top:
+            break
+    best = rows[0]
+    ties = [r for r in rows if r[0] == best[0]]
+    print(f"建议在轴文件里写：格子写法: {' '.join(best[1]) or '默认'}" + ("（有几种写法一样好，对一两步实际位置再定）" if len(ties) > 1 and best[1] else ""))
+    return 0
+
+
+def cmd_convert(a):
+    names = Names.default()
+    ax = AX.load(a.src, names)
+    if a.level:
+        ax.level_id = a.level
+    dropped = {}                                                 # 游戏不让选朝向的卡：丢掉写了的朝向
+    not_left = []                                                # 其中原表不是朝左的：游戏里做不到，逐条列出来核对
+    for s in ax.steps:
+        if s.op == "deploy" and s.direction and names.needs_direction(s.card) is False:
+            dropped[s.card] = dropped.get(s.card, 0) + 1
+            if s.direction != "left":
+                not_left.append(f"原表第 {s.line} 个操作（第 {s.frame} 帧）{names.display(s.card)} ({s.col},{s.row})："
+                                f"原朝{AX.DIR_CN[s.direction]} → 游戏里实际朝左")
+            s.direction = None
+    dir_note = ""
+    if dropped:
+        dir_note = ("这些卡部署后游戏不让选朝向、直接朝左（客户端预制体 needSpecifyDirection = 0），原表写的朝向已去掉："
+                    + "、".join(f"{names.display(c)} {n} 处" for c, n in dropped.items()))
+        if not_left:
+            dir_note += (f"。其中 {len(not_left)} 处原表不是朝左，游戏里做不到，这条轴在游戏里的结果可能和引擎不同：\n"
+                         + "\n".join(not_left))
+    if not ax.bar:
+        from arkautoplay.names import TOKEN_OWNERS
+        seen, uses = [], {}
+        for s in ax.steps:
+            if s.op == "deploy":
+                uses[s.card] = uses.get(s.card, 0) + 1
+                if s.card not in seen:
+                    seen.append(s.card)
+        from arkautoplay.bar import RETURNS_BY_ITSELF, is_dig_card
+        ops = [c for c in seen if not c.startswith(("token_", "trap_"))]
+        level_cards = [c for c in seen if c.startswith("trap_") and not is_dig_card(c)]
+        ax.bar = ops + level_cards
+        for c in seen:
+            if c.startswith("token_"):
+                ax.tokens.setdefault(c, {"owner": TOKEN_OWNERS.get(c, ""), "stock": uses[c]})
+            elif is_dig_card(c):
+                ax.tokens.setdefault(c, {"owner": "", "stock": 0})
+            elif c.startswith("trap_") and c not in RETURNS_BY_ITSELF:
+                ax.tokens.setdefault(c, {"owner": "", "stock": uses[c]})
+        note = ("“卡栏:”是草稿（干员按出场顺序，关卡给的卡排在后面）：请改成开局时游戏里卡栏从左到右的真实顺序，找卡的模板按这个顺序学。\n"
+                "“召唤:”里的库存是轴里用到的次数（草稿），主人是内置表猜的；不对就改（召唤: 名字=主人:库存，关卡给的卡主人写“关卡”）。"
+                "书刀挖出的字卡（财字、兵字……）开局 0 张、不在卡栏上，库存写 0，书刀每用一次记账加一张。")
+    else:
+        note = ""
+    if dir_note:
+        note += "\n注意：" + dir_note
+    for d in ax.diagnostics:
+        note += "\n说明：" + d
+    n_todo = sum(1 for s in ax.steps if AX.TODO_MARK in s.note)
+    if n_todo:
+        note += (f"\n注意：有 {n_todo} 步标了“{AX.TODO_MARK}”（原表带条件或顺延：when / after / delay / retry / after_prev，"
+                 "或者朝向值认不出）。引擎实际在哪一帧做成的要看引擎的执行报告；这里按原表写的帧。实机按写的帧只做一次，"
+                 f"所以先把这些帧改成引擎实际执行的帧（或者直接用执行报告转），再删掉“{AX.TODO_MARK}”；没删之前 check 会报问题、跑不了。")
+    out = Path(a.out) if a.out else Path(a.src).with_suffix(".txt")
+    out.write_text(AX.dump_text(ax, names, header_note=f"由 {Path(a.src).name} 转换\n{note}".strip()), encoding="utf-8")
+    print(f"写了 {out}（{len(ax.steps)} 步）" + ("\n" + note if note else ""))
+    return 0
+
+
+def cmd_map(a):
+    from arkautoplay import draw, imgio
+    stage = load_stage(a.level)
+    if a.shot:
+        img = imgio.read_png(a.shot)
+        h, w = img.shape[:2]
+        pose = None
+        if a.side:
+            pose = load_side_pose(w, h)
+            if pose is None:
+                pose = CAM.side_pose_guesses(stage, w, h)[0]
+                print("没有侧视标定，用默认侧视模型")
+        out = draw.grid_overlay(img, stage, pose)
+    else:
+        out = draw.map_png(stage)
+    p = _out(a.out, f"map_{stage.level_id}{'_shot' if a.shot else ''}.png")
+    imgio.write_png(out, p)
+    print(f"写了 {p}")
+    return 0
+
+
+def cmd_demo(a):
+    from arkautoplay import draw, imgio
+    from arkautoplay.hud import Hud
+    names = Names.default()
+    ax = _load_axis(a.axis, names)
+    stage = load_stage(ax.level_id)
+    img = imgio.read_png(a.shot)
+    h, w = img.shape[:2]
+    out, recs, lines = draw.demo(img, ax, stage, Hud(w, h, a.ui), names, a.first, a.count)
+    p = _out(a.out, "demo.png")
+    imgio.write_png(out, p)
+    p.with_suffix(".json").write_text(json.dumps(recs, ensure_ascii=False, indent=1), encoding="utf-8")
+    print("\n".join(lines))
+    print(f"标注图 {p}；动作清单 {p.with_suffix('.json')}（只演示，没发任何输入）")
+    return 0
+
+
+def cmd_probe(a):
+    from arkautoplay import draw, imgio
+    from arkautoplay.hud import Hud
+    img = imgio.read_png(a.shot)
+    h, w = img.shape[:2]
+    res, out = draw.probe(img, Hud(w, h, a.ui))
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    p = _out(a.out, "probe.png")
+    imgio.write_png(out, p)
+    print(f"标注图 {p}")
+    return 0
+
+
+def cmd_calib_side(a):
+    from arkautoplay import draw, imgio, sidecal
+    from arkautoplay.hud import Hud
+    names = Names.default()
+    stage = load_stage(a.level)
+    img = imgio.read_png(a.shot)
+    h, w = img.shape[:2]
+    pos = a.position or (names.position(names.resolve(a.card)) if a.card else None) or "ALL"
+    if pos not in ("MELEE", "RANGED", "ALL"):
+        pos = "ALL"
+    t0 = time.time()
+    res = sidecal.auto_calibrate(img, stage, Hud(w, h, a.ui), pos)
+    print(f"部署位置 {pos}；用时 {time.time() - t0:.1f} 秒")
+    print(json.dumps({k: v for k, v in res.items() if k not in ("pose", "pairs")}, ensure_ascii=False, indent=1))
+    if "pose" in res:
+        out = draw.grid_overlay(img.copy(), stage, res["pose"])
+        p = _out(a.out, "calib_side.png")
+        imgio.write_png(out, p)
+        print(f"叠格线图 {p}（格线应该和绿格对齐）")
+        d = sidecal.pose_shift_tiles(stage, w, h, res["pose"], CAM.side_pose_guesses(stage, w, h)[0])
+        print(f"和默认侧视模型差 {d:.2f} 格")
+        if res["ok"] and d > 0.6:
+            print("差得太多（上限 0.6 格），不存：多半是截图时没按住卡，或者 --card / --position 给错了")
+            return 1
+        if res["ok"] and not a.no_save:
+            CAM.save_pose(side_pose_file(), stage, w, h, res["pose"], how=f"calib-side {Path(a.shot).name}", recall=res["recall"])
+            print(f"存了侧视标定 {side_pose_file()}（实战每次拖卡还会再自动标定，这个只当后备）")
+    return 0 if res.get("ok") else 1
+
+
+def _find_window():
+    from arkautoplay import winapi
+    hwnd = winapi.find_game_window()
+    if not hwnd:
+        raise SystemExit("没找到游戏窗口（标题含“明日方舟”或“Arknights”）。先打开游戏。")
+    return hwnd
+
+
+def cmd_shot(a):
+    from arkautoplay import imgio
+    from arkautoplay.capture import Grabber
+    hwnd = _find_window()
+    if a.delay > 0:
+        print(f"{a.delay} 秒后截图（这段时间可以去游戏里按住一张卡不放，截拖卡时的画面）")
+        time.sleep(a.delay)
+    g = Grabber(hwnd, a.backend).start()
+    img = g.grab()
+    g.stop()
+    if img is None:
+        print("没截到图")
+        return 1
+    p = _out(a.out, time.strftime("shot_%H%M%S.png"))
+    imgio.write_png(img, p)
+    dark = float((img.max(axis=2) < 8).mean())
+    print(f"截了 {img.shape[1]}×{img.shape[0]}（后端 {g.mode}）→ {p}" + ("；几乎全黑，换 --backend 试试" if dark > 0.95 else ""))
+    return 0
+
+
+def make_clock(kind, hwnd=None, fpd=None, log=print):
+    from arkautoplay import clock as CK
+    if kind == "http":
+        return CK.HttpClock()
+    return CK.SealClock(profile="auto", backend="auto", hwnd=hwnd, frames_per_dp=fpd, log=log)
+
+
+def cmd_clock(a):
+    hwnd = _find_window() if a.clock == "seal" else None
+    ck = make_clock(a.clock, hwnd, a.fpd)
+    ck.start()
+    t_end = time.time() + a.seconds
+    last = None
+    try:
+        while time.time() < t_end:
+            r = ck.latest()
+            key = (r.frame, r.paused, r.source)
+            if key != last:
+                print(f"{time.strftime('%H:%M:%S')}  帧 {r.frame}  {'' if r.frame is None else AX.fmt_time(r.frame):>10s}  "
+                      f"{'暂停' if r.paused else ('运行' if r.paused is False else '?')}  {'战斗中' if r.in_battle else '不在战斗'}  来源 {r.source}  {r.note}")
+                last = key
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        pass
+    ck.stop()
+    return 0
+
+
+NATIVE_SIZES = ((1920, 1080), (2560, 1440))
+SELECT_CHOICES = ("touch", "mouse", "click")
+SELECT_HELP = ("技能 / 撤退前怎么选中单位：touch = 触摸注入，点暂停键—点单位—点暂停键一瞬间做完（默认，帧操小助手的做法）；"
+               "mouse = 同样的意思用 ESC + 鼠标 + 暂停键；click = 暂停中直接用鼠标点")
+
+
+STOP_KEY_DEFAULT = "p"
+STOP_KEY_OK = (tuple("abcdefghijklmnopqrstuvwxyz") + tuple("0123456789") + tuple(f"f{i}" for i in range(1, 13))
+               + ("insert", "delete", "home", "end", "pgup", "pgdn", "pause"))
+STOP_KEY_HELP = ("急停键（默认 p；面板里设过的会记住，命令行也跟着用）。只能用字母、数字、F1–F12、Insert/Delete/Home/End/PgUp/PgDn/Pause，"
+                 "不能和游戏绑的键、程序要按的键（暂停、ESC、技能、撤退）相同")
+
+
+SERVER_HELP = ("读哪个区服的游戏按键设置：auto（默认；面板里选过的会记住）/ cn 国服·B服 / tc 繁中 / jp 日服 / kr 韩服 / en 国际服。"
+               "电脑上装了几个区服、键位又不一样时要指定")
+MENU_HELP = ("技能 / 撤退时截图看单位菜单开了、按键后关了：warn 只记日志（默认）；stop 觉得不对就停；off 不截图。"
+             "这个判断分不清菜单和特效、敌人移动，界限是估的，所以默认只记日志")
+
+
+def stop_key_problem(key, settings, game_keys=None):
+    """急停键能不能用。能用给 None，不能用给一句给人看的原因。
+    game_keys：{游戏功能: 键名}，游戏里所有绑了的键（gamesettings.read 的 keys 和 all_keys）。"""
+    from arkautoplay import gamesettings
+    from arkautoplay.winapi import VK
+    k = str(key or "").strip().lower()
+    if k not in STOP_KEY_OK or k not in VK:
+        return (f"急停键“{key}”不能用：只能用字母、数字、F1–F12、Insert、Delete、Home、End、PgUp、PgDn、Pause"
+                "（空格、ESC、回车、Tab、Shift、Ctrl、Alt 都不行）")
+    sent = {settings.pause_key: "暂停", settings.unpause_key: "取消暂停（步进、选中时按）", settings.skill_key: "技能",
+            settings.retreat_key: "撤退"}
+    if k in sent:
+        return f"急停键 {k.upper()} 和程序自己要按的“{sent[k]}”键相同：程序一按这个键就会触发急停。换一个"
+    for func, v in (game_keys or {}).items():
+        if v == k:
+            return f"急停键 {k.upper()} 是游戏里“{gamesettings.FUNC_CN.get(func, func)}”的键：按它会同时让游戏做那件事。换一个"
+    return None
+
+
+def stop_key_check(key, hwnd=None, server="auto"):
+    """面板改急停键时用：按游戏设置里的键查（读不到就按默认键位查）。"""
+    from arkautoplay import gamesettings
+    from arkautoplay.executor import Settings
+    s = Settings()
+    try:
+        g = gamesettings.read(hwnd, server)
+    except Exception:  # noqa: BLE001
+        g = {"keys": dict(gamesettings.DEFAULT_KEYS), "all_keys": {}}
+    for attr, func in gamesettings.USED:
+        if g["keys"].get(func):
+            setattr(s, attr, g["keys"][func])
+    return stop_key_problem(key, s, _game_keys(g))
+
+
+def _game_keys(g):
+    """急停键要避开的游戏键：读到的全部绑定，加上没读到时的默认值。"""
+    from arkautoplay import gamesettings
+    out = {**gamesettings.DEFAULT_OTHER, **gamesettings.DEFAULT_KEYS}
+    if g is not None:
+        out.update({f: v for f, v in g["keys"].items() if v})
+        out.update(g.get("all_keys", {}))
+    return out
+
+
+def saved_stop_key():
+    """面板里设过的急停键（存在 ArkAutoplay_work\\panel.json）；没设过用 p。命令行 --stop-key 优先。"""
+    try:
+        k = json.loads((work_dir() / "panel.json").read_text(encoding="utf-8")).get("stop_key")
+    except (OSError, ValueError, AttributeError):
+        k = None
+    return str(k or STOP_KEY_DEFAULT).strip().lower()
+
+
+def saved_server():
+    """面板里选过的区服（cn / tc / jp / kr / en，没选过是 auto）。命令行 --server 优先。"""
+    try:
+        v = json.loads((work_dir() / "panel.json").read_text(encoding="utf-8")).get("server")
+    except (OSError, ValueError, AttributeError):
+        v = None
+    return v or "auto"
+
+
+def apply_game_settings(settings, hwnd, log, info=None):
+    """从游戏自己的设置（注册表）读按键和帧率：按键跟着游戏走，帧率定步进间隔的下限（一个渲染帧）。
+    要按的三个键（暂停、技能、撤退）没绑、认不出、互相重复，或者几个区服键位不一样又没指定区服，都不跑。
+    最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。"""
+    from arkautoplay import gamesettings
+    try:
+        g = gamesettings.read(hwnd, settings.server)
+    except Exception as e:  # noqa: BLE001
+        log(f"读游戏设置出错（{e}），用默认键位")
+        g = None
+    if g is not None:
+        _apply_game_keys(settings, g, log, info)
+    else:
+        settings.min_gap_ms = max(settings.min_gap_ms, 17.0)
+    problem = stop_key_problem(settings.stop_key, settings, _game_keys(g))
+    if problem:
+        raise SystemExit(problem)
+    settings.stop_key = settings.stop_key.strip().lower()
+
+
+def _apply_game_keys(settings, g, log, info):
+    from arkautoplay import gamesettings
+    if g.get("ambiguous"):
+        lines = "；".join(f"{label}（{sid}）暂停 {k[0] or '未绑定'} / 技能 {k[1] or '未绑定'} / 撤退 {k[2] or '未绑定'}"
+                         for sid, label, k in g["ambiguous"])
+        raise SystemExit(f"注册表里有几个区服的按键设置，键位不一样：{lines}。程序分不清你在玩哪个区服：命令行加 --server "
+                         f"（{' / '.join(gamesettings.SERVER_IDS)}），面板在“区服”里选；或者在游戏里把这几个区服的键设成一样")
+    log(gamesettings.describe(g))
+    for n in g["notes"]:
+        log("注意：" + n)
+    k = g["keys"]
+    for attr, func in gamesettings.USED:
+        cn = gamesettings.FUNC_CN[func]
+        if k.get(func) == "":
+            raise SystemExit(f"游戏里“{cn}”没有绑定按键，先到游戏设置里绑定")
+        if k.get(func) is None:
+            raise SystemExit(f"游戏里“{cn}”绑的键程序认不出（{g.get('source', {}).get(func, '')}）：到游戏设置里换成字母、数字、"
+                             "空格、F1–F12 这类普通键")
+        setattr(settings, attr, k[func])
+    used = [(gamesettings.FUNC_CN[f], k[f]) for _, f in gamesettings.USED]
+    for i in range(len(used)):
+        for j in range(i + 1, len(used)):
+            if used[i][1] == used[j][1]:
+                raise SystemExit(f"游戏里“{used[i][0]}”和“{used[j][0]}”是同一个键 {used[i][1]}：程序分不清，先到游戏设置里改开")
+    for name, key in used[1:]:
+        if key == settings.unpause_key:
+            raise SystemExit(f"游戏里“{name}”绑的是 {key}：程序步进、选中时要用 {key} 取消暂停，会误按到{name}。先到游戏设置里换个键")
+    if settings.pause_key == settings.unpause_key:
+        settings.step_mode = "same_key"
+        log("注意：暂停键就是 ESC，步进改用同一个键按两下")
+    if g.get("fps"):
+        settings.min_gap_ms = max(settings.min_gap_ms, math.ceil(1000.0 / min(g["fps"], 120)))
+    else:
+        settings.min_gap_ms = max(settings.min_gap_ms, 17.0)       # 读不到帧率：按 60 帧算一个渲染帧
+        log("注意：读不到游戏帧率，步进间隔下限按 60 帧算（17 毫秒）")
+    if info is not None:
+        info["game_settings"] = {"server": g["server"], "keys": k, "source": g.get("source"), "fps": g["fps"],
+                                 "vsync": g["vsync"]}
+
+
+def start_stop_watcher(stop, settings, hwnd, log):
+    """命令行用的急停看门：急停键只在游戏窗口（或老式命令行窗口）在前台时算数；鼠标甩到左上角随时算。"""
+    from arkautoplay import winapi
+    con = winapi.console_window()
+    w = winapi.StopWatcher(stop, key=settings.stop_key, log=log, focus=lambda: {hwnd, con})
+    w.start()
+    log(f"急停：游戏在前台时按 {settings.stop_key.upper()}，或把鼠标甩到主屏幕左上角；命令行里也可以 Ctrl+C")
+    return w
+
+
+def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
+              clock=None, hwnd=None, report_path=None):
+    """mode：dry（离线演练）/ watch（跟看：真时钟、不发输入）/ live（实战）。clock/hwnd：面板已经开着的时钟和窗口（不会被清理）。
+    返回 (Executor, 清理函数)。"""
+    from arkautoplay import inputs
+    from arkautoplay.executor import Executor
+    names = Names.default()
+    ax = _load_axis(axis_path, names)
+    stage = load_stage(ax.level_id)
+    errs, warns = check_axis(ax, stage, names)
+    for w in warns:
+        log("提示：" + w)
+    if errs:
+        raise SystemExit("轴有问题，先改：\n" + "\n".join(errs))
+    stop_event = stop_event or threading.Event()
+    cleanup = []
+    info = {"mode": mode, "clock": clock_kind}
+    if mode == "dry":
+        from arkautoplay.clock import FakeClock
+        ck = FakeClock(speed=speed)
+        inp = inputs.NullInput(ck, log=log)
+        settings.max_clock_speed = max(settings.max_clock_speed, speed * 1.5 + 1)
+        ex = Executor(ax, stage, ck, inp, None, settings, names, log, status, stop_event, size=(1920, 1080),
+                      report_path=report_path, info=info)
+        return ex, lambda: None
+    hwnd = hwnd or _find_window()
+    from arkautoplay import winapi
+    from arkautoplay.capture import Grabber
+    _, _, w, h = winapi.client_rect(hwnd)
+    info["window"] = [w, h]
+    apply_game_settings(settings, hwnd, log, info)
+    if (w, h) not in NATIVE_SIZES:
+        log(f"注意：游戏画面是 {w}×{h}，不是 1920×1080 或 2560×1440。印章费用尺只有这两套配置，"
+            "时钟多半读不准（会退回费用条，要给 --fpd 每费帧数）。建议把游戏调成这两种分辨率之一")
+    ck = clock
+    if ck is None:
+        ck = make_clock(clock_kind, hwnd, fpd, log)
+        ck.start()
+        cleanup.append(ck.stop)
+    grab = None
+    if mode == "live":
+        g = Grabber(hwnd).start()
+        cleanup.append(g.stop)
+        grab = g.grab
+        info["capture"] = g.mode
+        log(f"整幅截图用 {g.mode}")
+        inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
+    else:
+        inp = inputs.NullInput(None, log=None)
+    shots = work_dir("shots")
+    ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
+                  side_pose=load_side_pose(w, h, log), size=(w, h), shots_dir=shots, report_path=report_path, info=info)
+
+    def done():
+        for f in reversed(cleanup):
+            try:
+                f()
+            except Exception:  # noqa: BLE001
+                pass
+    return ex, done
+
+
+def settings_from(a):
+    from arkautoplay.executor import Settings
+    s = Settings(ui_percent=a.ui, lead=a.lead, frame_offset=a.offset, max_late=a.max_late,
+                 start_group=max(0, (a.from_group or 1) - 1), select_mode=a.select, step_mode=a.step_mode,
+                 stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
+    if a.save_shots:
+        s.save_shots = True
+    if a.no_auto_side:
+        s.auto_side = False
+    return s
+
+
+def cmd_run(a):
+    from arkautoplay.executor import save_report
+    mode = "dry" if a.dry else ("live" if a.live else "watch")
+    logs = work_dir("logs")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    logf = (logs / f"run-{stamp}-{mode}.txt").open("w", encoding="utf-8")
+    rp = logs / f"run-{stamp}-{mode}.json"
+
+    def log(s):
+        line = f"{time.strftime('%H:%M:%S')} {s}"
+        print(line, flush=True)
+        logf.write(line + "\n")
+        logf.flush()
+
+    stop = threading.Event()
+    watcher = None
+    from arkautoplay import build_label
+    log(f"ArkAutoplay {build_label()}")
+    log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "跟看（读真时钟，不发任何输入）", "live": "实战（会发键鼠）"}[mode])
+    rep = {"result": "没开始"}
+    done = None
+    try:
+        hwnd = _find_window() if mode != "dry" else None
+        ex, done = build_run(a.axis, mode, settings_from(a), log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
+                             report_path=rp)
+        if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过
+            watcher = start_stop_watcher(stop, ex.s, hwnd, log)
+        if mode == "live":
+            from arkautoplay import winapi
+            winapi.bring_to_front(ex.inp.hwnd)
+        rep = ex.run(count=a.count)
+    except KeyboardInterrupt:
+        stop.set()
+        rep = {"result": "Ctrl+C 停止"}
+        save_report(rp, rep)
+    finally:
+        if done:
+            done()
+        if watcher:
+            watcher.stop()
+    log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
+    logf.close()
+    return 0 if rep.get("result") == "完成" else 1
+
+
+def cmd_step_test(a):
+    """只按暂停键和 ESC：战斗中暂停，用几种间隔各步进几次，量“取消暂停→暂停”一次走几帧，最后按暂停键继续。"""
+    if not a.live:
+        print("这一步会对游戏按暂停键和 ESC（暂停、步进），要加 --live 才会做。别的键鼠都不发。")
+        return 2
+    from arkautoplay import inputs, winapi
+    from arkautoplay.executor import Executor, Settings
+    hwnd = _find_window()
+    stop = threading.Event()
+    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server())
+    apply_game_settings(s, hwnd, print)
+    watcher = start_stop_watcher(stop, s, hwnd, print)
+    print(f"步进按法 {s.step_mode}，间隔下限 {s.min_gap_ms:g} 毫秒")
+    ck = make_clock(a.clock, hwnd, a.fpd)
+    ck.start()
+    inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
+    ex = Executor(AX.Axis(steps=[]), None, ck, inp, None, s, None, print, stop_event=stop)
+    rows = []
+    late_read = None
+    try:
+        print("进一局战斗（别暂停），然后点一下游戏窗口。等时钟读到战斗……")
+        winapi.bring_to_front(hwnd)
+        ex._wait_battle()
+        ex._wait_foreground(10 ** 9)
+        cur = ex._pause_now()
+        print(f"暂停在第 {cur} 帧")
+        for gap in a.gaps:
+            adv = []
+            for _ in range(a.taps):
+                ex.gap = gap
+                ex._tap_step()
+                nxt, st = ex._settle(time.perf_counter())
+                if st == "running":
+                    adv.append("两下只算了一下")
+                    inp.key(s.pause_key)
+                    nxt, st = ex._settle(time.perf_counter())
+                    if st != "paused":
+                        raise inputs.Abort("补按暂停后游戏没停下")
+                    cur = nxt
+                    continue
+                if st != "paused":
+                    raise inputs.Abort(f"步进后判断不了状态（第 {nxt} 帧）")
+                adv.append(nxt - cur)
+                cur = nxt
+            rows.append((max(gap, s.min_gap_ms), adv))
+            print(f"间隔 {max(gap, s.min_gap_ms):5.1f} 毫秒：每次走 {adv} 帧")
+        ex._sleep(500)                                       # 读数晚到：0.5 秒后再读一次，和最后的判断比
+        r = ck.latest()
+        late_read = None if r.frame is None else r.frame - cur
+        if late_read:
+            print(f"注意：0.5 秒后时钟读到 {r.frame}，比刚才判断的 {cur} 多 {late_read} 帧——时钟读数有延迟，"
+                  "执行器的 settle_guard_ms 要调大；把记录发回来")
+        ex._resume()
+        print(f"按了{ex._pk()}继续。")
+    except inputs.Abort as e:
+        print(f"停止：{e}")
+    finally:
+        ck.stop()
+        watcher.stop()
+    p = work_dir("logs") / time.strftime("step-test-%Y%m%d-%H%M%S.json")
+    p.write_text(json.dumps({"rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
+                            ensure_ascii=False, indent=1), encoding="utf-8")
+    good = [g for g, v in rows if v and all(x == 1 for x in v)]
+    print(f"记录 {p}")
+    print(f"每次正好走 1 帧的间隔：{good}" if good else "没有哪个间隔每次都正好走 1 帧（执行器会自动调间隔；把记录发回来看看）")
+    return 0
+
+
+def cmd_select_test(a):
+    """只测“能不能选中单位”：战斗中暂停，用指定的方式选中某一格上的单位，截一张图，不按技能 / 撤退键。"""
+    if not a.live:
+        print("这一步会对游戏发输入（暂停、选中单位），要加 --live 才会做。不会按技能和撤退键。")
+        return 2
+    from arkautoplay import inputs, winapi
+    from arkautoplay.capture import Grabber
+    from arkautoplay.executor import Executor, Settings
+    stage = load_stage(a.level)
+    tile = AX.parse_tile(a.tile, height=stage.height)
+    if tile is None:
+        print(f"格子写法看不懂：{a.tile}")
+        return 2
+    if not (0 <= tile[0] < stage.width and 0 <= tile[1] < stage.height):
+        print(f"格子 ({tile[0]},{tile[1]}) 不在地图里（这关 {stage.width} 列 × {stage.height} 行，列、行都从 0 数）")
+        return 2
+    hwnd = _find_window()
+    _, _, w, h = winapi.client_rect(hwnd)
+    p = CAM.Projector(stage, w, h).tile(*tile)
+    if not all(map(math.isfinite, p)) or not (0 <= p[0] < w and 0 <= p[1] < h):
+        print(f"格子 ({tile[0]},{tile[1]}) 投到了游戏画面外 ({p[0]:.0f}, {p[1]:.0f})，不点")
+        return 2
+    stop = threading.Event()
+    s = Settings(select_mode=a.select, ui_percent=a.ui, stop_key=a.stop_key or saved_stop_key(),
+                 server=a.server or saved_server())
+    apply_game_settings(s, hwnd, print)
+    watcher = start_stop_watcher(stop, s, hwnd, print)
+    ck = make_clock(a.clock, hwnd, None)
+    ck.start()
+    g = Grabber(hwnd).start()
+    inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
+    ex = Executor(AX.Axis(steps=[], level_id=a.level), stage, ck, inp, g.grab, s, Names.default(), print, stop_event=stop,
+                  size=(w, h), shots_dir=work_dir("shots"))
+    try:
+        print(f"先在 ({tile[0]},{tile[1]}) 放一个干员，然后点一下游戏窗口（别暂停）。选中方式：{a.select}")
+        winapi.bring_to_front(hwnd)
+        ex._wait_battle()
+        ex._wait_foreground(10 ** 9)
+        cur = ex._pause_now()
+        ex._sleep(300)
+        img0 = g.grab()
+        f = ex._select_unit(p)
+        ex._sleep(400)
+        img = g.grab()
+        shot = ex._save(img, f"select_{a.select}") if img is not None else None
+        if f is None:
+            print(f"暂停在第 {cur} 帧，click 方式不碰暂停，不核对帧")
+        else:
+            print(f"暂停在第 {cur} 帧，选中后第 {f} 帧" + (f"（走了 {f - cur} 帧）" if f != cur else ""))
+        from arkautoplay.executor import menu_diff
+        d = menu_diff(img0, img)
+        if d is not None:
+            print(f"选中前后画面中间变了 {d:.0%}（实战里低于 {s.menu_diff_limit:.0%} 会当成“没选中”；把这个数告诉我们，用来定界限）")
+        print(f"截图 {shot}：看这个单位有没有被选中（出现技能 / 撤退按钮）。没有就换一种 --select 再试。")
+        print("游戏留在暂停、菜单可能开着：菜单开着时游戏是慢动作，先手动关掉菜单（点空地或按 ESC，看哪个管用，也告诉我们）再继续。")
+    except inputs.Abort as e:
+        print(f"停止：{e}")
+    finally:
+        g.stop()
+        ck.stop()
+        watcher.stop()
+    return 0
+
+
+def cmd_selftest(_a):
+    from arkautoplay import selftest
+    return selftest.main()
+
+
+def cmd_panel(_a):
+    from arkautoplay import panel
+    return panel.main()
+
+
+def _utf8_stdout():
+    """输出被重定向到文件 / 管道 / NUL 时，Windows 默认按系统区域编码（英文系统是 cp1252），中文会报错；统一改成 UTF-8。
+    直接在控制台里运行时 Python 走控制台的宽字符接口，编码本来就报 utf-8，不会被改。"""
+    for s in (sys.stdout, sys.stderr):
+        try:
+            if s is not None and (s.encoding or "").lower().replace("-", "") != "utf8":
+                s.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def main(argv=None):
+    _utf8_stdout()
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        return cmd_panel(None)
+    ap = argparse.ArgumentParser(prog="ArkAutoplay-cli", description=f"ArkAutoplay {__version__}：照着逐帧轴在明日方舟 PC 客户端上自动操作")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("panel", help="打开小面板（默认）")
+    sub.add_parser("selftest", help="自检（不连游戏）")
+    p = sub.add_parser("check", help="检查轴文件")
+    p.add_argument("axis")
+    p.add_argument("--list", action="store_true", help="列出每一步")
+    p = sub.add_parser("grid-guess", help="格子写法拿不准时，试各种写法，看哪种最说得通")
+    p.add_argument("axis")
+    p.add_argument("--top", type=int, default=6)
+    p = sub.add_parser("convert", help="把轴（引擎 JSON / CSV / 文本）转成文本格式")
+    p.add_argument("src")
+    p.add_argument("-o", "--out")
+    p.add_argument("--level", help="关卡 id（默认 level_crisis_v2_05-01）")
+    p = sub.add_parser("map", help="画格子示意图（--shot 给截图时叠格线）")
+    p.add_argument("--level", default="level_crisis_v2_05-01")
+    p.add_argument("--shot")
+    p.add_argument("--side", action="store_true", help="截图是拖卡时的侧视画面")
+    p.add_argument("-o", "--out")
+    for name, hp in (("demo", "演示：把轴的前几组动作画到截图上"), ("probe", "读截图：暂停、费用条、卡宽、绿格")):
+        p = sub.add_parser(name, help=hp)
+        p.add_argument("--shot", required=True)
+        p.add_argument("--ui", type=float, default=90, help="游戏设置里的界面缩放（90 或 100，默认 90）")
+        p.add_argument("-o", "--out")
+        if name == "demo":
+            p.add_argument("--axis", required=True)
+            p.add_argument("--first", type=int, default=0, help="从第几组开始（同一帧算一组，从 0 数）")
+            p.add_argument("--count", type=int, default=3)
+    p = sub.add_parser("calib-side", help="用拖卡时的截图标定侧视")
+    p.add_argument("--shot", required=True)
+    p.add_argument("--card", help="截图里拖的是哪张卡（决定看近战位还是远程位）")
+    p.add_argument("--position", choices=("MELEE", "RANGED", "ALL"))
+    p.add_argument("--level", default="level_crisis_v2_05-01")
+    p.add_argument("--ui", type=float, default=90)
+    p.add_argument("--no-save", action="store_true")
+    p.add_argument("-o", "--out")
+    p = sub.add_parser("shot", help="截游戏画面（不发输入）")
+    p.add_argument("--delay", type=float, default=0)
+    p.add_argument("--backend", default="auto", choices=("auto", "wgc", "bitblt"))
+    p.add_argument("-o", "--out")
+    p = sub.add_parser("clock", help="看时钟读数（不发输入）")
+    p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--clock", default="seal", choices=("seal", "http"), help="seal = 内置印章费用尺；http = 读已开着的尺子 exe")
+    p.add_argument("--fpd", type=int, help="非涤墨关卡退回费用条时，每费多少帧")
+    p = sub.add_parser("run", help="执行轴：默认跟看（不发输入），--dry 离线演练，--live 实战")
+    p.add_argument("axis")
+    p.add_argument("--live", action="store_true", help="实战：真的发键鼠")
+    p.add_argument("--dry", action="store_true", help="离线演练：模拟时钟，不连游戏")
+    p.add_argument("--speed", type=float, default=10.0, help="离线演练时模拟时钟的倍速")
+    p.add_argument("--ui", type=float, default=90)
+    p.add_argument("--lead", type=int, default=20, help="提前几帧暂停")
+    p.add_argument("--offset", type=int, default=0, help="时钟帧 = 轴帧 + 轴文件偏移 + 这个数")
+    p.add_argument("--clock", default="seal", choices=("seal", "http"))
+    p.add_argument("--fpd", type=int)
+    p.add_argument("--save-shots", action="store_true")
+    p.add_argument("--no-auto-side", action="store_true")
+    p.add_argument("--count", type=int, help="只做几组（同一帧算一组）")
+    p.add_argument("--from", dest="from_group", type=int, help="从第几组开始（从 1 数，日志里“[组 N/总数]”的 N）；战斗中途接着跑必须给")
+    p.add_argument("--max-late", type=int, default=2, help="停下时超过目标帧多于这么多帧就停（默认 2，负数 = 不管）")
+    p.add_argument("--select", choices=SELECT_CHOICES, default="touch", help=SELECT_HELP)
+    p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys",
+                   help="步进按法：two_keys = ESC 取消暂停、暂停键再暂停（默认）；same_key = 暂停键按两下")
+    p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
+    p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
+    p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")
+    p.add_argument("--select", choices=SELECT_CHOICES, default="touch", help=SELECT_HELP)
+    p.add_argument("--level", default="level_crisis_v2_05-01")
+    p.add_argument("--ui", type=float, default=90)
+    p.add_argument("--clock", default="seal", choices=("seal", "http"))
+    p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
+    p = sub.add_parser("step-test", help="量一次步进走几帧（只按暂停键和 ESC，要加 --live）")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys")
+    p.add_argument("--gaps", type=int, nargs="+", default=[10, 20, 30, 40, 55], help="试哪些间隔（毫秒）")
+    p.add_argument("--taps", type=int, default=5, help="每种间隔步进几次")
+    p.add_argument("--clock", default="seal", choices=("seal", "http"))
+    p.add_argument("--fpd", type=int)
+    p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
+    a = ap.parse_args(argv)
+    fn = {"panel": cmd_panel, "selftest": cmd_selftest, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
+          "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
+          "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
+    try:
+        return fn(a)
+    except AX.AxisError as e:
+        print(f"轴文件有错：{e}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

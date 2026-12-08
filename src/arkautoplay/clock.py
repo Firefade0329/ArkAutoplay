@@ -1,0 +1,211 @@
+"""游戏内时钟。
+
+- SealClock（默认）：在本进程里跑队友印章费用尺的 RulerEngine（截图后端 + OrangeClock），后台线程按 60 Hz 取样。
+  涤墨里用顶部印章条当主时钟（1200 帧一圈），别的关卡、非原生分辨率时它自己退回右下角费用条（要给每费帧数）。
+- HttpClock：如果队友的尺子 exe 已经开着，读它的本地接口 http://127.0.0.1:2606/（totalElapsedFrames 等）。
+- FakeClock：离线演练用，模拟一局在跑的游戏（每秒 30 帧，空格切换暂停），配合 inputs.NullInput 检查执行逻辑。
+
+统一读数 Reading：frame（战斗开始为 0 的逻辑帧；读不到为 None）、paused、in_battle、source、t（取样时刻）。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass
+
+from arkautoplay.paths import setup_ruler_path
+
+setup_ruler_path()
+
+
+@dataclass
+class Reading:
+    frame: int | None
+    paused: bool | None
+    in_battle: bool
+    source: str
+    t: float
+    note: str = ""
+
+
+class SealClock:
+    """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。"""
+
+    def __init__(self, profile="auto", backend="auto", hwnd=None, frames_per_dp=None, hz=None, log=print):
+        self.profile_name = profile
+        self.backend_name = backend
+        self.hwnd = hwnd
+        self.frames_per_dp = frames_per_dp
+        self.hz = hz
+        self.log = log
+        self._lock = threading.Lock()
+        self._latest = Reading(None, None, False, "idle", time.perf_counter(), "未启动")
+        self._stop = threading.Event()
+        self._thread = None
+        self.error = None
+        self.engine = None
+
+    def _build(self):
+        from ark_costruler.capture.registry import create_backend
+        from ark_costruler.cli import _auto_select_pc_profile
+        from ark_costruler.config import resolve_profile
+        from ark_costruler.core.engine import RulerEngine
+
+        name = _auto_select_pc_profile(requested_profile=self.profile_name, hwnd=self.hwnd)
+        profile = resolve_profile(name, None)
+        kwargs = {"hwnd": self.hwnd} if self.hwnd else {}
+        backend = create_backend(self.backend_name, profile=profile, **kwargs)
+        backend.start()
+        clock = None
+        if self.frames_per_dp:
+            from ark_costruler.core.clock import OrangeClock
+            from ark_costruler.core.costbar import CostBarFallback
+
+            lut, alt = RulerEngine._load_profile_luts(profile)
+            clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp)))
+        engine = RulerEngine(profile=profile, backend=backend, clock=clock) if clock else RulerEngine(profile=profile, backend=backend)
+        return profile, backend, engine
+
+    def _run(self):
+        try:
+            profile, backend, self.engine = self._build()
+        except Exception as e:  # noqa: BLE001
+            self.error = f"时钟启动失败：{type(e).__name__}: {e}"
+            self.log(self.error)
+            return
+        period = 1.0 / float(self.hz or profile.capture.target_hz or 60.0)
+        self.log(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}")
+        try:
+            while not self._stop.is_set():
+                t0 = time.perf_counter()
+                try:
+                    snap = self.engine.tick()
+                except Exception as e:  # noqa: BLE001
+                    with self._lock:
+                        self._latest = Reading(None, None, False, "error", t0, f"{type(e).__name__}: {e}")
+                    time.sleep(0.2)
+                    continue
+                if snap is not None:
+                    r = snap.reading
+                    src = getattr(r.source, "value", str(r.source))
+                    frame = snap.adjusted_total_frame if src != "idle" else None
+                    with self._lock:
+                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note)
+                dt = time.perf_counter() - t0
+                if dt < period:
+                    time.sleep(period - dt)
+        finally:
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def start(self):
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="seal-clock", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+    def latest(self):
+        with self._lock:
+            return self._latest
+
+    def ui_scaler(self):
+        """队友时钟认出的界面缩放（0.9 / 1.0）；还没锁定给 None。"""
+        try:
+            return float(self.engine.clock.active_ui_scaler) if self.engine is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def trace(self, limit=600):
+        """时钟最近的读数记录（出事时存下来排查）。"""
+        try:
+            return self.engine.get_trace(limit=limit) if self.engine is not None else []
+        except Exception as e:  # noqa: BLE001
+            return [{"error": str(e)}]
+
+
+class HttpClock:
+    def __init__(self, url="http://127.0.0.1:2606/", timeout=0.2):
+        self.url = url
+        self.timeout = timeout
+        self.error = None
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def latest(self):
+        t = time.perf_counter()
+        try:
+            with urllib.request.urlopen(self.url, timeout=self.timeout) as r:      # 只连本机
+                s = json.loads(r.read().decode("utf-8"))
+        except (OSError, ValueError) as e:
+            return Reading(None, None, False, "error", t, str(e))
+        st = str(s.get("battleState") or "")
+        paused = True if "paus" in st.lower() else (False if st else None)
+        return Reading(s.get("totalElapsedFrames"), paused, bool(s.get("isRunning")), "http", t, st)
+
+
+class FakeClock:
+    """模拟一局游戏：运行中按墙钟每秒 30×speed 帧，空格切换暂停。给离线演练和测试用。
+
+    ideal_step=True 时模拟“理想的步进”：用快速按法（tap=True，执行器步进 / 选中时的按法）取消暂停、0.2 秒内又暂停，
+    正好走 1 帧（不管 speed）；5 毫秒内又暂停（选中单位那一瞬间）不走帧。
+    这只是为了检查执行器的流程；真游戏一次步进走几帧要真机测（README“真机测试”第 6 步）。"""
+
+    def __init__(self, speed=1.0, start_frame=0, ideal_step=True, paused=False):
+        self.speed = speed
+        self.ideal_step = ideal_step
+        self._frame = float(start_frame)
+        self._paused = paused
+        self._t = time.perf_counter()
+        self._resumed_at = -1e9
+        self._tap_resume = False
+        self._frame_at_resume = self._frame
+        self._lock = threading.Lock()
+        self.error = None
+        self.events = []
+
+    def _advance(self):
+        now = time.perf_counter()
+        if not self._paused:
+            self._frame += (now - self._t) * 30.0 * self.speed
+        self._t = now
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def toggle_pause(self, tap=False):
+        with self._lock:
+            self._advance()
+            now = time.perf_counter()
+            if self._paused:
+                self._paused = False
+                self._resumed_at = now
+                self._tap_resume = tap
+                self._frame_at_resume = self._frame
+            else:
+                if self.ideal_step and tap and self._tap_resume and now - self._resumed_at < 0.2:
+                    if now - self._resumed_at < 0.005:            # “取消暂停—点单位—再暂停”那一瞬间：不走帧
+                        self._frame = self._frame_at_resume
+                    else:
+                        self._frame = float(int(self._frame_at_resume) + 1)
+                self._paused = True
+            self.events.append(("pause" if self._paused else "resume", int(self._frame)))
+
+    def latest(self):
+        with self._lock:
+            self._advance()
+            return Reading(int(self._frame), self._paused, True, "fake", time.perf_counter())

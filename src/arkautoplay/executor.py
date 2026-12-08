@@ -1,0 +1,1029 @@
+"""执行器：照着轴，在游戏里“暂停 → 一帧一帧步进到目标帧 → 暂停中做完这一帧的所有操作 → 继续”。
+
+每一组（同一帧的几步）：
+1. 运行中等到 目标帧 − 提前量（默认 20 帧），确保暂停（游戏已经暂停就不按暂停键；按了要看到时钟说暂停才算数）；
+2. 反复“ESC 按下取消暂停 → 隔几毫秒 → 暂停键按下再暂停”（step_mode=two_keys；same_key 是暂停键按两下），
+   每次走 0–1 帧，直到时钟读到目标帧（走了 0 帧就把间隔拉长，走多了就缩短）。每次步进后都要看到“暂停且帧不变”；
+   两下只被认了一下（游戏在跑）就补按一下再确认；
+3. 超过目标帧多于 max_late（默认 2）帧就停，游戏留在暂停；
+4. 按文件顺序做这一帧的每一步：
+   - 部署：截一张当前画面找卡（开局第一次部署前按“卡栏:”学的模板；认不到才用记账的卡位）→ 按住卡往上提一点
+     （游戏进入拖卡：镜头转侧视、能放的格亮绿）→ 截图用绿格自动标定侧视（结果和已接受的位姿相差不大才用）
+     → 拖到目标格松手 → 朝朝向划一下；
+   - 技能 / 撤退：一瞬间“取消暂停—点单位—再暂停”选中单位（select_mode：touch / mouse / click），按技能 / 撤退键；
+     有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
+5. 下一组离得很近（不到提前量）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
+每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
+日志里只说“已发输入”：游戏有没有真的做成，程序核对不了。
+
+没有暂停能力的输入（NullInput 且不带模拟时钟）走“跟看”：不暂停、不发输入，只在时钟走到每组的帧时打印该做什么，
+用来对时、核对轴。任何一步出错就停下（游戏多半留在暂停状态，可以手动接着打），停的时候存一张截图和时钟最近的记录。
+
+时钟读数 1 秒没更新、帧倒退、帧跳得比游戏最快速度还快，都当时钟出错，停下（中途重新锁定可能差 1200 帧的整数倍）。
+战斗已经开始了一阵（超过 midway_limit 帧）才开始跑时，要指定从第几组开始（start_group），并核对时钟和那一组对得上。
+
+下面这些是推断，没实测（要真机测，README“真机测试”）：一次“取消暂停→暂停”走几帧；拖卡时镜头转侧视、松手后
+朝向选择期间镜头还在侧视；三种选中方式哪种管用；按技能 / 撤退键后菜单关不关；截图核对菜单的界限；
+操作完镜头回到普通视角要多久。
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from dataclasses import asdict, dataclass
+
+from arkautoplay import __version__
+from arkautoplay import camera as CAM
+from arkautoplay import sidecal
+from arkautoplay import vision as V
+from arkautoplay.bar import BarTracker
+from arkautoplay.clock import Reading
+from arkautoplay.hud import Hud
+from arkautoplay.inputs import Abort, NullInput
+
+
+
+def precise_sleep(ms):
+    """准一点的等待（步进“跑多久”靠它）：剩 3 毫秒以上时睡 1 毫秒，最后忙等。"""
+    end = time.perf_counter() + ms / 1000.0
+    while True:
+        left = end - time.perf_counter()
+        if left <= 0:
+            return
+        if left > 0.003:
+            time.sleep(0.001)
+
+
+def menu_diff(a, b):
+    """两张同样大小的截图（都在暂停中截的）变了多少：取画面中间那块（去掉顶上 12% 的按钮栏和底下 22% 的卡栏），
+    分成 32×18 块，平均亮度差超过 12 的块占几成。选中单位时镜头转侧视、左边弹出干员面板，大部分块会变；
+    菜单关了、只是一个单位撤走或技能图标变了，只有几块变（推断，没实测；界限 Settings.menu_diff_limit）。
+    两张大小不同或缺一张给 None。"""
+    import numpy as np
+    if a is None or b is None or a.shape != b.shape:
+        return None
+    h = a.shape[0]
+    y0, y1 = int(h * 0.12), int(h * 0.78)
+    ga = a[y0:y1, :, :3].astype(np.float32).mean(axis=2)
+    gb = b[y0:y1, :, :3].astype(np.float32).mean(axis=2)
+    by, bx = 18, 32
+    hh, ww = ga.shape[0] // by * by, ga.shape[1] // bx * bx
+    if hh == 0 or ww == 0:
+        return None
+    ga = ga[:hh, :ww].reshape(by, hh // by, bx, ww // bx).mean(axis=(1, 3))
+    gb = gb[:hh, :ww].reshape(by, hh // by, bx, ww // bx).mean(axis=(1, 3))
+    return float((np.abs(ga - gb) > 12).mean())
+
+
+# 朝向选择器的摇杆（客户端 2.7.81，机器码 + 预制体 `battle/[pack]common.ab`）：
+# - 半径 = 预制体 `joystick` 的 sizeDelta.x 426 × 0.5 = 213（`ETCJoystick.GetRadius`，radiusBase 0 = 按宽）；
+# - 偏移 = 手指当前位置 − 按下位置，单位是屏幕像素、不按画布缩放，取整后超过半径按半径截（`ETCJoystick.OnDrag`，
+#   预制体 isNoReturnThumb、isNoOffsetThumb 都是 0）；
+# - 送给 `UIDirectionSelector.OnJoystickMove` 的值 = 偏移 / 半径（`ETCJoystick.UpdateJoystick`；`ETCAxis.UpdateAxis`
+#   在预制体参数下原样传：deadValue 0、valueMethod 0、不反向、无惯性、isValueOverTime 0）；
+# - `OnJoystickMove` 先看 x 超没超 ±0.5（右 / 左），再看 y（上 / 下）；都没超就算没选，松手什么也不做。
+# 所以：主方向要从按下点划过 106.5 像素，和分辨率、离格子多远无关；比的是屏幕上的横、纵分量，不是地图轴线。
+JOY_RADIUS_PX = 213.0
+JOY_PICK_PX = 0.5 * JOY_RADIUS_PX
+SWIPE_MIN_PX = 130.0            # 被画面边缘截短后低于这个就不划（106.5 再留余量）
+SCREEN_DIR = {"up": (0.0, -1.0), "right": (1.0, 0.0), "down": (0.0, 1.0), "left": (-1.0, 0.0)}   # 截图坐标：y 向下
+
+
+def direction_swipe(pr, col, row, direction, length_px, w, h):
+    """松手后选朝向的手势：起点 = 这一格中心（按这一格的真实高度投影，高台 z=−0.4），终点 = 沿**屏幕**轴线走
+    length_px 像素（夹在画面里）。依据见上面摇杆常量的注释。
+
+    cdfd522 以前按“格”算长度（1ea436c 是 1.5 格、终点按终点那一格的高度；cdfd522 是 2 格、同一高度）：屏幕上的长度随窗口
+    大小和远近变，往上划（远处的行在屏幕上更挤）最短。1280×720 下可露希尔 (3,3) 往上只有约 99 像素，过不了 106.5；
+    伊内丝 (4,3) 往右约 119 像素，过得了——和队友的反馈对得上，但队友的窗口大小不知道（推断，没在真机上验证）。"""
+    b = pr.tile(col, row)
+    ux, uy = SCREEN_DIR[direction]
+    e = (b[0] + ux * length_px, b[1] + uy * length_px)
+    e = (min(max(e[0], 5.0), w - 6.0), min(max(e[1], 5.0), h - 6.0))
+    return b, e
+
+
+def mark_swipe(img, b, e):
+    """排查用：在截图上标出朝向手势的按下点（红十字）和终点（蓝十字）。"""
+    out = img.copy()
+    h, w = out.shape[:2]
+    for (x, y), color in ((b, (255, 0, 0)), (e, (0, 0, 255))):
+        x, y = int(round(x)), int(round(y))
+        out[max(0, y - 1):min(h, y + 2), max(0, x - 14):min(w, x + 15), :3] = color
+        out[max(0, y - 14):min(h, y + 15), max(0, x - 1):min(w, x + 2), :3] = color
+    return out
+
+
+@dataclass
+class Settings:
+    ui_percent: float = 90          # 游戏设置里的界面缩放（PC 默认 90%）
+    lead: int = 20                  # 提前多少帧暂停
+    frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
+    start_group: int = 0            # 从第几组开始（从 0 数；命令行 --from 从 1 数）
+    max_late: int = 2               # 停下时超过目标帧多于这么多帧就不做、停下（负数 = 不管）
+    pause_key: str = "space"        # 游戏里的暂停键（开跑前从游戏设置读）
+    unpause_key: str = "esc"        # 步进 / 选中时用来“取消暂停”的另一个键（参考工具说 ESC 在战斗里也切换暂停，没实测）
+    server: str = "auto"            # 读哪个区服的游戏设置：auto / cn / tc / jp / kr / en（几个区服键位不同时要指定）
+    skill_key: str = "e"
+    retreat_key: str = "q"
+    stop_key: str = "p"             # 急停键（winapi.StopWatcher 读）：不能和上面这些键、游戏绑的键相同（cli.stop_key_problem）
+    step_mode: str = "two_keys"     # two_keys：按下 ESC 取消暂停、隔 gap 按下暂停键再一起松开；same_key：同一个键按两下
+    select_mode: str = "touch"      # 技能 / 撤退前怎么选中单位（暂停时直接点选不中，要一瞬间取消暂停—点单位—再暂停）：
+    #                                 touch：触摸注入点暂停键左半、点单位、点暂停键右半（帧操小助手就这么做）；
+    #                                 mouse：ESC 按下 → 鼠标点单位 → 暂停键按下；click：暂停中直接用鼠标点
+    pause_touch_dx: float = 35.0    # touch 模式点暂停键时离中心左右各多少（参考单位；暂停键点击体宽 140，客户端数据）
+    step_gap_ms: float = 30.0       # 步进时“取消暂停→暂停”之间等多久（初值，会自动调）
+    min_gap_ms: float = 9.0         # 间隔下限：一个渲染帧（开跑前按游戏帧率改），太短两下会落进同一渲染帧
+    key_hold_ms: int = 8            # same_key 模式每次按多久
+    settle_ms: int = 700            # 按暂停键后最多等多久确认状态
+    settle_guard_ms: int = 80       # 按暂停键后这么久之内的读数不算（时钟读数有延迟；真机 step-test 量了再调）
+    settle_span_ms: int = 40        # “暂停且帧不变”要连续看到这么久
+    occluded_still_ms: int = 400    # 选中后印章条被挡住时，费用条推的帧要连续这么久不动才算停着（0.2 倍速慢动作约 2 帧）
+    lift_px: float = 60.0           # 按住卡后先往上提多少像素（1080p 参考单位）
+    hold_wait_ms: int = 350         # 提起卡后等镜头转完再截图
+    drag_ms: int = 350
+    swipe_wait_ms: int = 250        # 松手后等朝向选择出现
+    swipe_ms: int = 150
+    swipe_px: float = 260.0         # 朝向手势沿屏幕轴线划多少像素（摇杆半径 213、过 106.5 才算选上，见 direction_swipe）
+    after_deploy_ms: int = 450      # 部署完等镜头转回普通视角
+    select_wait_ms: int = 300       # 点选单位后等面板出来
+    action_gap_ms: int = 200
+    card_threshold: float = 0.6
+    auto_side: bool = True          # 每次拖卡都用绿格自动标定侧视
+    side_first_limit: float = 0.6   # 第一次自动标定：和默认侧视模型最多差几格才用
+    side_next_limit: float = 0.35   # 之后：和已接受的位姿最多差几格才用
+    max_steps: int = 600            # 一组最多步进多少次
+    save_shots: bool = False        # 每次拖卡的截图都存下来（排查用）
+    stale_s: float = 1.0            # 时钟读数多久没更新算停了
+    max_clock_speed: float = 2.5    # 时钟帧最快每秒涨 30×这个数，再快就当跳变（离线演练按模拟倍速放宽）
+    midway_limit: int = 600         # 开始时战斗已经过了这么多帧，又没指定从第几组开始，就不跑
+    menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
+    menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
+    fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
+
+
+class StepError(RuntimeError):
+    pass
+
+
+class Executor:
+    def __init__(self, axis, stage, clock, inp, grab=None, settings=None, names=None, log=print, status=None,
+                 stop_event=None, side_pose=None, size=None, shots_dir=None, report_path=None, info=None):
+        self.axis, self.stage, self.clock, self.inp, self.grab = axis, stage, clock, inp, grab
+        self.s = settings or Settings()
+        self.names = names
+        self.log = log
+        self.status_cb = status
+        self.stop_event = stop_event or threading.Event()
+        self.side_pose = side_pose
+        self.side_accepted = side_pose is not None
+        self.size = size                                    # (w, h)；有截图时以截图为准
+        self.shots_dir = shots_dir
+        self.report_path = report_path
+        self.info = dict(info or {})
+        self.bar = BarTracker(axis.bar, axis.tokens, axis.steps)
+        self.cards = V.CardBar()
+        self.learned = False
+        self.occupied = set()
+        self.gap = max(self.s.step_gap_ms, self.s.min_gap_ms)
+        self.last_steps = 0
+        self.watch = isinstance(inp, NullInput) and inp.fake is None
+        self.report = []
+        self.state = "准备"
+        self.idx = 0
+        self.groups = axis.groups()
+        self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
+        self._armed = False
+        self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
+        self._target = None
+        self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：只记日志
+        self._src0 = None                                   # 开始时的时钟来源：中途从印章条退回费用条就停
+        self.t_start = time.time()
+
+    # —— 小工具 ——
+    def _name(self, cid):
+        return self.names.display(cid) if (self.names and cid) else (cid or "")
+
+    def _step_text(self, st):
+        return st.text(self.names)
+
+    def _status(self, **kw):
+        if self.status_cb:
+            try:
+                self.status_cb(dict(state=self.state, idx=self.idx, total=len(self.groups), gap=round(self.gap, 1), **kw))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _check_stop(self):
+        if self.stop_event.is_set():
+            raise Abort(f"急停（{self.s.stop_key.upper()} 键 / 鼠标甩到左上角 / 停止按钮）")
+
+    def _sleep(self, ms):
+        end = time.perf_counter() + ms / 1000.0
+        while True:
+            self._check_stop()
+            left = end - time.perf_counter()
+            if left <= 0:
+                return
+            time.sleep(min(left, 0.01))
+
+    def _read(self):
+        r = self.clock.latest()
+        if getattr(self.clock, "error", None):
+            raise Abort(self.clock.error)
+        now = time.perf_counter()
+        if r.frame is not None and now - r.t > self.s.stale_s:
+            r = Reading(None, r.paused, r.in_battle, "stale", r.t, f"时钟读数 {now - r.t:.1f} 秒没更新（游戏窗口最小化了？）")
+        if self._armed and r.frame is not None:
+            if self._last is not None and r.t > self._last[1]:
+                lf, lt = self._last
+                if r.frame < lf - 1:
+                    raise Abort(f"时钟帧倒退了（{lf} → {r.frame}）：时钟可能重新锁定、差了 1200 帧的整数倍，停下")
+                if r.frame - lf > (r.t - lt) * 30.0 * self.s.max_clock_speed + 15:
+                    raise Abort(f"时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内）：时钟读数不可信，停下")
+            if self._last is None or r.t > self._last[1]:
+                self._last = (r.frame, r.t)
+        return r
+
+    def target_of(self, frame):
+        return frame + self.axis.offset + self.s.frame_offset
+
+    def _hud(self, w, h):
+        return Hud(w, h, self.s.ui_percent)
+
+    def _shot(self):
+        if self.grab is None:
+            return None
+        img = self.grab()
+        if img is not None:
+            self.size = (img.shape[1], img.shape[0])
+        return img
+
+    def _wh(self):
+        if self.size is None:
+            raise StepError("不知道游戏画面多大（没有截图）")
+        return self.size
+
+    # —— 时钟 ——
+    def _wait_battle(self):
+        self.state = "等战斗开始"
+        t0 = time.perf_counter()
+        last_note = 0.0
+        while True:
+            self._check_stop()
+            r = self._read()
+            self._status(frame=r.frame, source=r.source)
+            if r.in_battle and r.frame is not None:
+                self._last = (r.frame, r.t)
+                self._armed = True
+                self._src0 = r.source
+                if r.source != "fake":
+                    self._preflight(r)
+                return r.frame
+            if time.perf_counter() - last_note > 10:
+                self.log(f"等战斗开始……（时钟来源 {r.source}{'，' + r.note if r.note else ''}，已等 {time.perf_counter() - t0:.0f} 秒）")
+                last_note = time.perf_counter()
+            time.sleep(0.05)
+
+    def _preflight(self, r):
+        """时钟锁定后：记下来源；界面缩放以时钟认出来的为准。"""
+        self.info["clock_source"] = r.source
+        self.log(f"时钟锁定：第 {r.frame} 帧，来源 {r.source}")
+        if r.source == "costbar_fallback" and "crisis" in (self.axis.level_id or ""):
+            self.log("注意：涤墨这类关卡本该读印章条，现在退回了费用条——画面分辨率、界面缩放不对时会这样，帧可能不准")
+        get = getattr(self.clock, "ui_scaler", None)
+        v = get() if (get and r.source.startswith("orange")) else None   # 只有读到印章条时界面缩放才是认出来的
+        if v:
+            self.info["clock_ui_scaler"] = v
+            if abs(v * 100 - Hud(1, 1, self.s.ui_percent).e * 100) > 1:
+                self.log(f"注意：时钟认出游戏界面缩放是 {v * 100:.0f}%，设置里填的是 {self.s.ui_percent:g}%；按 {v * 100:.0f}% 算")
+                self.s.ui_percent = v * 100
+
+    def _wait_until(self, frame):
+        """运行中等到时钟读到 frame。到了就把这段运行的帧速记进日志（_end_segment）。"""
+        last_none = None
+        while True:
+            self._check_stop()
+            r = self._read()
+            self._status(frame=r.frame, source=r.source)
+            if r.frame is not None:
+                last_none = None
+                if r.frame >= frame:
+                    self._end_segment(r)
+                    return r.frame
+            else:
+                last_none = last_none or time.perf_counter()
+                if time.perf_counter() - last_none > 5:
+                    raise Abort(f"5 秒读不到时钟（来源 {r.source}：{r.note}）")
+            time.sleep(0.002)
+
+    def _wait_foreground(self, frame):
+        """第一次发输入前：游戏不在前台就等用户点一下游戏窗口（之后再失去前台就停）。"""
+        hwnd = getattr(self.inp, "hwnd", None)
+        if hwnd is None:
+            return
+        from arkautoplay import winapi
+        said = False
+        while winapi.foreground() != hwnd:
+            self._check_stop()
+            r = self._read()
+            if r.frame is not None and r.frame >= frame:
+                raise Abort("到第一步的时间了，游戏窗口还不在前台")
+            if not said:
+                self.log("请点一下游戏窗口（游戏要在前台才发输入；之后切走就会自动停）")
+                said = True
+            time.sleep(0.05)
+
+    def _settle(self, after, check_stop=True, occluded_ok=False):
+        """按暂停键之后确认状态。只看 after + settle_guard_ms 之后取的读数。
+        返回 (帧, 状态)：状态 paused = 连续 settle_span_ms 帧不变且时钟没说在跑；running = 帧在涨或时钟说在跑；
+        unknown = 超时也判断不了。check_stop=False 给“出错后把游戏停住”用（这时急停已经按了）。
+        occluded_ok（选中单位后用）：印章条被挡住的读数（orange_frozen）不看暂停图标，只看帧——队友费用尺在印章条被挡住、
+        图标说在跑时按右下角费用条的走动往前推帧（ark_costruler/core/clock.py 的 ORANGE_FROZEN 一支，CostBarFallback.observe_step），
+        所以帧连续 occluded_still_ms 不动 = 费用条没走 = 停着；帧在涨 = 真在跑。"""
+        t_ok = after + self.s.settle_guard_ms / 1000.0
+        deadline = after + self.s.settle_ms / 1000.0
+        last_t, first_f, run_f, cnt, first_t = None, None, None, 0, None
+        last_f = None
+        running_votes = 0
+        info = self._settle_info = {"sources": set(), "moved": False, "occluded_still": False}   # 给调用方看
+        while time.perf_counter() < deadline:
+            if check_stop:
+                self._check_stop()
+            r = self._read()
+            if r.t != last_t and r.t >= t_ok:
+                last_t = r.t
+                info["sources"].add(r.source)
+                occl = occluded_ok and r.source == "orange_frozen"
+                if r.frame is None:
+                    first_f, cnt = None, 0
+                else:
+                    last_f = r.frame
+                    if run_f is not None and r.frame > run_f:
+                        running_votes += r.frame - run_f
+                        info["moved"] = True
+                    if run_f is None:
+                        run_f = r.frame
+                    if r.paused is False and not occl:
+                        running_votes += 1
+                    if running_votes >= 2:
+                        return r.frame, "running"
+                    span = (self.s.occluded_still_ms if occl else self.s.settle_span_ms) / 1000.0
+                    if r.frame == first_f and (r.paused is not False or occl):
+                        cnt += 1
+                        if cnt >= 2 and r.t - first_t >= span:
+                            info["occluded_still"] = occl
+                            return r.frame, "paused"
+                    else:
+                        first_f, first_t, cnt = r.frame, r.t, 0
+                    run_f = r.frame
+            time.sleep(0.004)
+        return last_f, "unknown"
+
+    def _occluded_only(self):
+        """上一次 _settle 只读到被挡住的印章条（orange_frozen：帧停在挡住前的值）、帧也没动：“在跑”只是暂停图标说的。
+        这时按暂停键是瞎切换——游戏要是其实停着，按了反而会跑起来。"""
+        info = getattr(self, "_settle_info", None) or {}
+        src = info.get("sources") or set()
+        return bool(src) and src <= {"orange_frozen"} and not info.get("moved")
+
+    def _pk(self):
+        """暂停键给人看的名字。"""
+        return {"space": "空格", "esc": "ESC"}.get(self.s.pause_key, self.s.pause_key.upper())
+
+    def _gate(self, what, paused_at=None):
+        """发下一个新输入前核对状态（第三轮审计）：时钟读数有效、新鲜（fresh_s 内）、在战斗中；开始时读的是印章条、
+        现在却退回了费用条估算也不行；给了 paused_at 还要求游戏停在这一帧（时钟没说在跑、帧没动）。
+        不满足就停，不发这个输入。返回这次读数。"""
+        self._check_stop()
+        r = self._read()
+        age = time.perf_counter() - r.t
+        if r.frame is None or not r.in_battle or age > self.s.fresh_s:
+            why = r.note or ("不在战斗" if not r.in_battle else ("读不到帧" if r.frame is None else f"读数 {age:.1f} 秒前的"))
+            raise Abort(f"{what}前时钟读数不可用（来源 {r.source}：{why}），不发输入，停下")
+        if (self._src0 or "").startswith("orange") and r.source == "costbar_fallback":
+            raise Abort(f"{what}前时钟从印章条退回了费用条估算（帧不可信），不发输入，停下")
+        occl_ok = (r.source == "orange_frozen" and r.frame == paused_at
+                   and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
+        if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
+            raise Abort(f"{what}前游戏不在暂停（时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，"
+                        f"原来停在第 {paused_at} 帧），不发输入，停下")
+        return r
+
+    def _pause_if_running(self):
+        """成对动作（取消暂停 → 再暂停）做到一半停下以后：只有游戏窗口还在前台、刚读到新鲜的战斗读数、明确在跑时，
+        才补按一次暂停键（越过急停和甩角，不越过前台），再确认结果；否则不发任何新输入（输入层已经松开按着的键），
+        日志如实写状态。"""
+        blocked = getattr(self.inp, "blocked", None)
+        why = blocked(force=True) if blocked is not None else None
+        if why:
+            self.log(f"  中途停下：{why}，没补按暂停——游戏可能还在跑，请手动暂停")
+            return
+        try:
+            f, st = self._settle(time.perf_counter(), check_stop=False)
+            r = self._read()
+            fresh = r.frame is not None and r.in_battle and time.perf_counter() - r.t <= self.s.fresh_s
+            if st == "running" and self._occluded_only():
+                self.log(f"  中途停下：时钟读不到帧（印章条被挡住，帧停在 {f}），只有暂停图标说在跑，没补按暂停——请手动检查游戏是不是在跑")
+            elif st == "running" and fresh:
+                self.inp.key(self.s.pause_key, force=True)
+                f2, st2 = self._settle(time.perf_counter(), check_stop=False)
+                self.log(f"  中途停下时游戏在跑（第 {f} 帧），补按了一次{self._pk()}："
+                         + (f"停住了（第 {f2} 帧）" if st2 == "paused" else f"没确认停住（{st2}），请手动检查"))
+            elif st == "paused":
+                self.log(f"  中途停下时游戏停着（第 {f} 帧），没补按")
+            else:
+                self.log(f"  中途停下时判断不了游戏状态（{st}{'' if fresh else '，读数不新鲜'}），没补按——请手动检查游戏是不是在跑")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"  补按暂停没成功（{e}）：游戏可能还在跑，请手动暂停")
+
+    def _pause_now(self):
+        """确保游戏暂停，返回暂停在第几帧。已经暂停就不按暂停键；时钟读数不可用、不在战斗就不按、停下。"""
+        r = self._gate("暂停")
+        t = time.perf_counter()
+        if r.paused is not True:
+            self.inp.key(self.s.pause_key)
+            t = time.perf_counter()
+        f, st = self._settle(t)
+        if st == "paused":
+            return f
+        if r.paused is True:
+            raise Abort("时钟说游戏暂停着，可帧还在变：时钟读数不可信，停下")
+        raise Abort(f"按了{self._pk()}，时钟没显示暂停（游戏可能没收到按键：游戏以管理员身份运行？中文输入法开着？），停下")
+
+    def _resume(self):
+        """按暂停键继续，并看到时钟在走。按之前核对游戏还停在原来那帧（已经在跑就不按，免得反而暂停）。
+        之后这段运行的帧速只记进日志（info.run_segments），不据此停或按键。"""
+        self._gate("继续", paused_at=self._cur)
+        self.inp.key(self.s.pause_key)
+        f, st = self._settle(time.perf_counter())
+        if st != "running":
+            raise Abort(f"按了{self._pk()}继续，时钟没在走（{st}，第 {f} 帧）：游戏可能还停着，停下")
+        r = self._read()
+        if r.frame is not None:
+            self._seg = (r.frame, r.t, r.source)
+
+    def _end_segment(self, r):
+        """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。不影响执行。"""
+        if self._seg is None or r.frame is None:
+            return
+        f0, t0, s0 = self._seg
+        self._seg = None
+        dt = r.t - t0
+        if dt > 0:
+            self.info.setdefault("run_segments", []).append(
+                {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round((r.frame - f0) / dt, 1),
+                 "source": s0 if s0 == r.source else f"{s0}→{r.source}"})
+
+    def _tap_step(self):
+        """取消暂停 → 跑 gap 毫秒 → 暂停。two_keys：ESC 按下取消暂停、暂停键按下再暂停，两个键最后一起松开，
+        第二下不用等第一下松开，跑多久只由 gap 决定（参考帧操小助手的过帧做法）。
+        第二下照样查前台、急停、甩角；被拦下（或系统报错）时交给 _pause_if_running：只在条件都满足时补按一次暂停。"""
+        gap = max(self.gap, self.s.min_gap_ms)
+        if self.s.step_mode == "two_keys":
+            try:
+                self.inp.key_down(self.s.unpause_key, tap=True)
+                precise_sleep(gap)
+                self.inp.key_down(self.s.pause_key, tap=True)
+                precise_sleep(30)
+            except (OSError, Abort):
+                self._pause_if_running()
+                raise
+            finally:
+                self.inp.key_up(self.s.unpause_key)
+                self.inp.key_up(self.s.pause_key)
+        else:
+            self.inp.key(self.s.pause_key, hold_ms=self.s.key_hold_ms)
+            try:
+                precise_sleep(gap)
+                self.inp.key(self.s.pause_key, hold_ms=self.s.key_hold_ms)
+            except (OSError, Abort):
+                self._pause_if_running()
+                raise
+
+    def _select_unit(self, p):
+        """暂停中选中格子上的单位，返回选中后时钟停在第几帧（click 模式给 None）。
+
+        依据：帧操小助手的“暂停选中 / 暂停技能”是用触摸注入点暂停键左半（取消暂停）、点单位、点暂停键右半（再暂停），
+        三下中间不停顿，说明暂停时直接点单位选不中（推断，没实测）。
+        - touch：照这个做法，用 Windows 触摸注入；
+        - mouse：同样的意思换成键盘 + 鼠标：ESC 按下 → 隔一个渲染帧 → 鼠标在单位上按下松开 → 隔一个渲染帧 → 暂停键按下
+          （暂停键就是 ESC 时先松开再按）→ 松开。隔一个渲染帧是怕几下落进同一帧只被认一下（推断）；
+        - click：暂停中直接用鼠标点。
+        每一下都查前台、急停、甩角；中途被拦下就不再发后面几下，交给 _pause_if_running 决定能不能补按一次暂停。
+        这一瞬间游戏在跑、点中单位后还会进慢动作，走几帧以时钟读数为准，调用方核对。"""
+        mode = self.s.select_mode
+        if mode == "click":
+            self.inp.click(*p)
+            return None
+        try:
+            if mode == "touch":
+                w, h = self._wh()
+                hud = self._hud(w, h)
+                px, py = hud.pause_button
+                dx = self.s.pause_touch_dx * hud.k
+                self.inp.touch_tap(px - dx, py, toggles_pause=True)
+                self.inp.touch_tap(*p)
+                self.inp.touch_tap(px + dx, py, toggles_pause=True)
+            else:
+                self.inp.move(*p)
+                self._sleep(30)
+                try:
+                    self.inp.key_down(self.s.unpause_key, tap=True)
+                    precise_sleep(self.s.min_gap_ms)
+                    self.inp.down(*p)
+                    self.inp.up(*p)
+                    precise_sleep(self.s.min_gap_ms)
+                    if self.s.pause_key == self.s.unpause_key:
+                        self.inp.key_up(self.s.unpause_key)          # 同一个键：先松开再按，游戏才认第二下
+                    self.inp.key_down(self.s.pause_key, tap=True)
+                    precise_sleep(30)
+                finally:
+                    self.inp.key_up(self.s.unpause_key)
+                    self.inp.key_up(self.s.pause_key)
+        except OSError as e:
+            self._pause_if_running()
+            if mode == "touch":
+                raise Abort(f"触摸注入失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）") from e
+            raise Abort(f"发键鼠失败（{e}），停下") from e
+        except Abort:
+            self._pause_if_running()
+            raise
+        self._occl_still_at = None
+        f, st = self._settle(time.perf_counter(), occluded_ok=True)
+        if st == "running":
+            why = "费用条在走" if self._settle_info.get("sources") == {"orange_frozen"} else "时钟说在跑"
+            self.log(f"  选中后游戏在跑（第 {f} 帧，{why}），补按一下暂停")
+            self.inp.key(self.s.pause_key)
+            f, st = self._settle(time.perf_counter(), occluded_ok=True)
+        if st == "paused" and self._settle_info.get("occluded_still"):
+            self._occl_still_at = f
+            self.log(f"  选中后印章条被挡住（orange_frozen），不看暂停图标：按费用条推的帧 {self.s.occluded_still_ms} 毫秒没动，"
+                     f"当作停在第 {f} 帧（费用满了不走时会看错，推断）")
+        if st != "paused":
+            src = "、".join(sorted((getattr(self, "_settle_info", None) or {}).get("sources") or [])) or "无"
+            raise Abort(f"选中单位后游戏没停住（{st}，时钟读数来源 {src}），停下")
+        return f
+
+    def _step_to(self, target, cur):
+        n = 0
+        while cur < target:
+            n += 1
+            if n > self.s.max_steps:
+                raise Abort(f"步进 {self.s.max_steps} 次还没到第 {target} 帧（停在 {cur}）：暂停键可能没起作用")
+            self.state = "步进"
+            self._status(frame=cur, target=target)
+            self._gate("步进", paused_at=cur)
+            self._tap_step()
+            nxt, st = self._settle(time.perf_counter())
+            if st == "running":                              # 两下只被认了一下：游戏在跑
+                self.log(f"  步进后游戏在跑（第 {nxt} 帧，两下只算了一下），补按一下暂停")
+                self.inp.key(self.s.pause_key)
+                nxt, st = self._settle(time.perf_counter())
+                if st != "paused":
+                    raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
+                self.gap = min(self.gap + 8, 100)
+            elif st != "paused":
+                raise Abort(f"步进后时钟判断不了状态（第 {nxt} 帧）：时钟读不到或一直在变，停下")
+            adv = nxt - cur
+            if adv <= 0:
+                self.gap = min(self.gap + 3, 100)
+            elif adv > 1:
+                self.gap = max(self.gap - 3, self.s.min_gap_ms)
+            cur = nxt
+        self.last_steps = n
+        return cur
+
+    # —— 卡栏 ——
+    def _learn_cards(self):
+        img = self._shot()
+        if img is None:
+            return
+        h, w = img.shape[:2]
+        hud = self._hud(w, h)
+        names = list(self.bar.visible)
+        cw = self.cards.learn(img, hud, names)
+        lo, hi = hud.card_width_bounds_px()
+        if not lo - 2 <= cw <= hi + 2:
+            raise StepError(f"量出的卡宽 {cw:.1f} 像素不在 {lo:.0f}–{hi:.0f} 之间：截到的可能不是战斗画面，或者界面缩放填错了")
+        self.learned = True
+        dup = []
+        ids = list(self.cards.templates)
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                if float(self.cards.templates[ids[i]] @ self.cards.templates[ids[j]]) > 0.92:
+                    dup.append((ids[i], ids[j]))
+        n = len(names)
+        mapping = "  ".join(f"#{n - i} {self._name(c)}" for i, c in enumerate(names))
+        self.log(f"学了卡栏模板：{len(self.cards.templates)} 张，卡宽 {cw:.1f} 像素；右数编号：{mapping}"
+                 + (f"；这几对长得太像，识别可能混：{', '.join(self._name(a) + '/' + self._name(b) for a, b in dup)}" if dup else ""))
+        self._save_bar(img, hud, cw, n)
+
+    def _save_card_pick(self, img, hud, slot, cw, st, how):
+        """排查用（save_shots）：拖卡前的画面，框出程序要拖的那张卡（右数第几张、按模板还是记账）。"""
+        try:
+            from arkautoplay import imgio
+            if cw is None:
+                cw = V.card_width(img, hud)
+            out = img.copy()
+            b = hud.card_box(slot, cw)
+            imgio.rect(out, b[0], b[1], b[2], b[3], (255, 0, 0), 3)
+            imgio.text(out, b[0] + 4, b[1] + 4, f"#{slot + 1}", (255, 0, 0), 2)
+            self._save(out, f"card_{st.line}")
+            self.log(f"  拖卡截图：{self._name(st.card)} 认在右数第 {slot + 1} 张（{how}），红框")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"  拖卡截图没存上：{e}")
+
+    def _save_bar(self, img, hud, cw, n):
+        """把学模板用的截图存下来，卡框标上右数编号（日志里有编号对应的卡名），事后能核对“卡栏:”写得对不对。"""
+        if self.shots_dir is None:
+            return
+        try:
+            from arkautoplay import imgio
+            out = img.copy()
+            for s in range(n):
+                b = hud.card_box(s, cw)
+                imgio.rect(out, b[0], b[1], b[2], b[3], (255, 220, 0), 2)
+                imgio.text(out, b[0] + 4, b[1] + 4, f"#{s + 1}", (255, 220, 0), 2)
+            self._save(out, "cardbar")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"  卡栏截图没存上：{e}")
+
+    def _find_card(self, cid, img):
+        exp = self.bar.slot_of(cid)
+        if exp is None and self.bar.on_field(cid):
+            exp = self.bar.slot_if_returned(cid)
+        if img is not None and cid in self.cards.templates:
+            h, w = img.shape[:2]
+            slot, score, cw = self.cards.locate(img, self._hud(w, h), cid, self.s.card_threshold)
+            if slot is not None:
+                if exp is not None and exp != slot:
+                    self.log(f"  卡 {self._name(cid)}：模板认在右数第 {slot + 1} 张（记账是第 {exp + 1} 张），按模板")
+                return slot, cw, f"模板 {score:.2f}"
+            self.log(f"  卡 {self._name(cid)}：模板没认到（最高 {score if score is None else round(score, 2)}），用记账")
+            return exp, cw, "记账"
+        if img is not None and self.learned:
+            h, w = img.shape[:2]
+            slot, cw, how = self.cards.learn_new(img, self._hud(w, h), cid, self.bar.count, self.s.card_threshold)
+            if slot is not None and slot == exp:
+                return slot, cw, how
+            if slot is not None and cid in self.bar.tokens:  # 召唤物 / 关卡卡第一次出现：记账的位置是推的，信截图里唯一那张新卡
+                self.log(f"  卡 {self._name(cid)}：截图里唯一一张不像已知卡的在右数第 {slot + 1} 张，记账说在第 "
+                         f"{'?' if exp is None else exp + 1} 张，按截图（召唤物卡的位置记账是推的）")
+                return slot, cw, how
+            if slot is not None:                             # 和记账不一致：不学（可能把背景、选中的卡学成了新卡）
+                self.cards.templates.pop(cid, None)
+                self.log(f"  卡 {self._name(cid)}：截图里不像已知卡的是右数第 {slot + 1} 张，记账说在第 "
+                         f"{'?' if exp is None else exp + 1} 张，对不上，按记账、不学模板")
+            else:
+                self.log(f"  卡 {self._name(cid)}：没有模板，{how}；用记账")
+            return exp, cw, "记账"
+        cw = V.card_width(img, self._hud(img.shape[1], img.shape[0])) if img is not None else None
+        return exp, cw, "记账"
+
+    # —— 侧视 ——
+    def _side(self, cid):
+        w, h = self._wh()
+        ref = self.side_pose or CAM.side_pose_guesses(self.stage, w, h)[0]
+        ref_name = "已接受的侧视位姿" if self.side_accepted else "默认侧视模型"
+        info = {"how": ref_name}
+        pos = self.names.position(cid) if self.names else None
+        if self.s.auto_side and self.grab is not None and pos in ("MELEE", "RANGED", "ALL"):
+            img = self._shot()
+            if img is not None:
+                h, w = img.shape[:2]
+                res = sidecal.auto_calibrate(img, self.stage, self._hud(w, h), pos, self.occupied)
+                if res.get("ok"):
+                    d = sidecal.pose_shift_tiles(self.stage, w, h, res["pose"], ref)
+                    limit = self.s.side_next_limit if self.side_accepted else self.s.side_first_limit
+                    if d <= limit:
+                        self.side_pose, self.side_accepted = res["pose"], True
+                        info = {"how": "绿格自动标定", "recall": res["recall"], "matched": res["matched"], "shift_tiles": round(d, 2)}
+                    else:
+                        info["fail"] = f"标定结果和{ref_name}差 {d:.2f} 格（上限 {limit}），不用"
+                        self.log(f"  侧视自动标定的结果和{ref_name}差 {d:.2f} 格，不可信，用{ref_name}")
+                else:
+                    info["fail"] = res.get("why", "")
+                    self.log(f"  侧视自动标定没过：{res.get('why', '')}；用{ref_name}")
+                if self.s.save_shots or "fail" in info:
+                    self._save(img, "side")
+        elif pos not in ("MELEE", "RANGED", "ALL"):
+            info["note"] = "这张卡不知道能放哪种格，不做自动标定"
+        return CAM.Projector(self.stage, w, h, self.side_pose or ref), info
+
+    def _save(self, img, tag):
+        if self.shots_dir is None:
+            return None
+        try:
+            from arkautoplay import imgio
+            p = self.shots_dir / f"{time.strftime('%H%M%S')}_{tag}.png"
+            imgio.write_png(img, p)
+            self.log(f"  存了截图 {p}")
+            return p
+        except Exception as e:  # noqa: BLE001
+            self.log(f"  截图没存上：{e}")
+            return None
+
+    def _evidence(self, tag):
+        """停下 / 出错时留证据：一张当前画面、时钟最近的记录。"""
+        out = {}
+        try:
+            img = self._shot()
+            if img is not None:
+                p = self._save(img, tag)
+                out["screenshot"] = str(p) if p else None
+        except Exception as e:  # noqa: BLE001
+            out["screenshot_error"] = str(e)
+        trace = getattr(self.clock, "trace", None)
+        if trace is not None and self.shots_dir is not None:
+            try:
+                p = self.shots_dir / f"{time.strftime('%H%M%S')}_{tag}_clock.json"
+                p.write_text(json.dumps(trace(), ensure_ascii=False, default=str), encoding="utf-8")
+                out["clock_trace"] = str(p)
+            except Exception as e:  # noqa: BLE001
+                out["clock_trace_error"] = str(e)
+        return out
+
+    # —— 单步 ——
+    def _deploy(self, st, rec):
+        img = self._shot()
+        w, h = self._wh()
+        hud = self._hud(w, h)
+        slot, cw, how = self._find_card(st.card, img)
+        if self.s.save_shots and img is not None and slot is not None:
+            self._save_card_pick(img, hud, slot, cw, st, how)
+        if slot is None:
+            raise StepError(f"卡栏上找不到 {self._name(st.card)}（召唤物用完、主人还没上场，或者“卡栏:”写得不对）")
+        a = hud.card_center(slot, cw)
+        lift = (a[0], a[1] - self.s.lift_px * hud.s)
+        self.inp.move(*a)
+        self._sleep(30)
+        self.inp.down(*a)
+        rec["drag_phase"] = "holding_card"
+        self.inp.drag_to(a, lift, ms=80, steps=6)
+        self._sleep(self.s.hold_wait_ms)
+        pr, side = self._side(st.card)
+        b = pr.tile(st.col, st.row)
+        if not all(map(math.isfinite, b)) or not (0 <= b[0] < w and 0 <= b[1] < h):
+            self.inp.up(*lift)
+            rec["drag_phase"] = "cancelled"
+            raise StepError(f"格子 ({st.col},{st.row}) 投到了画面外 {b}")
+        self.inp.drag_to(lift, b, ms=self.s.drag_ms, steps=20)
+        rec["drag_phase"] = "at_target"
+        self._sleep(60)
+        self.inp.up(*b)
+        rec["drag_phase"] = "released"
+        e = None
+        if st.direction and self.names is not None and self.names.needs_direction(st.card) is False:
+            rec["direction_skipped"] = "这种卡游戏直接朝左、不让选朝向（客户端数据），不划"
+            self.log(f"  {self._name(st.card)} 部署后游戏直接朝左、不让选朝向，轴里写的朝向不划")
+        elif st.direction:
+            b, e = direction_swipe(pr, st.col, st.row, st.direction, self.s.swipe_px, w, h)
+            if math.hypot(e[0] - b[0], e[1] - b[1]) < SWIPE_MIN_PX:               # 划之前就停：摇杆要过 106.5 像素才认
+                raise StepError(f"朝{st.direction}的手势被画面边缘截得太短（{math.hypot(e[0] - b[0], e[1] - b[1]):.0f} 像素），没划。"
+                                "卡已经放下、游戏多半停在选朝向，请手动选朝向，再从下一组接着跑")
+            self._sleep(self.s.swipe_wait_ms)
+            self._gate("划朝向", paused_at=self._cur)
+            if self.s.save_shots:                                # 真机排查：划之前的画面，标上按下点和终点
+                img = self._shot()
+                if img is not None:
+                    self._save(mark_swipe(img, b, e), f"swipe_{st.line}")
+            self.inp.drag(b, e, ms=self.s.swipe_ms, steps=8)
+        self.bar.deploy(st.card, (st.col, st.row), line=st.line)   # 只是记账：有没有真的放下没法确认（日志写“已发输入”）
+        if (st.col, st.row) in self.bar.on_tile:              # 书刀、字卡放下后自己离场，不算占格
+            self.occupied.add((st.col, st.row))
+        self._sleep(self.s.after_deploy_ms)
+        rec.update(card_slot=slot, card_how=how, card_width=None if cw is None else round(float(cw), 1),
+                   card_at=[round(a[0]), round(a[1])], drop_at=[round(b[0]), round(b[1])],
+                   swipe_to=None if e is None else [round(e[0]), round(e[1])], side=side)
+
+    def _menu_problem(self, msg, imgs, tag):
+        """截图核对觉得不对：存下截图；menu_check=stop 就停（游戏留在暂停），warn（默认）只在日志里提示。"""
+        saved = [self._save(im, f"{tag}_{i}") for i, im in enumerate(imgs) if im is not None]
+        where = f"（截图 {', '.join(str(x) for x in saved if x)}）" if any(saved) else ""
+        if self.s.menu_check == "stop":
+            raise StepError(msg + where + "。这是“不对就停”模式；截图核对分不清菜单和特效、敌人移动，误报的话改回“只记日志”")
+        self.log("  注意（截图核对，只记日志）：" + msg + where)
+
+    def _select(self, st, key, rec):
+        w, h = self._wh()
+        p = CAM.Projector(self.stage, w, h).tile(st.col, st.row)
+        check = self.s.menu_check != "off"
+        img0 = self._shot() if check else None                   # 选中前（暂停中、菜单关着）
+        if check and img0 is None and self.grab is not None:
+            self.log("  截图核对跳过：没截到选中前的图")
+        f = self._select_unit(p)
+        if f is not None:
+            rec["select_frame"] = f
+            if self._cur is not None and f != self._cur:
+                self.log(f"  选中单位时游戏走了 {f - self._cur} 帧（{self._cur} → {f}）")
+                self._cur = f
+                if 0 <= self.s.max_late < f - self._target:
+                    raise Abort(f"选中单位后已经超过目标帧 {f - self._target} 帧，这步不做，停下")
+        self._sleep(self.s.select_wait_ms)
+        lim = self.s.menu_diff_limit
+        kname = key.upper()
+        if img0 is not None:
+            img1 = self._shot()
+            d1 = menu_diff(img0, img1)
+            if d1 is None:
+                self.log("  截图核对跳过：选中后没截到图，或者画面大小变了")
+            else:
+                rec["menu_open_diff"] = round(d1, 3)
+                if d1 < lim:
+                    self._menu_problem(f"选中后画面几乎没变（变了 {d1:.0%}，界限 {lim:.0%}）：可能没选中单位，按 {kname} 也没用",
+                                       [img0, img1], "select")
+        self._gate(f"按 {kname}", paused_at=self._cur)            # click 方式没核对过帧：按键前再看一次游戏停着
+        self.inp.key(key)
+        if st.op == "retreat":
+            self.bar.retreat((st.col, st.row))                   # 只是记账：撤没撤掉没法确认（日志写“已发输入”）
+            if (st.col, st.row) not in self.bar.on_tile:         # 指挥中心撤了还在格上
+                self.occupied.discard((st.col, st.row))
+        self._sleep(self.s.action_gap_ms)
+        if img0 is not None:
+            img2 = self._shot()
+            d2 = menu_diff(img0, img2)
+            if d2 is not None and d2 >= lim:                             # 镜头可能还在往回转：再等一下
+                self._sleep(300)
+                img2 = self._shot()
+                d2 = menu_diff(img0, img2)
+            if d2 is None:
+                self.log("  截图核对跳过：按键后没截到图，或者画面大小变了")
+            else:
+                rec["menu_after_diff"] = round(d2, 3)
+                if d2 >= lim:
+                    self._menu_problem(f"按了 {kname} 以后画面没回到选中前（变了 {d2:.0%}）：单位菜单可能还开着"
+                                       "（技能还没好？），菜单开着时游戏是慢动作", [img0, img2], "menu")
+        rec.update(click_at=[round(p[0]), round(p[1])], key=key, select_mode=self.s.select_mode)
+
+    def _do(self, st):
+        rec = {"line": st.line, "step": self._step_text(st)}
+        self.state = "执行"
+        self._status(doing=self._step_text(st))
+        try:
+            r = self._gate(self._step_text(st), paused_at=self._cur)
+            rec["frame_before"] = r.frame
+            if st.op == "deploy":
+                self._deploy(st, rec)
+            else:
+                self._select(st, self.s.skill_key if st.op == "skill" else self.s.retreat_key, rec)
+        except BaseException:
+            release = getattr(self.inp, "_release", None)            # 拖到一半出错：原地松开鼠标（不移动）
+            if release:
+                release()
+            if rec.get("drag_phase") == "at_target":
+                rec["maybe_committed"] = True
+                self.log(f"  注意：停下时正拖着卡停在目标格 ({st.col},{st.row}) 上，鼠标原地松开了——这张卡可能已经放下了"
+                         "（朝向没选），续跑前在游戏里核对")
+            raise
+        finally:
+            self.report[-1]["steps"].append(rec)
+        rec["result"] = "已发输入"
+        self.log(f"  已发输入：{self._step_text(st)}" + (f"（卡：{rec.get('card_how')}，侧视：{rec['side']['how']}）" if "side" in rec else "")
+                 + "（游戏有没有真的做成没核对）")
+
+    # —— 主循环 ——
+    def _replay(self, upto):
+        """前 upto 组只记账（当作已经做了）。"""
+        for f, steps in self.groups[:upto]:
+            for st in steps:
+                if st.op == "deploy":
+                    self.bar.deploy(st.card, (st.col, st.row), line=st.line)
+                    if (st.col, st.row) in self.bar.on_tile:
+                        self.occupied.add((st.col, st.row))
+                elif st.op == "retreat":
+                    self.bar.retreat((st.col, st.row))
+                    if (st.col, st.row) not in self.bar.on_tile:
+                        self.occupied.discard((st.col, st.row))
+
+    def _choose_start(self, cur):
+        """决定从第几组开始。战斗已经过了一阵又没指定从哪组开始就不跑；指定了就核对时钟和那一组对得上。"""
+        n = len(self.groups)
+        start = self.s.start_group
+        if start:
+            if not 0 <= start < n:
+                raise Abort(f"轴只有 {n} 组，没有第 {start + 1} 组")
+            prev_t = self.target_of(self.groups[start - 1][0])
+            tgt = self.target_of(self.groups[start][0])
+            if cur < prev_t - 30:
+                raise Abort(f"时钟读到第 {cur} 帧，可第 {start + 1} 组之前那组在第 {prev_t} 帧：时钟可能差了 1200 帧的整数倍"
+                            "（中途接上时会这样），或者组号写错了。停下")
+            if cur > tgt:
+                raise Abort(f"现在已经是第 {cur} 帧，过了第 {start + 1} 组的第 {tgt} 帧；从后面的组开始")
+            self._replay(start)
+            self.log(f"从第 {start + 1} 组开始（第 {tgt} 帧）；前 {start} 组当作已经做了，卡栏照样记账")
+            return start
+        if cur > self.s.midway_limit:
+            raise Abort(f"战斗已经开始 {cur} 帧了。从中间接着跑要指定从第几组开始（命令行 --from，面板“从第几组”）："
+                        "时钟中途接上可能差 1200 帧的整数倍，程序要拿组号核对")
+        start = 0
+        while start < n and self.target_of(self.groups[start][0]) < cur:
+            start += 1
+        if start:
+            self._replay(start)
+            self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
+        return start
+
+    def _save_report(self, result=None):
+        if self.report_path is None:
+            return
+        try:
+            save_report(self.report_path, self._report(result))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _report(self, result):
+        return {"version": __version__, "result": result or "进行中", "seconds": round(time.time() - self.t_start, 1),
+                "axis": self.axis.source, "size": list(self.size) if self.size else None, "watch": self.watch,
+                "info": self.info, "settings": asdict(self.s), "groups": self.report}
+
+    def run(self, count=None):
+        """count：只做几组（从开始那组数），做完按暂停键继续、结束。"""
+        self.t_start = time.time()
+        result = "完成"
+        evidence = {}
+        try:
+            cur = self._wait_battle()
+            start = self._choose_start(cur)
+            prep = getattr(self.inp, "prepare_touch", None)
+            if (prep and not self.watch and self.s.select_mode == "touch"
+                    and any(s.op in ("skill", "retreat") for _, g in self.groups[start:] for s in g)):
+                try:                                          # 开跑前先初始化触摸注入，别拖到第一次选中那一瞬间
+                    prep()
+                except OSError as e:
+                    raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）") from e
+            paused = False
+            end = len(self.groups) if not count else min(len(self.groups), start + count)
+            for gi in range(start, end):
+                f, steps = self.groups[gi]
+                target = self.target_of(f)
+                self.idx = gi
+                tag = f"[组 {gi + 1}/{len(self.groups)}]"
+                nxt = "；".join(self._step_text(s) for s in steps)
+                self.state = "等待"
+                self._status(next=nxt, target=target)
+                rec = {"group": gi + 1, "axis_frame": f, "target": target, "steps": []}
+                self.report.append(rec)
+                if self.watch:
+                    at = self._wait_until(target)
+                    rec["seen_at"] = at
+                    self.log(f"[跟看] {tag} 第 {target} 帧（时钟读到 {at}）该做：{nxt}")
+                    continue
+                if not paused:
+                    if gi == start:
+                        self._wait_foreground(target - self.s.lead)
+                    self._wait_until(target - self.s.lead)
+                    cur = self._pause_now()
+                    paused = True
+                cur = self._step_to(target, cur)
+                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1))
+                late = cur - target
+                if late > 0:
+                    self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")
+                    if 0 <= self.s.max_late < late:
+                        raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）")
+                if not self.learned and any(s.op == "deploy" for s in steps):
+                    self._learn_cards()
+                self.log(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
+                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self.gap:.0f} 毫秒）")
+                self._cur, self._target = cur, target
+                for st in steps:
+                    self._do(st)
+                cur = self._cur                               # 选中单位时可能走了帧
+                self._save_report()
+                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= self.s.lead:
+                    continue                                  # 下一组很近：不取消暂停，直接步进过去
+                self._resume()
+                paused = False
+            self.state = "完成"
+            self._status()
+            self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else ""))
+        except Abort as e:
+            result = f"停止：{e}"
+            self.state = "停止"
+            self.log(result)
+            if not self.watch:
+                evidence = self._evidence("stop")
+        except StepError as e:
+            result = f"出错停下（游戏留在暂停，可以手动接着打；从下一组接着跑用“从第几组”）：{e}"
+            self.state = "出错"
+            self.log(result)
+            evidence = self._evidence("error")
+        finally:
+            self._status()
+        rep = self._report(result)
+        rep["evidence"] = evidence
+        self._save_report(result)
+        if self.report_path is not None:
+            save_report(self.report_path, rep)
+        return rep
+
+
+def save_report(path, rep):
+    def conv(o):
+        if hasattr(o, "__dict__"):
+            return o.__dict__
+        return str(o)
+    path.write_text(json.dumps(rep, ensure_ascii=False, indent=1, default=conv), encoding="utf-8")

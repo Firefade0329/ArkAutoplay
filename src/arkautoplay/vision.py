@@ -1,0 +1,284 @@
+"""截图识别（NumPy）：截图格式转换、拖卡时可部署格的绿色高亮、卡栏卡宽、卡片模板、暂停/倍速图标、费用条。"""
+from __future__ import annotations
+
+from collections import deque
+
+import numpy as np
+
+from arkautoplay.hud import Hud
+
+
+def frame_to_rgb(frame):
+    """ark_costruler 的 Frame（BGRA/BGR/RGB ndarray 或 bytes）→ H×W×3 RGB uint8。"""
+    px = frame.pixels
+    fmt = frame.pixel_format
+    if isinstance(px, (bytes, bytearray, memoryview)):
+        ch = 4 if fmt in ("bgra", "rgba") else 3
+        px = np.frombuffer(bytes(px), np.uint8).reshape(frame.height, frame.width, ch)
+    arr = np.asarray(px)
+    if fmt == "bgra":
+        arr = arr[..., 2::-1]
+    elif fmt == "bgr":
+        arr = arr[..., ::-1]
+    elif fmt == "rgba":
+        arr = arr[..., :3]
+    return np.ascontiguousarray(arr[..., :3], dtype=np.uint8)
+
+
+# —— 绿色高亮格（侧视自动标定用） ——
+def green_mask(img):
+    """拖卡/选卡时可部署格的绿色。暂停时整屏压暗，录像里是 (28, 49, 19) 左右；不暂停时更亮。阈值按两种都能过定的。"""
+    a = img.astype(np.int16)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    return (g > 38) & (g >= r + 14) & (g >= b + 18) & (g * 10 >= r * 15)
+
+
+def blobs(mask, min_area=200, step=2):
+    """连通块：[(面积, cx, cy, x0, y0, x1, y1)]（坐标是原图像素）。step 是降采样步长。"""
+    m = mask[::step, ::step]
+    h, w = m.shape
+    seen = np.zeros_like(m, bool)
+    out = []
+    ys, xs = np.nonzero(m)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        q = deque([(y0, x0)])
+        seen[y0, x0] = True
+        pts = []
+        while q:
+            y, x = q.popleft()
+            pts.append((y, x))
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and m[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    q.append((ny, nx))
+        area = len(pts) * step * step
+        if area >= min_area:
+            a = np.array(pts)
+            out.append((area, float(a[:, 1].mean() * step), float(a[:, 0].mean() * step),
+                        int(a[:, 1].min() * step), int(a[:, 0].min() * step), int(a[:, 1].max() * step), int(a[:, 0].max() * step)))
+    return out
+
+
+def deploy_mask(img, hud):
+    """绿色高亮，去掉左侧干员信息面板（`character_info_panel`；录像里实际内容到约 645 参考单位）、顶栏、卡栏。
+    返回 (mask, valid)：valid 是参与比较的区域。"""
+    m = green_mask(img)
+    valid = np.ones(m.shape, bool)
+    k = hud.k
+    valid[:, :int(660 * hud.s)] = False
+    valid[:int(130 * k), :] = False
+    valid[int(hud.h - 210 * k):, :] = False
+    return m & valid, valid
+
+
+def components(mask, step=2, min_area=200):
+    """连通块的像素坐标（原图坐标）列表。"""
+    m = mask[::step, ::step]
+    h, w = m.shape
+    seen = np.zeros_like(m, bool)
+    out = []
+    ys, xs = np.nonzero(m)
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if seen[y0, x0]:
+            continue
+        q = deque([(y0, x0)])
+        seen[y0, x0] = True
+        pts = []
+        while q:
+            y, x = q.popleft()
+            pts.append((x, y))
+            for ny, nx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
+                if 0 <= ny < h and 0 <= nx < w and m[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    q.append((ny, nx))
+        if len(pts) * step * step >= min_area:
+            out.append(np.array(pts, float) * step)
+    return out
+
+
+def split_points(comps, tile_area):
+    """每个连通块按面积估计含几格，用 k-means 拆成几个中心：[(u, v, 权重)]。"""
+    out = []
+    for pts in comps:
+        area = len(pts) * 4.0
+        k = max(1, min(6, int(round(area / tile_area))))
+        if k == 1:
+            out.append((float(pts[:, 0].mean()), float(pts[:, 1].mean()), min(1.0, area / tile_area)))
+            continue
+        # k-means：初值沿主轴均匀取
+        c = pts.mean(axis=0)
+        u, s, vt = np.linalg.svd(pts - c, full_matrices=False)
+        proj = (pts - c) @ vt[0]
+        cent = np.array([pts[np.argmin(np.abs(proj - q))] for q in np.quantile(proj, (np.arange(k) + 0.5) / k)])
+        for _ in range(15):
+            lab = np.argmin(((pts[:, None, :] - cent[None]) ** 2).sum(axis=2), axis=1)
+            cent = np.array([pts[lab == j].mean(axis=0) if np.any(lab == j) else cent[j] for j in range(k)])
+        for j in range(k):
+            n = float(np.sum(lab == j)) * 4.0
+            out.append((float(cent[j, 0]), float(cent[j, 1]), min(1.0, n / tile_area)))
+    return out
+
+
+def fill_quads(shape, quads, step=1):
+    """把四边形（像素坐标）画进 bool 掩码（可降采样）。"""
+    h, w = shape
+    out = np.zeros((h, w), bool)
+    for q in quads:
+        c = np.asarray(q, float) / step
+        if not np.all(np.isfinite(c)):
+            continue
+        x0, y0 = np.maximum(np.floor(c.min(axis=0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(c.max(axis=0)).astype(int), [w - 1, h - 1])
+        if x1 < x0 or y1 < y0:
+            continue
+        ys, xs = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        area2 = sum((c[(j + 1) % 4][0] - c[j][0]) * (c[(j + 1) % 4][1] + c[j][1]) for j in range(4))
+        inside = np.ones(xs.shape, bool)
+        for i in range(4):
+            ax, ay = c[i]
+            bx, by = c[(i + 1) % 4]
+            cross = (bx - ax) * (ys - ay) - (by - ay) * (xs - ax)
+            inside &= (cross <= 0) if area2 > 0 else (cross >= 0)
+        out[ys[inside], xs[inside]] = True
+    return out
+
+
+# —— 卡栏 ——
+def card_width(img, hud):
+    """用卡片顶部那一行的明暗变化做自相关，量出卡宽（像素）。卡宽在 109–178 参考单位之间（`_cardWidthRange`）。"""
+    y = hud.card_strip_y()
+    lo, hi = hud.card_width_bounds_px()
+    band = img[max(0, y - 3):y + 4, int(hud.w * 0.25):].astype(float).mean(axis=(0, 2))
+    d = np.abs(np.diff(band))
+    d = d - d.mean()
+    best, best_lag = -1e18, None
+    for lag in range(int(lo), int(hi) + 2):
+        if lag >= d.size // 2:
+            break
+        c = float(np.dot(d[:-lag], d[lag:])) / (d.size - lag)
+        if c > best:
+            best, best_lag = c, lag
+    if best_lag is None:
+        return hud.card_width_ref * hud.k
+    # 细化到 0.1 像素：在最佳整数附近做抛物线插值
+    def corr(l):
+        return float(np.dot(d[:-l], d[l:])) / (d.size - l)
+    c0, cm, cp = corr(best_lag), corr(best_lag - 1), corr(best_lag + 1)
+    den = cm - 2 * c0 + cp
+    off = 0.5 * (cm - cp) / den if den < 0 else 0.0
+    return best_lag + max(-0.5, min(0.5, off))
+
+
+def card_patch(img, hud, slot, cw):
+    """右数第 slot 张卡的头像区（去掉顶部费用标签和底部职业条），缩成 16×16 灰度、减均值、归一化。"""
+    x0, y0, x1, y1 = hud.card_box(slot, cw)
+    ch = y1 - y0
+    xa, xb = int(x0 + 0.15 * cw), int(x1 - 0.15 * cw)
+    ya, yb = int(y0 + 0.28 * ch), int(y0 + 0.82 * ch)
+    if xa < 0 or xb <= xa or yb <= ya:
+        return None
+    sub = img[ya:yb, xa:xb].astype(float).mean(axis=2)
+    gy = np.linspace(0, sub.shape[0] - 1, 16).astype(int)
+    gx = np.linspace(0, sub.shape[1] - 1, 16).astype(int)
+    v = sub[gy][:, gx].ravel()
+    v = v - v.mean()
+    n = np.linalg.norm(v)
+    return v / n if n > 1e-6 else None
+
+
+class CardBar:
+    """卡栏识别：开局（暂停时）按“卡栏:”那一行的顺序给每个卡位截一个模板；之后按模板找卡在第几位。"""
+
+    def __init__(self):
+        self.templates = {}
+
+    def learn(self, img, hud, cards_left_to_right):
+        cw = card_width(img, hud)
+        n = len(cards_left_to_right)
+        for i, cid in enumerate(cards_left_to_right):
+            p = card_patch(img, hud, n - 1 - i, cw)
+            if p is not None:
+                self.templates[cid] = p
+        return cw
+
+    def scores(self, img, hud, cid, cw=None, max_slots=14):
+        t = self.templates.get(cid)
+        if t is None:
+            return None, []
+        cw = cw or card_width(img, hud)
+        out = []
+        for s in range(max_slots):
+            if hud.w - (s + 1) * cw < 0:
+                break
+            p = card_patch(img, hud, s, cw)
+            out.append(float(np.dot(t, p)) if p is not None else -1.0)
+        return cw, out
+
+    def learn_new(self, img, hud, cid, n_visible, threshold=0.6):
+        """卡栏上出现了还没模板的卡（召唤物、主人上场后才有的卡）：找和所有已知模板都不像的卡位，正好一张就学它。
+        返回 (右数第几张或 None, 卡宽, 说明)。已知卡暗着（费用不够）、在再部署倒计时时也可能不像，那时多于一张就放弃。"""
+        cw = card_width(img, hud)
+        unknown = []
+        for s in range(n_visible):
+            p = card_patch(img, hud, s, cw)
+            if p is None:
+                continue
+            best = max((float(np.dot(t, p)) for t in self.templates.values()), default=-1.0)
+            if best < threshold:
+                unknown.append((s, p))
+        if len(unknown) == 1:
+            self.templates[cid] = unknown[0][1]
+            return unknown[0][0], cw, "新卡（和已知卡都不像的那一张，顺便学了模板）"
+        return None, cw, f"和已知卡都不像的有 {len(unknown)} 张，认不出哪张是它"
+
+    def locate(self, img, hud, cid, threshold=0.6):
+        """(右数第几张, 相似度, 卡宽)；没认到给 (None, 最高分, 卡宽)。"""
+        cw, sc = self.scores(img, hud, cid)
+        if not sc:
+            return None, None, cw
+        i = int(np.argmax(sc))
+        return (i if sc[i] >= threshold else None), sc[i], cw
+
+
+# —— 暂停 / 倍速图标（只给读截图用；实战用队友时钟的暂停判断） ——
+GLYPH_BRIGHT = 180
+
+
+def _glyph_area(img, box, scale720):
+    x0, y0, x1, y1 = box
+    sub = img[max(0, y0):max(0, y1), max(0, x0):max(0, x1)].astype(int)
+    if sub.size == 0:
+        return None
+    bright = (sub[..., 0] > GLYPH_BRIGHT) & (sub[..., 1] > GLYPH_BRIGHT) & (sub[..., 2] > GLYPH_BRIGHT)
+    return float(bright.sum()) / (scale720 * scale720)
+
+
+def pause_state(img, hud):
+    """暂停键图标亮像素面积（按 1280×720 归一化）：运行中两竖条 560–710，已暂停三角 380–500（费用尺 battle_state.rs 的阈值）。"""
+    x0, y0 = hud._tr(138.0, 57.0)
+    x1, y1 = hud._tr(75.0, 103.5)
+    a = _glyph_area(img, (int(x0), int(y0), int(x1), int(y1)), hud.s * 1.5 * hud.e)
+    if a is None:
+        return "unknown", a
+    if 560 <= a <= 710:
+        return "running", a
+    if 380 <= a <= 500:
+        return "paused", a
+    return "unknown", a
+
+
+def cost_bar_fill(img, hud):
+    """费用条填充像素（读截图用）。"""
+    x1, x2, y = hud.cost_bar()
+    row = img[y, x1:x2].astype(int)
+    white = (row > 250).all(axis=1)
+    if white[-1]:
+        return x2 - x1, x2 - x1
+    idx = np.nonzero(white[1:-1])[0]
+    if idx.size:
+        return int(idx[-1]) + 2, x2 - x1
+    dim = ((row > 150) & (row <= 165)).all(axis=1)
+    idx = np.nonzero(dim[1:-1])[0]
+    return (int(idx[-1]) + 2 if idx.size else 0), x2 - x1

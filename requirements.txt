@@ -1,0 +1,4 @@
+# Python 3.12（Windows）。tkinter 用系统 Python 自带的。
+numpy==2.5.5
+PyYAML==6.0.4
+pyinstaller==6.22.3      # 只有打包 exe 要

@@ -1,0 +1,971 @@
+"""第二、三轮审计（2026-12-08：Opus 子代理、Dot、研究项目的代码审计）和主会话“菜单慢动作”要求的回归测试。
+不发任何真输入：PcInput 里的 winapi 换成只记录的假对象，时钟用 FakeClock。假对象记下每个输入发出时的前台窗口，
+只有前台是游戏时，输入才会到达假游戏（切换暂停）。"""
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from arkautoplay import axis as AX  # noqa: E402
+from arkautoplay import gamesettings as G  # noqa: E402
+from arkautoplay import inputs, winapi  # noqa: E402
+from arkautoplay.cli import load_stage  # noqa: E402
+from arkautoplay.clock import FakeClock, Reading  # noqa: E402
+from arkautoplay.executor import Executor, Settings, menu_diff  # noqa: E402
+from arkautoplay.hud import Hud  # noqa: E402
+from arkautoplay.names import Names  # noqa: E402
+
+FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0)
+AXIS = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n"
+GAME = 1
+PRESS = ("down", "key", "touch", "mouse_down", "mouse_up", "mouse_move")      # 新输入（松开键、原地松开鼠标不算）
+
+
+def make_axis(text):
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "a.txt"
+        p.write_text(text, encoding="utf-8")
+        return AX.load(p, Names.default())
+
+
+class FakeW:
+    """替 PcInput 发输入的假 winapi。sent 里每条是 (发出时的前台窗口, 事件, ...)；只有前台是游戏时，
+    暂停键 / ESC / 点暂停键位置的触摸才会切换 FakeClock。drop 设成 n 时，游戏丢掉接下来第 n 次切换。
+    trigger(事件) 在每次发输入后调用，模拟中途出事。"""
+
+    def __init__(self, ck, hwnd=GAME):
+        self.ck, self.hwnd, self.fg, self.corner = ck, hwnd, hwnd, False
+        self.sent = []
+        self.trigger = None
+        self.down_keys = set()
+        self.drop = 0
+        self.drop_first_touch = False
+        self.pause_xy = Hud(1920, 1080, 90).pause_button
+
+    def _toggle(self, tap=True):
+        if self.fg != self.hwnd:
+            return
+        if self.drop:
+            self.drop -= 1
+            if self.drop == 0:
+                return
+        self.ck.toggle_pause(tap=tap)
+
+    def _after(self, *ev):
+        self.sent.append((self.fg,) + ev)
+        if self.trigger:
+            self.trigger(ev)
+
+    def new_inputs_to(self, win):
+        return [e for e in self.sent if e[0] == win and e[1] in PRESS]
+
+    def foreground(self):
+        return self.fg
+
+    def cursor_in_corner(self, px=5):
+        return self.corner
+
+    def key_down(self, name):
+        if name in ("space", "esc") and name not in self.down_keys:
+            self._toggle()
+        self.down_keys.add(name)
+        self._after("down", name)
+
+    def key_up(self, name):
+        self.down_keys.discard(name)
+        self._after("up", name)
+
+    def key(self, name, hold_ms=30):
+        if name in ("space", "esc"):
+            self._toggle(tap=hold_ms <= 15)
+        self._after("key", name)
+
+    def touch_tap_client(self, hwnd, x, y):
+        if abs(y - self.pause_xy[1]) < 5 and abs(x - self.pause_xy[0]) < 80:
+            if self.drop_first_touch:
+                self.drop_first_touch = False                # 游戏丢掉这一下
+            else:
+                self._toggle()
+        self._after("touch", round(x), round(y))
+
+    def touch_init(self):
+        return True
+
+    def mouse(self, hwnd, x, y, what):
+        self._after("mouse_" + what, round(x), round(y))
+
+    def mouse_up_here(self):
+        self._after("mouse_up_here")
+
+
+def live_run(text=AXIS, trigger=None, grab=None, clock=None, deploy=None, drop=0, drop_first_touch=False, **kw):
+    ax = make_axis(text)
+    ck = clock or FakeClock(speed=6.0)
+    stop = threading.Event()
+    inp = inputs.PcInput(GAME, armed=True, stop_event=stop)
+    fw = FakeW(ck)
+    fw.drop = drop
+    fw.drop_first_touch = drop_first_touch
+    inp.w = fw
+    if trigger:
+        fw.trigger = lambda ev: trigger(ev, fw, stop)
+    logs = []
+    ex = Executor(ax, load_stage(ax.level_id), ck, inp, grab, Settings(**{**FAST, **kw}), Names.default(), logs.append,
+                  stop_event=stop, size=(1920, 1080))
+    ex.learned = True
+    with mock.patch.object(Executor, "_deploy", deploy or (lambda self, st, rec: None)), \
+            mock.patch.object(winapi, "foreground", lambda: fw.fg):
+        rep = ex.run()
+    return rep, fw, ck, logs
+
+
+class PairedActions(unittest.TestCase):
+    """成对动作做到一半出事（第三轮审计第 1 条）：失焦后不再发任何新输入；急停 / 甩角后不发后半，
+    只在游戏还在前台、读数新鲜、明确在跑时补按一次暂停。"""
+
+    def test_stop_during_step_gap(self):
+        def trig(ev, fw, stop):
+            if ev == ("down", "esc"):
+                stop.set()                                   # ESC 已经按下、暂停键还没按时按了急停
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", trigger=trig)
+        self.assertIn("急停", rep["result"])
+        self.assertNotIn((GAME, "down", "space"), fw.sent)                # 后半没照发
+        self.assertIn((GAME, "key", "space"), fw.sent)                    # 核对过在跑以后补按了一次
+        self.assertTrue(ck.latest().paused)
+        self.assertTrue(any("补按了一次" in s for s in logs), logs)
+
+    def test_focus_lost_during_step_gap(self):
+        def trig(ev, fw, stop):
+            if ev == ("down", "esc"):
+                fw.fg = 99
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", trigger=trig)
+        self.assertIn("游戏窗口不在前台", rep["result"])
+        self.assertEqual(fw.new_inputs_to(99), [])                        # 新的前台窗口什么新输入都没收到
+        self.assertTrue(any("没补按暂停" in s for s in logs), logs)        # 日志如实说游戏可能还在跑
+        self.assertFalse(ck.latest().paused)
+
+    def test_focus_lost_after_first_touch(self):
+        def trig(ev, fw, stop):
+            if ev[0] == "touch" and fw.fg == GAME:
+                fw.fg = 99
+        rep, fw, ck, logs = live_run(trigger=trig)
+        self.assertIn("游戏窗口不在前台", rep["result"])
+        self.assertEqual([e[1] for e in fw.sent].count("touch"), 1)
+        self.assertEqual(fw.new_inputs_to(99), [])
+
+    def test_corner_after_first_touch(self):
+        def trig(ev, fw, stop):
+            if ev[0] == "touch":
+                fw.corner = True
+        rep, fw, ck, logs = live_run(trigger=trig)
+        self.assertIn("左上角", rep["result"])
+        self.assertEqual([e[1] for e in fw.sent].count("touch"), 1)       # 后两下不发
+        self.assertTrue(ck.latest().paused)                                # 补按的暂停把游戏停住了
+
+    def test_stop_and_focus_together(self):
+        def trig(ev, fw, stop):
+            if ev == ("down", "esc"):
+                stop.set()
+                fw.fg = 99
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", trigger=trig)
+        self.assertEqual(fw.new_inputs_to(99), [])
+
+    def test_stop_during_mouse_select(self):
+        state = {"go": False}
+
+        def trig(ev, fw, stop):
+            if ev[0] == "mouse_move":
+                state["go"] = True
+            if state["go"] and ev == ("down", "esc"):
+                stop.set()
+        rep, fw, ck, _ = live_run(trigger=trig, select_mode="mouse")
+        self.assertIn("急停", rep["result"])
+        self.assertFalse(any(e[1] == "mouse_down" for e in fw.sent))      # 急停以后没点单位
+        self.assertTrue(ck.latest().paused)
+
+    def test_first_toggle_dropped_in_step(self):
+        """第一次步进的 ESC 被游戏丢掉：暂停键那一下反而让游戏跑起来，程序看到在跑就补按暂停，照样走到目标帧。"""
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", drop=2)   # 第 1 次切换是开局暂停，第 2 次是步进的 ESC
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("两下只算了一下" in s for s in logs), logs)
+
+    def test_first_touch_dropped_in_select(self):
+        """选中时第一下触摸被游戏丢掉：点单位落在暂停中，第三下反而让游戏跑起来；程序看到在跑就补按暂停。"""
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n", drop_first_touch=True)
+        self.assertTrue(any("选中后游戏在跑" in s for s in logs), logs)
+        self.assertIn("超过目标帧", rep["result"])                        # 模拟时钟 6 倍速，停住时已经超帧：不按技能键
+        self.assertNotIn((GAME, "key", "e"), fw.sent)
+        self.assertTrue(ck.latest().paused)
+
+    def test_mouse_select_when_pause_key_is_esc(self):
+        rep, fw, ck, _ = live_run(select_mode="mouse", pause_key="esc", step_mode="same_key")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        i = [e[1:] for e in fw.sent].index(("mouse_down", *[e for e in fw.sent if e[1] == "mouse_down"][0][2:]))
+        seq = [e[1:] for e in fw.sent][i + 2: i + 4]
+        self.assertEqual(seq, [("up", "esc"), ("down", "esc")])           # 同一个键：先松开再按
+
+
+class Cleanup(unittest.TestCase):
+    """清理只松开、不移动（第三轮审计第 2 条）。"""
+
+    def pc(self):
+        ck = FakeClock()
+        inp = inputs.PcInput(GAME, armed=True, stop_event=threading.Event())
+        inp.w = FakeW(ck)
+        return inp
+
+    def test_stop_while_dragging_releases_in_place(self):
+        inp = self.pc()
+        inp.down(400, 500)
+        inp.stop_event.set()
+        with self.assertRaises(inputs.Abort):
+            inp.up(900, 300)                               # 本来要放到目标格
+        evs = [e[1] for e in inp.w.sent]
+        self.assertEqual(evs, ["mouse_down", "mouse_up_here"])          # 原地松开，没有带坐标的移动 / 松开
+
+    def test_click_cleanup_after_focus_lost(self):
+        inp = self.pc()
+        w = inp.w
+
+        def trig(ev):
+            if ev[0] == "mouse_down":
+                w.fg = 99
+                inp.stop_event.set()
+        w.trigger = trig
+        with mock.patch.object(inputs, "time", mock.Mock(sleep=lambda s: None)):
+            with self.assertRaises(inputs.Abort):
+                inp.click(400, 500)
+        self.assertEqual([e[1] for e in w.sent if e[0] == 99], ["mouse_up_here"])
+
+    def test_abort_at_target_is_logged_as_maybe_committed(self):
+        def dep(self, st, rec):
+            rec["drag_phase"] = "at_target"
+            raise inputs.Abort("急停")
+        rep, fw, ck, logs = live_run(deploy=dep)
+        self.assertTrue(any("可能已经放下" in s for s in logs), logs)
+        self.assertTrue(rep["groups"][0]["steps"][0].get("maybe_committed"))
+
+
+class StubClock:
+    def __init__(self, reading):
+        self.reading = reading
+        self.error = None
+
+    def latest(self):
+        return self.reading
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class Gate(unittest.TestCase):
+    """发新输入前的状态门槛（第三轮审计第 3 条）。"""
+
+    def ex_with(self, clock):
+        inp = inputs.PcInput(GAME, armed=True, stop_event=threading.Event())
+        fw = FakeW(FakeClock())
+        inp.w = fw
+        ex = Executor(make_axis(AXIS), load_stage("level_crisis_v2_05-01"), clock, inp, None, Settings(**FAST),
+                      Names.default(), lambda *_: None, size=(1920, 1080))
+        return ex, fw
+
+    def test_no_pause_key_when_clock_lost(self):
+        ex, fw = self.ex_with(StubClock(Reading(None, None, False, "idle", time.perf_counter())))
+        with self.assertRaises(inputs.Abort):
+            ex._pause_now()
+        self.assertEqual(fw.sent, [])
+
+    def test_no_input_on_stale_reading(self):
+        ex, fw = self.ex_with(StubClock(Reading(100, True, True, "orange_seal", time.perf_counter() - 0.8)))
+        ex._cur = 100
+        with self.assertRaises(inputs.Abort):
+            ex._resume()
+        self.assertEqual(fw.sent, [])
+
+    def test_no_resume_when_already_running(self):
+        ex, fw = self.ex_with(StubClock(Reading(100, False, True, "orange_seal", time.perf_counter())))
+        ex._cur = 100
+        with self.assertRaises(inputs.Abort):
+            ex._resume()
+        self.assertEqual(fw.sent, [])
+
+    def test_source_fallback_stops(self):
+        ex, fw = self.ex_with(StubClock(Reading(100, True, True, "costbar_fallback", time.perf_counter())))
+        ex._src0 = "orange_seal"
+        with self.assertRaises(inputs.Abort) as cm:
+            ex._gate("测试")
+        self.assertIn("费用条", str(cm.exception))
+
+    def test_state_change_between_steps(self):
+        """同一组两步之间游戏被放开了：第二步不发。"""
+        def dep(self, st, rec):
+            self.clock.toggle_pause()                      # 有人手动继续了游戏
+        rep, fw, ck, logs = live_run(deploy=dep, **{})
+        self.assertIn("不在暂停", rep["result"])
+        self.assertFalse(any(e[1] == "touch" for e in fw.sent))
+
+
+class LiveStub:
+    """每次读都给新时间戳的固定读数；frames=True 时帧每读一次加 1（真的在跑）。"""
+
+    def __init__(self, frame, paused, source, frames=False):
+        self.frame, self.paused, self.source, self.frames = frame, paused, source, frames
+        self.error = None
+
+    def latest(self):
+        if self.frames:
+            self.frame += 1
+        return Reading(self.frame, self.paused, True, self.source, time.perf_counter())
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class SelectOccluded(unittest.TestCase):
+    """队友真机（c7a3dd3）：选中凯尔希后时钟读数来源 orange_frozen（印章条被挡住，帧停在 842），暂停图标说在跑，
+    程序补按了一次暂停键后停下。现在被挡住时不看图标、只看帧（队友费用尺这时按费用条的走动推帧）：
+    帧不动 = 停着，接着做；帧在涨 = 真在跑，才补按暂停。"""
+
+    ex_with = Gate.ex_with
+
+    @staticmethod
+    def pause_keys(fw):
+        return [e for e in fw.sent if e[1] in ("key", "down", "tap") and len(e) > 2 and e[2] in ("space", "esc")]
+
+    def test_occluded_still_counts_as_paused(self):
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
+        ex._cur = 842
+        self.assertEqual(ex._select_unit((600.0, 400.0)), 842)
+        self.assertEqual(self.pause_keys(fw), [], fw.sent)
+        self.assertEqual([e[1] for e in fw.sent], ["touch", "touch", "touch"])            # 只有选中的三下
+        self.assertEqual(ex._gate("按 E", paused_at=842).frame, 842)                      # 按技能键前的门槛也放行
+
+    def test_occluded_moving_repauses_once(self):
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen", frames=True))       # 费用条在走
+        ex._cur = 842
+        with self.assertRaises(inputs.Abort) as cm:
+            ex._select_unit((600.0, 400.0))
+        self.assertIn("没停住", str(cm.exception))
+        self.assertEqual(len(self.pause_keys(fw)), 1, fw.sent)
+
+    def test_gate_needs_the_still_check(self):
+        """没经过选中后的“费用条没走”确认，被挡住的读数加图标说在跑：门槛照旧不放行。"""
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
+        with self.assertRaises(inputs.Abort):
+            ex._gate("按 E", paused_at=842)
+
+    def test_really_running_still_repauses(self):
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_seal", frames=True))
+        ex._cur = 842
+        with self.assertRaises(inputs.Abort) as cm:
+            ex._select_unit((600.0, 400.0))
+        self.assertIn("orange_seal", str(cm.exception))
+        self.assertEqual(len(self.pause_keys(fw)), 1, fw.sent)                           # 真在跑：照旧补按一次
+
+
+class TeamBookkeeping(unittest.TestCase):
+    """队友真机（c7a3dd3）：撤过一次的指挥中心、书刀和财字后面被记账拦下 / 误报。"""
+
+    TEXT = ("卡栏: 可露希尔 酒神 书刀\n"
+            "召唤: 指挥中心=可露希尔:1 财字=关卡:1\n"
+            "439 部署 可露希尔 3,3 上\n同帧 部署 指挥中心 3,6\n632 撤退 3,6\n1750 撤退 指挥中心 3,6\n"
+            "1800 部署 酒神 3,5 右\n2309 部署 书刀 1,6\n2766 部署 财字 4,5\n3543 部署 书刀 1,1\n"
+            "4450 部署 财字 10,1\n4722 撤退 迷狂牢笼 5,6\n4795 撤退 5,6\n7740 部署 书刀 7,6\n")
+
+    def check(self, text):
+        from arkautoplay.cli import check_axis
+        ax = make_axis(text)
+        return ax, check_axis(ax, load_stage(ax.level_id), Names.default())
+
+    def test_teammate_axis_checks(self):
+        ax, (errs, warns) = self.check(self.TEXT)
+        self.assertEqual(errs, [])
+        self.assertFalse([w for w in warns if "(3,6)" in w or "财字" in w or "书刀" in w], warns)
+        self.assertEqual([w.split("行")[0] for w in warns], ["第 13 "])          # 只剩没写名字的那次撤牢笼
+        self.assertIn("迷狂牢笼", warns[0])
+
+    def test_command_center_stays_on_tile(self):
+        from arkautoplay.bar import BarTracker
+        ax = make_axis(self.TEXT)
+        b = BarTracker(ax.bar, ax.tokens, ax.steps)
+        b.deploy("char_4228_closur", (3, 3))
+        b.deploy("token_10066_closur_ourbase", (3, 6))
+        for _ in range(4):
+            self.assertEqual(b.retreat((3, 6)), "token_10066_closur_ourbase")
+        self.assertIn((3, 6), b.on_tile)
+
+    def test_book_knife_grants_dig_card(self):
+        from arkautoplay.bar import BarTracker
+        ax = make_axis(self.TEXT)
+        b = BarTracker(ax.bar, ax.tokens, ax.steps)
+        zc, sd = "trap_289_zicai", "trap_286_tjgsd"
+        line = {(st.frame, st.card): st.line for st in ax.steps}
+        self.assertIsNone(b.slot_of(zc))                                           # 开局 0 张，不显示
+        self.assertIsNotNone(b.slot_of(sd))
+        b.deploy(sd, (1, 6), line=line[(2309, sd)])
+        self.assertIsNotNone(b.slot_of(zc))
+        self.assertIsNotNone(b.slot_of(sd))                                        # 书刀卡回卡栏冷却
+        self.assertNotIn((1, 6), b.on_tile)                                        # 挖完自己离场
+        b.deploy(zc, (4, 5))
+        self.assertIsNone(b.slot_of(zc))
+        self.assertNotIn((4, 5), b.on_tile)
+        n = b.count
+        b.deploy(sd, (7, 6), line=line[(7740, sd)])                                # 轴里后面没用字卡：多一张不知道是哪张的卡
+        self.assertEqual(b.count, n + 1)
+
+    def test_card_order_follows_deck(self):
+        """队友真机：程序以为召唤物卡在最右，其实最右是书刀；b9eba26 按“干员全部在前”记成右数第 2 张也不对。
+        现在：每个干员后面紧跟它的召唤物卡，关卡卡在最后（C++ 引擎建牌组的顺序，见 bar.py）。"""
+        from arkautoplay.bar import BarTracker
+        ines, clo, wang, sd = "char_4087_ines", "char_4228_closur", "char_2027_wang", "trap_286_tjgsd"
+        cc, piece, zc = "token_10066_closur_ourbase", "token_10064_wang_stone1", "trap_289_zicai"
+        b = BarTracker([ines, clo, wang, sd], {cc: {"owner": clo, "stock": 1}, piece: {"owner": wang, "stock": 30},
+                                               zc: {"owner": "", "stock": 0}})
+        self.assertEqual(b.slot_of(sd), 0)                                         # 开局最右是书刀
+        b.deploy(ines, (4, 3))
+        b.deploy(clo, (3, 3))
+        self.assertEqual(b.visible, [cc, wang, sd])
+        self.assertEqual(b.slot_of(cc), 2)                                         # 指挥中心在可露希尔原来的位置后面
+        b.deploy(wang, (2, 4))
+        self.assertEqual(b.visible, [cc, piece, sd])
+        b.grant_at = {50: zc}
+        b.deploy(sd, (1, 6), line=50)
+        self.assertEqual(b.visible, [cc, piece, sd, zc])                           # 字卡是关卡卡，在书刀右边
+        self.assertEqual((b.slot_of(zc), b.slot_of(sd)), (0, 1))
+        b.retreat((2, 4))
+        self.assertEqual(b.visible, [cc, wang, piece, sd, zc])                     # 撤回的干员回到原位
+
+    def test_new_token_card_trusts_screenshot(self):
+        """召唤物卡第一次出现：截图里唯一一张新卡的位置和记账不一致时信截图；干员卡照旧信记账。"""
+        from arkautoplay.inputs import NullInput
+        ax = make_axis(self.TEXT)
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        ex.learned = True
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        ex.bar.deploy("char_4228_closur", (3, 3))
+        exp = ex.bar.slot_of("token_10066_closur_ourbase")
+        with mock.patch.object(ex.cards, "learn_new", return_value=(exp + 2, 80.0, "新卡")):
+            self.assertEqual(ex._find_card("token_10066_closur_ourbase", img)[0], exp + 2)
+        exp_op = ex.bar.slot_of("char_1042_phatm2")
+        with mock.patch.object(ex.cards, "learn_new", return_value=(exp_op + 1, 80.0, "新卡")):
+            self.assertEqual(ex._find_card("char_1042_phatm2", img)[0], exp_op)
+
+    def test_dig_card_without_knife_warns_not_error(self):
+        _, (errs, warns) = self.check("卡栏: 书刀\n召唤: 财字=关卡:0\n100 部署 财字 4,5\n")
+        self.assertEqual(errs, [])
+        self.assertTrue(any("书刀" in w and "财字" in w for w in warns), warns)
+
+    def test_token_before_owner_is_error(self):
+        _, (errs, _w) = self.check("卡栏: 可露希尔\n召唤: 指挥中心=可露希尔:1\n100 部署 指挥中心 3,6\n200 部署 可露希尔 3,3 上\n")
+        self.assertTrue(any("主人" in e and "可露希尔" in e for e in errs), errs)
+
+    def test_executor_occupied_keeps_command_center(self):
+        from arkautoplay.inputs import NullInput
+        ax = make_axis(self.TEXT)
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        ex._replay(len(ex.groups))
+        self.assertIn((3, 6), ex.occupied)
+        self.assertNotIn((1, 6), ex.occupied)
+        self.assertNotIn((4, 5), ex.occupied)
+
+    def test_convert_draft_hides_dig_cards(self):
+        import contextlib
+        import io
+        from arkautoplay import cli
+        ops = [{"id": "K", "op": "spawn", "frame": 100, "col": 1, "row": 6, "card": "trap_286_tjgsd"},
+               {"id": "Z", "op": "spawn", "frame": 200, "col": 4, "row": 5, "card": "trap_289_zicai"}]
+        with tempfile.TemporaryDirectory() as d:
+            src = fixture(d, {"ops": ops})
+            out = Path(d) / "o.txt"
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["convert", str(src), "-o", str(out)])
+            text = out.read_text(encoding="utf-8")
+            ax = AX.load(out, Names.default())
+        self.assertIn("trap_286_tjgsd", ax.bar)
+        self.assertNotIn("trap_289_zicai", ax.bar)
+        self.assertEqual(ax.tokens["trap_289_zicai"]["stock"], 0)
+        self.assertIn("财字=关卡:0", text)
+
+
+class MenuCheck(unittest.TestCase):
+    """选中后截图看菜单开 / 关：默认只记日志（第三轮审计第 5 条），stop 才停，off 不截图。"""
+
+    A = np.zeros((1080, 1920, 3), np.uint8)
+    B = A.copy()
+    B[:, :900] = 200                                         # 菜单开着：左边弹出面板、镜头转了
+
+    def run_with(self, opens=True, closes=True, **kw):
+        st = {"open": False, "grabs": 0}
+
+        def trig(ev, fw, stop):
+            if ev[0] == "touch" and abs(ev[2] - fw.pause_xy[1]) >= 5 and opens:
+                st["open"] = True
+            if ev == ("key", "e") and closes:
+                st["open"] = False
+
+        def grab():
+            st["grabs"] += 1
+            return self.B if st["open"] else self.A
+        out = live_run(trigger=trig, grab=grab, **kw)
+        return out + (st,)
+
+    def test_default_is_warn(self):
+        self.assertEqual(Settings().menu_check, "warn")
+        rep, fw, ck, logs, st = self.run_with(closes=False)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("菜单可能还开着" in s for s in logs))
+
+    def test_menu_opens_and_closes(self):
+        rep, *_ = self.run_with()
+        step = rep["groups"][1]["steps"][0]
+        self.assertGreater(step["menu_open_diff"], 0.3)
+        self.assertLess(step["menu_after_diff"], 0.05)
+
+    def test_stop_mode(self):
+        rep, *_ = self.run_with(opens=False, menu_check="stop")
+        self.assertIn("可能没选中单位", rep["result"])
+        rep, fw, ck, logs, st = self.run_with(closes=False, menu_check="stop")
+        self.assertIn("菜单可能还开着", rep["result"])
+        self.assertTrue(ck.latest().paused)
+
+    def test_off_takes_no_screenshots_for_menu(self):
+        rep, fw, ck, logs, st = self.run_with(menu_check="off")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(st["grabs"], 0)
+
+    def test_diff_numbers(self):
+        self.assertEqual(menu_diff(self.A, self.A), 0.0)
+        self.assertGreater(menu_diff(self.A, self.B), 0.3)
+        self.assertIsNone(menu_diff(self.A, self.A[:500]))
+
+
+class SlowClock(FakeClock):
+    def set_speed(self, v):
+        with self._lock:
+            self._advance()
+            self.speed = v
+
+
+class RunSegments(unittest.TestCase):
+    """恢复运行后的帧速只记日志，不据此停或按键（第三轮审计第 6 条）。"""
+
+    def test_slow_segment_logged_not_acted_on(self):
+        ck = SlowClock(speed=6.0)
+
+        def trig(ev, fw, stop):
+            if ev == ("key", "e"):
+                ck.set_speed(2.0)                            # 按了技能键以后变慢
+        text = "卡栏: 伊内丝\n200 部署 伊内丝 D5 右\n205 技能 D5\n260 撤退 D5\n"
+        rep, fw, _, _ = live_run(text, trigger=trig, clock=ck)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        segs = rep["info"]["run_segments"]
+        self.assertTrue(segs and segs[0]["fps"] < 100, segs)              # 记下了慢的那一段（6 倍速是 180）
+        self.assertEqual(segs[0]["source"], "fake")
+
+
+class ReleaseOnError(unittest.TestCase):
+    """按下以后中途出错也要松开（Dot 第 3 条、第二轮审计第 16、17 条）；触摸包暂时被拒时有限重试（第三轮第 7 条）。"""
+
+    def test_key_released_on_interrupt(self):
+        ev = []
+
+        def boom(ms):
+            raise KeyboardInterrupt
+        with mock.patch.object(winapi, "_key_event", lambda n, up: ev.append((n, up))), \
+                mock.patch.object(winapi, "precise_sleep", boom):
+            with self.assertRaises(KeyboardInterrupt):
+                winapi.key("e", 30)
+        self.assertEqual(ev, [("e", False), ("e", True)])
+
+    def touch_with(self, script):
+        """script：每个包按顺序给 None（成功）或错误码。返回发出的包（flags 列表）。"""
+        ev = []
+        it = iter(script)
+
+        def fake(sx, sy, flags):
+            ev.append(flags)
+            code = next(it, None)
+            if code is not None:
+                raise OSError(code, "测试")
+        with mock.patch.object(winapi, "_touch", fake), mock.patch.object(winapi, "touch_init", lambda: True):
+            try:
+                winapi.touch_tap(10, 10)
+                return ev, None
+            except OSError as e:
+                return ev, e
+
+    def names(self, ev):
+        return ["DOWN" if f & winapi.PF_DOWN else "UPDATE" if f & winapi.PF_UPDATE else "UP" for f in ev]
+
+    def test_not_ready_is_retried(self):
+        ev, err = self.touch_with([21, 21, None, 21, None, None])
+        self.assertIsNone(err)
+        self.assertEqual(self.names(ev), ["DOWN", "DOWN", "DOWN", "UPDATE", "UPDATE", "UP"])
+
+    def test_update_fails_then_up_is_retried(self):
+        ev, err = self.touch_with([None, 5, 21, 21, None])
+        self.assertEqual(err.errno, 5)
+        self.assertEqual(self.names(ev), ["DOWN", "UPDATE", "UP", "UP", "UP"])
+
+    def test_down_fails_no_up(self):
+        ev, err = self.touch_with([5])
+        self.assertEqual(self.names(ev), ["DOWN"])                         # 没按下就不抬
+
+    def test_pcinput_does_not_release_unpressed_keys(self):
+        ck = FakeClock()
+        inp = inputs.PcInput(GAME, armed=True)
+        inp.w = FakeW(ck)
+        inp.key_up("space")
+        self.assertEqual(inp.w.sent, [])
+
+
+class SwipeShort(unittest.TestCase):
+    """朝向手势被画面边缘截得太短：划之前就停（第三轮审计第 8 条）。"""
+
+    def test_stop_before_short_swipe(self):
+        from arkautoplay.inputs import NullInput
+
+        class Edge:
+            def tile(self, col, row, z=None):
+                return (10.0 + col, 500.0)                 # 贴着画面左边：往左划会被夹得很短
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 左\n")
+        ck = FakeClock(speed=6.0)
+        inp = NullInput(ck)
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**FAST), Names.default(), lambda *_: None,
+                      size=(1920, 1080))
+        ex.learned = True
+        with mock.patch.object(Executor, "_side", lambda self, card: (Edge(), {"how": "测试"})):
+            rep = ex.run()
+        self.assertIn("太短", rep["result"])
+        self.assertEqual([r[0] for r in inp.records].count("down"), 1)     # 只有拿卡那一下，没划
+
+
+class HighlandSwipe(unittest.TestCase):
+    """朝向手势（队友真机：可露希尔等高台干员朝向拖不动，伊内丝正常）。投影用涤墨关卡数据：高台 z = −0.4。
+    joystick_pick 照客户端摇杆的判法（见 executor 里摇杆常量的注释）：偏移 = 取整(当前 − 按下)，屏幕 y 向上，
+    超过半径按半径截，除以半径，先看 x 超没超 ±0.5，再看 y。"""
+
+    MAP_VEC = {"up": (0.0, 1.0), "right": (1.0, 0.0), "down": (0.0, -1.0), "left": (-1.0, 0.0)}
+    TEAM = ((3, 3, "up"), (4, 3, "right"), (2, 5, "right"), (3, 5, "right"), (2, 4, "up"), (3, 4, "up"))
+    # 六人轴里的格（列, 行）和朝向：可露希尔、伊内丝（地面）、凯尔希·思衡托、酒神、望、真言
+
+    def setUp(self):
+        from arkautoplay import camera as CAM
+        self.CAM = CAM
+        self.stage = load_stage("level_crisis_v2_05-01")
+
+    def proj(self, w=1920, h=1080):
+        return self.CAM.Projector(self.stage, w, h, self.CAM.side_pose_guesses(self.stage, w, h)[0])
+
+    def swipe(self, col, row, d, w=1920, h=1080, pr=None):
+        from arkautoplay.executor import Settings, direction_swipe
+        return direction_swipe(pr or self.proj(w, h), col, row, d, Settings().swipe_px, w, h)
+
+    @staticmethod
+    def joystick_pick(b, e, steps=8):
+        """照 inp.drag 的 8 步移动，逐步算客户端摇杆悬停的方向，返回松手时的那个（None = 没选上）。"""
+        import math
+        from arkautoplay.executor import JOY_RADIUS_PX as R
+        hover = None
+        for i in range(1, steps + 1):
+            x, y = b[0] + (e[0] - b[0]) * i / steps, b[1] + (e[1] - b[1]) * i / steps
+            dx, dy = math.floor(x - b[0]), math.floor(-(y - b[1]))
+            m = math.hypot(dx, dy)
+            if m > R:
+                dx, dy = dx / m * R, dy / m * R
+            vx, vy = dx / R, dy / R
+            hover = "right" if vx > 0.5 else "left" if vx < -0.5 else "up" if vy > 0.5 else "down" if vy < -0.5 else None
+        return hover
+
+    def test_client_threshold_constants(self):
+        from arkautoplay.executor import JOY_PICK_PX, JOY_RADIUS_PX, SWIPE_MIN_PX, Settings
+        self.assertEqual(JOY_RADIUS_PX, 426 * 0.5)                                   # 预制体 joystick sizeDelta.x × 0.5
+        self.assertEqual(JOY_PICK_PX, 106.5)
+        self.assertGreater(SWIPE_MIN_PX, JOY_PICK_PX)
+        self.assertGreater(Settings().swipe_px, JOY_RADIUS_PX)                       # 划过半径：主方向的值到 1
+
+    def test_highland_drop_uses_real_height(self):
+        self.assertIn((9, 4), self.stage.highland)
+        b, _ = self.swipe(9, 4, "up")
+        self.assertEqual((round(b[0]), round(b[1])), (1496, 372))                  # 和 selftest 的侧视已知值一致
+        ground = self.proj().tile(9, 4, 0.0)
+        self.assertGreater(abs(ground[1] - b[1]), 10)                               # 按地面高度投会差十几像素以上
+
+    def test_team_tiles_highland_and_projection(self):
+        """六人轴的格：五个高台、伊内丝 (4,3) 地面；按下点按各自高度投，手势沿屏幕轴线、长度 = swipe_px。"""
+        from arkautoplay.executor import Settings
+        L = Settings().swipe_px
+        hl = {(c, r) for c, r, _ in self.TEAM if (c, r) in self.stage.highland}
+        self.assertEqual(hl, {(3, 3), (2, 5), (3, 5), (2, 4), (3, 4)})
+        pr = self.proj()
+        for col, row, d in self.TEAM:
+            b, e = self.swipe(col, row, d, pr=pr)
+            want = pr.tile(col, row, -0.4 if (col, row) in hl else 0.0)
+            self.assertAlmostEqual(b[0], want[0], places=6)
+            self.assertAlmostEqual(b[1], want[1], places=6)
+            vx, vy = e[0] - b[0], e[1] - b[1]
+            if d in ("left", "right"):
+                self.assertEqual((abs(vx), vy), (L, 0.0), (col, row, d))
+            else:
+                self.assertEqual((vx, abs(vy)), (0.0, L), (col, row, d))
+            self.assertEqual(self.joystick_pick(b, e), d, (col, row, d))
+
+    def test_old_tile_gestures_too_short_at_720p(self):
+        """原因（推断）：按格算的手势在屏幕上随窗口缩小。1280×720 下 1ea436c 的 1.5 格：可露希尔往上过不了 106.5 像素，
+        伊内丝往右过得了（和队友的反馈一致）；望、真言往上也过不了。新手势都过。"""
+        pr = self.proj(1280, 720)
+        old = {}
+        for col, row, d in self.TEAM:
+            b = pr.tile(col, row)
+            mx, my = self.MAP_VEC[d]
+            oe = pr.tile(col + mx * 1.5, row + my * 1.5)
+            old[(col, row)] = self.joystick_pick(b, oe)
+            _, e = self.swipe(col, row, d, 1280, 720, pr=pr)
+            self.assertEqual(self.joystick_pick(b, e), d, (col, row, d))
+        self.assertIsNone(old[(3, 3)])
+        self.assertEqual(old[(4, 3)], "right")
+        self.assertIsNone(old[(2, 4)])
+        self.assertIsNone(old[(3, 4)])
+
+    def test_every_tile_every_direction_both_sizes(self):
+        """所有能放的格、四个方向，1920×1080 和 1280×720：手势不被画面边缘截到 SWIPE_MIN_PX 以下，客户端判法选中的就是要的方向。"""
+        import math
+        from arkautoplay.executor import SWIPE_MIN_PX
+        tiles = self.stage.deploy_tiles("ALL")
+        self.assertGreater(len(tiles), 40)
+        for w, h in ((1920, 1080), (1280, 720)):
+            pr = self.proj(w, h)
+            for col, row in tiles:
+                for d in ("up", "down", "left", "right"):
+                    b, e = self.swipe(col, row, d, w, h, pr=pr)
+                    self.assertGreaterEqual(math.hypot(e[0] - b[0], e[1] - b[1]), SWIPE_MIN_PX, (w, col, row, d))
+                    self.assertEqual(self.joystick_pick(b, e), d, (w, col, row, d))
+
+    def test_swipe_screenshot_marked(self):
+        from arkautoplay.executor import mark_swipe
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        out = mark_swipe(img, (100, 100), (300, 100))
+        self.assertTrue(out[100, 100].any() and out[100, 300].any())
+        self.assertFalse(img.any())
+
+
+def fixture(tmp, payload, name="e.json"):
+    p = Path(tmp) / name
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return p
+
+
+class EngineImport(unittest.TestCase):
+    """计划表和执行报告分开导入（第三轮审计第 4 条）。"""
+
+    A = {"id": "A", "op": "spawn", "frame": 100, "col": 4, "row": 3, "card": "char_4087_ines", "direction": 1, "retry": 30}
+    B = {"id": "B", "op": "spawn", "frame": 103, "col": 5, "row": 3, "card": "char_2027_wang", "direction": 0}
+    C = {"id": "C", "op": "skill", "frame": 120, "col": 4, "row": 3}
+    D = {"id": "D", "op": "retreat", "frame": 200, "col": 5, "row": 3}
+
+    def row(self, op, req, actual, ok, tries=1):
+        return {"op": op, "id": op["id"], "requested_frame": req, "actual_frame": actual, "last_attempt_frame": actual,
+                "attempts": tries, "ok": ok, "description": None if ok else "上面有人", "first_failure": None, "reason": None}
+
+    def test_trace_with_attempt_log(self):
+        rep = {"settled": [self.row(self.A, 100, 103, True, 4), self.row(self.B, 103, 103, True),
+                           self.row(self.C, 120, 125, False, 6)],
+               "pending": [{"op": self.D, "id": "D", "requested_frame": None, "actual_frame": None, "ok": None}],
+               "attempt_log": [
+                   {"frame": 100, "op": "spawn", "id": "A", "ok": False, "row": 3, "col": 4, "card": "char_4087_ines", "direction": 1},
+                   {"frame": 103, "op": "spawn", "id": "B", "ok": True, "row": 3, "col": 5, "card": "char_2027_wang", "direction": 0},
+                   {"frame": 103, "op": "spawn", "id": "A", "ok": True, "row": 3, "col": 4, "card": "char_4087_ines", "direction": 1},
+                   {"frame": 125, "op": "skill", "id": "C", "ok": False, "row": 3, "col": 4}]}
+        with tempfile.TemporaryDirectory() as d:
+            ax = AX.load_engine_json(fixture(d, rep))
+        self.assertEqual(ax.kind, "trace")
+        self.assertEqual([(s.frame, s.note) for s in ax.steps], [(103, "B"), (103, "A")])   # 按实际帧和发生先后
+        text = "\n".join(ax.diagnostics)
+        self.assertIn("没做成", text)
+        self.assertIn("还没执行", text)
+        self.assertNotIn(AX.TODO_MARK, " ".join(s.note for s in ax.steps))
+
+    def test_trace_without_log_uses_ok_only(self):
+        rep = {"settled": [self.row(self.A, 100, 103, True, 4), self.row(self.C, 120, 125, False, 6)], "pending": []}
+        with tempfile.TemporaryDirectory() as d:
+            ax = AX.load_engine_json(fixture(d, rep))
+        self.assertEqual([(s.frame, s.note) for s in ax.steps], [(103, "A")])          # 失败的 C 有 actual_frame 也不转
+
+    def test_plan_marks(self):
+        ops = [dict(self.A), dict(self.C, after_prev=True), dict(self.B, actual_frame=110),
+               {"id": "E", "op": "spawn", "frame": 130, "col": 6, "row": 3, "card": "char_4087_ines", "direction": 7},
+               {"id": "S", "op": "slow_on", "frame": 140, "reason": 1}]
+        with tempfile.TemporaryDirectory() as d:
+            ax = AX.load_engine_json(fixture(d, {"ops": ops}))
+        self.assertEqual(ax.kind, "plan")
+        marks = {s.note.split()[0]: AX.TODO_MARK in s.note for s in ax.steps}
+        self.assertEqual(marks, {"A": True, "C": True, "B": True, "E": True})
+        self.assertTrue(any("slow_on" in d for d in ax.diagnostics))
+
+    def test_after_prev_same_frame_plain(self):
+        """只带 after_prev、紧跟同一帧且自己不带条件的上一步：不标【待改】（六人轴分享包里可露希尔 + 指挥中心那种）。
+        上一步带条件、不同帧、上一步客户端里没有、自己还带别的条件：照样标。"""
+        P = {"id": "P", "op": "spawn", "frame": 439, "col": 3, "row": 3, "card": "char_4228_closur", "direction": 0, "retry": 0}
+        Q = {"id": "Q", "op": "spawn", "frame": 439, "col": 3, "row": 6, "card": "token_10066_closur_ourbase", "after_prev": True}
+        cases = [
+            ([P, Q], False),
+            ([dict(P, retry=5), Q], True),
+            ([dict(P, frame=430), Q], True),
+            ([{"id": "S", "op": "slow_on", "frame": 439}, Q], True),
+            ([P, dict(Q, retry=3)], True),
+            ([P, dict(Q, actual_frame=441)], True),
+        ]
+        for ops, flagged in cases:
+            with tempfile.TemporaryDirectory() as d:
+                ax = AX.load_engine_json(fixture(d, {"ops": ops}))
+            q = [st for st in ax.steps if st.note.split()[0] == "Q"][0]
+            self.assertEqual(AX.TODO_MARK in q.note, flagged, ops)
+
+    def test_convert_lists_non_left_pieces(self):
+        import contextlib
+        import io
+        from arkautoplay import cli
+        ops = [{"id": "W", "op": "spawn", "frame": 6, "col": 2, "row": 4, "card": "char_2027_wang", "direction": 0},
+               {"id": "P1", "op": "spawn", "frame": 20, "col": 4, "row": 4, "card": "token_10064_wang_stone1", "direction": 2},
+               {"id": "P2", "op": "spawn", "frame": 30, "col": 5, "row": 4, "card": "token_10064_wang_stone1", "direction": 3}]
+        with tempfile.TemporaryDirectory() as d:
+            src = fixture(d, {"ops": ops})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cli.main(["convert", str(src), "-o", str(Path(d) / "o.txt")])
+        out = buf.getvalue()
+        self.assertIn("1 处原表不是朝左", out)
+        self.assertIn("原朝下 → 游戏里实际朝左", out)
+        self.assertNotIn("(5,4)：原朝", out)                                           # 原来就朝左的不列
+
+
+class GameKeys(unittest.TestCase):
+    def test_key_ids(self):
+        self.assertEqual(G.key_name("charSemicolon"), "semicolon")
+        self.assertEqual(G.key_name("charExclaim"), "1")
+        self.assertEqual(G.key_name("keyShift"), "shift")
+        self.assertEqual(G.key_name("keyCapsLock"), "capslock")
+        self.assertEqual(G.key_name("keypadPlus"), "numadd")
+        for n in ("semicolon", "shift", "capslock", "numadd", "1"):
+            self.assertIn(n, winapi.VK)
+
+    def test_field_order_and_broken_json(self):
+        text = '{"normalBattle":{"releaseSkill":{"modifier":0,"keyId":"alphaR"},"pauseBattle":{"keyId":"keySpace"}}}'
+        self.assertEqual(G.parse_keys(text)["releaseSkill"], "r")            # keyId 不在第一个字段也认得
+        self.assertEqual(G.parse_keys('{"pauseBattle":{"keyId":"keySpace"}, oops')["pauseBattle"], "space")
+
+    def test_highest_version_wins(self):
+        self.assertEqual(G._version("KEYBOARD_SETTING_V2_h476498874", "KEYBOARD_SETTING_V"), 2)
+        self.assertEqual(G._version("KEYBOARD_SETTING_V10_h1", "KEYBOARD_SETTING_V"), 10)
+
+    def fake_winreg(self, data):
+        """data：{注册表路径: {值名: 内容}}。"""
+        class K:
+            def __init__(self, path):
+                self.items = list(data[path].items())
+
+        class W:
+            HKEY_CURRENT_USER = 0
+
+            @staticmethod
+            def OpenKey(_root, path):
+                if path not in data:
+                    raise OSError
+                return K(path)
+
+            @staticmethod
+            def EnumValue(k, i):
+                if i >= len(k.items):
+                    raise OSError
+                n, v = k.items[i]
+                return n, v.encode("utf-8"), 3
+
+            @staticmethod
+            def CloseKey(_k):
+                pass
+        return W
+
+    def kb(self, pause, skill, retreat):
+        return ('{"normalBattle":{"pauseBattle":{"keyId":"%s"},"releaseSkill":{"keyId":"%s"},"retreatChar":{"keyId":"%s"}}}'
+                % (pause, skill, retreat))
+
+    def read_with(self, data, server="auto"):
+        with mock.patch.dict(sys.modules, {"winreg": self.fake_winreg(data)}):
+            return G.read(None, server)
+
+    def test_servers(self):
+        cn, jp = G.SERVERS[0][2], G.SERVERS[2][2]
+        same = {cn: {"KEYBOARD_SETTING_V2_h1": self.kb("keySpace", "alphaE", "alphaQ")},
+                jp: {"KEYBOARD_SETTING_V2_h2": self.kb("keySpace", "alphaE", "alphaQ")}}
+        self.assertIsNone(self.read_with(same)["ambiguous"])
+        diff = {cn: same[cn], jp: {"KEYBOARD_SETTING_V2_h2": self.kb("keySpace", "alphaR", "alphaQ")}}
+        g = self.read_with(diff)
+        self.assertEqual([a[0] for a in g["ambiguous"]], ["cn", "jp"])
+        g = self.read_with(diff, "jp")
+        self.assertEqual((g["id"], g["keys"]["releaseSkill"]), ("jp", "r"))
+        old_new = {cn: {"KEYBOARD_SETTING_V1_h1": self.kb("keySpace", "alphaR", "alphaQ"),
+                        "KEYBOARD_SETTING_V2_h1": self.kb("keySpace", "alphaE", "alphaQ")}}
+        self.assertEqual(self.read_with(old_new)["keys"]["releaseSkill"], "e")
+
+    def apply(self, g):
+        from arkautoplay import cli
+        s = Settings()
+        with mock.patch.object(G, "read", lambda hwnd=None, server="auto": g):
+            cli.apply_game_settings(s, None, lambda *_: None)
+        return s
+
+    def g(self, pause="space", skill="e", retreat="q", fps=120, ambiguous=None):
+        return {"id": "cn", "server": "测试", "keys": {"pauseBattle": pause, "releaseSkill": skill, "retreatChar": retreat,
+                                                    "changeSpeed": "f"},
+                "source": {}, "keys_from_game": True, "all_keys": {}, "fps": fps, "vsync": False, "notes": [],
+                "ambiguous": ambiguous}
+
+    def test_refusals(self):
+        for g, word in ((self.g(skill=None), "认不出"), (self.g(retreat="e"), "同一个键"),
+                        (self.g(skill="esc"), "取消暂停"), (self.g(pause=""), "没有绑定"),
+                        (self.g(ambiguous=[("cn", "国服", ("space", "e", "q")), ("jp", "日服", ("space", "r", "q"))]),
+                         "--server")):
+            with self.assertRaises(SystemExit) as cm:
+                self.apply(g)
+            self.assertIn(word, str(cm.exception))
+
+    def test_fps_unknown_gap(self):
+        self.assertEqual(self.apply(self.g(fps=None)).min_gap_ms, 17.0)
+        self.assertEqual(self.apply(self.g(fps=120)).min_gap_ms, 9.0)
+
+    def test_default_other_keys_block_stop_key(self):
+        from arkautoplay import cli
+        self.assertIsNotNone(cli.stop_key_problem("v", Settings(), cli._game_keys(None)))
+
+
+class SelectTestTile(unittest.TestCase):
+    def test_tile_outside_map_refused(self):
+        import contextlib
+        import io
+        from arkautoplay import cli
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(cli, "_find_window", lambda: self.fail("不该找窗口")):
+            rc = cli.main(["select-test", "--live", "--tile", "4,13"])
+        self.assertEqual(rc, 2)
+        self.assertIn("不在地图里", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+.venv/
+.pip-cache/
+build/
+dist/
+recovered/
+work/
+__pycache__/
+*.pyc
+*.spec
+ref/

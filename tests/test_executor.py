@@ -1,0 +1,304 @@
+"""执行器离线演练：模拟时钟 + 只记录的输入，检查暂停步进、同帧顺序、近距离不取消暂停、中途开始、急停、找不到卡。"""
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from arkautoplay import axis as AX  # noqa: E402
+from arkautoplay import vision as V  # noqa: E402
+from arkautoplay.bar import BarTracker  # noqa: E402
+from arkautoplay.cli import check_axis, load_stage  # noqa: E402
+from arkautoplay.clock import FakeClock  # noqa: E402
+from arkautoplay.executor import Executor, Settings  # noqa: E402
+from arkautoplay.hud import Hud  # noqa: E402
+from arkautoplay.inputs import NullInput  # noqa: E402
+from arkautoplay.names import Names  # noqa: E402
+
+FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0)
+
+
+def make_axis(text):
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "a.txt"
+        p.write_text(text, encoding="utf-8")
+        return AX.load(p, Names.default())
+
+
+def run(text, speed=6.0, start_frame=0, stop_after=None, paused=False, inp_cls=NullInput, clock=None, **kw):
+    ax = make_axis(text)
+    ck = clock or FakeClock(speed=speed, start_frame=start_frame, paused=paused)
+    inp = inp_cls(ck)
+    logs = []
+    stop = threading.Event()
+    ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**{**FAST, **kw}), Names.default(), logs.append,
+                  stop_event=stop, size=(1920, 1080))
+    if stop_after is not None:
+        threading.Timer(stop_after, stop.set).start()
+    rep = ex.run()
+    return rep, inp, ck, logs
+
+
+class DryRun(unittest.TestCase):
+    AX1 = "卡栏: 伊内丝 可露希尔 望\n召唤: 指挥中心=可露希尔:1\n40 部署 伊内丝 D5 右\n同帧 部署 可露希尔 D4 上\n同帧 部署 指挥中心 G3\n52 技能 D5\n120 撤退 D4\n"
+
+    def test_frames_and_order(self):
+        rep, inp, ck, _ = run(self.AX1)
+        self.assertEqual(rep["result"], "完成")
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 52, 120])
+        g0 = [s["step"] for s in rep["groups"][0]["steps"]]
+        self.assertEqual(g0, ["部署 伊内丝 (4,3) 右", "部署 可露希尔 (3,3) 上", "部署 指挥中心 (2,6)"])
+        # 指挥中心：出现在可露希尔原来的位置（望的左边），右数第 2 张（见 bar.py 的卡栏顺序）
+        self.assertEqual(rep["groups"][0]["steps"][2]["card_slot"], 1)
+        # 第 52 帧离第 40 帧不到提前量 20：中间不取消暂停，直接步进 12 次
+        self.assertEqual(rep["groups"][1]["steps_taken"], 12)
+        self.assertEqual(inp.records.count(("key", "e")), 1)
+        self.assertEqual(inp.records.count(("key", "q")), 1)
+        pauses = [e for e in ck.events]
+        self.assertTrue(pauses[-1][0] == "resume")                   # 最后按空格继续
+
+    def test_overshoot_logged_when_late(self):
+        rep, _, _, logs = run("卡栏: 伊内丝\n10 部署 伊内丝 D5 右\n", start_frame=0, lead=0, speed=30.0)
+        at = rep["groups"][0]["at"]
+        self.assertGreaterEqual(at, 10)
+        if at > 10:
+            self.assertTrue(any("超了" in s for s in logs))
+
+    def test_start_midway_skips_passed_groups(self):
+        rep, _, _, logs = run(self.AX1, start_frame=60)
+        self.assertEqual(rep["result"], "完成")
+        self.assertEqual([g["axis_frame"] for g in rep["groups"]], [120])
+        self.assertTrue(any("已经过了" in s for s in logs))
+
+    def test_emergency_stop(self):
+        rep, _, _, _ = run("卡栏: 伊内丝\n900 部署 伊内丝 D5 右\n", speed=1.0, stop_after=0.3)
+        self.assertTrue(rep["result"].startswith("停止"))
+
+    def test_missing_card_stops_paused(self):
+        rep, inp, ck, _ = run("卡栏: 伊内丝\n召唤: 棋子=望:9\n30 部署 棋子 E5\n")
+        self.assertTrue(rep["result"].startswith("出错停下"))
+        self.assertEqual(ck.events[-1][0], "pause")                  # 游戏留在暂停
+
+    def test_check_finds_problems(self):
+        names = Names.default()
+        ax = make_axis("卡栏: 伊内丝\n30 部署 望 4,3 上\n40 部署 伊内丝 20,3 右\n50 部署 伊内丝 3,2 右\n")
+        errs, warns = check_axis(ax, load_stage(ax.level_id), names)
+        self.assertTrue(any("不在“卡栏:”" in e for e in errs))
+        self.assertTrue(any("地图外" in e for e in errs))
+        self.assertTrue(any("不能放近战位" in w for w in warns))
+
+
+class DroppedKeys(NullInput):
+    def __init__(self, ck):
+        super().__init__(ck, drop_keys=True)
+
+
+class MergedTapOnce(NullInput):
+    """第一次步进里“再暂停”那一下被游戏吞掉（两下落进同一渲染帧）。"""
+
+    def __init__(self, ck):
+        super().__init__(ck)
+        self.taps = 0
+
+    def key_down(self, name, tap=False, force=False):
+        if tap:
+            self.taps += 1
+            if self.taps == 2:
+                self.held.add(name)
+                self.records.append(("key_down", name + "-dropped"))
+                return
+        super().key_down(name, tap)
+
+
+class TouchFailsMidway(NullInput):
+    """第一下触摸（取消暂停）生效了，第二下系统报错：游戏这时在跑。"""
+
+    def touch_tap(self, x, y, toggles_pause=False, force=False):
+        if any(r[0] == "touch" for r in self.records):
+            raise OSError("InjectTouchInput 失败（测试）")
+        super().touch_tap(x, y, toggles_pause)
+
+
+class JumpClock(FakeClock):
+    """跑到第 60 帧以后读数往回跳 1200 帧之外（时钟重新锁定错了圈）。"""
+
+    def latest(self):
+        r = super().latest()
+        if r.frame is not None and r.frame >= 60:
+            r.frame -= 50
+        return r
+
+
+class LatePauseClock(FakeClock):
+    """普通按空格暂停时，游戏多走 10 帧才停（模拟暂停落晚）。"""
+
+    def toggle_pause(self, tap=False):
+        if not self._paused and not tap:
+            with self._lock:
+                self._advance()
+                self._frame += 10
+        super().toggle_pause(tap)
+
+
+class AuditRuntime(unittest.TestCase):
+    """2026-12-08 外部审计报的执行问题（A3、A4、A5、B2）。"""
+
+    def test_already_paused_is_not_unpaused(self):
+        rep, inp, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", start_frame=25, paused=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(rep["groups"][0]["at"], 40)
+        self.assertEqual(ck.events[0], ("resume", 25))           # 第一下空格是步进，不是“暂停”把游戏放开
+        self.assertEqual(ck.events[-1][0], "resume")
+
+    def test_dropped_keys_stop(self):
+        rep, _, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", inp_cls=DroppedKeys)
+        self.assertTrue(rep["result"].startswith("停止") and "没显示暂停" in rep["result"], rep["result"])
+
+    def test_late_pause_stops(self):
+        rep, inp, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", clock=LatePauseClock(speed=6.0), lead=2)
+        self.assertTrue(rep["result"].startswith("停止") and "超了" in rep["result"], rep["result"])
+        self.assertFalse(any(r[0] == "down" for r in inp.records))   # 没去部署
+
+    def test_merged_taps_recovered(self):
+        rep, _, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", speed=6.0)
+        self.assertEqual(rep["result"], "完成")
+        rep, inp, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", inp_cls=MergedTapOnce, speed=1.0, max_late=-1)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("只算了一下" in s for s in logs), logs)
+
+    def test_midway_needs_group(self):
+        text = "卡栏: 伊内丝 望\n700 部署 伊内丝 D5 右\n900 部署 望 F7 下\n1000 技能 D5\n"
+        rep, _, _, _ = run(text, start_frame=800)
+        self.assertIn("从中间接着跑", rep["result"])
+        rep, _, _, logs = run(text, start_frame=800, start_group=1)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual([g["group"] for g in rep["groups"]], [2, 3])
+        rep, _, _, _ = run(text, start_frame=800, start_group=2)
+        self.assertIn("1200", rep["result"])
+
+    def test_select_modes(self):
+        text = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n50 撤退 D5\n"
+        # 默认 touch：触摸点暂停键左半 → 点单位 → 点暂停键右半，然后按 E
+        rep, inp, ck, _ = run(text)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 45, 50])
+        sel = [s for g in rep["groups"] for s in g["steps"] if "select_frame" in s]
+        self.assertEqual([s["select_frame"] for s in sel], [45, 50])     # 选中那一瞬间没走帧
+        i = inp.records.index(("key", "e"))
+        three = inp.records[i - 3:i]
+        self.assertEqual([r[0] for r in three], ["touch", "touch", "touch"])
+        hud = Hud(1920, 1080, 90)
+        px, py = hud.pause_button
+        self.assertLess(three[0][1], px)
+        self.assertGreater(three[2][1], px)
+        self.assertTrue(abs(three[0][2] - py) <= 1 and abs(three[2][2] - py) <= 1)
+        # mouse：ESC 按下 → 鼠标按下 → 暂停键按下
+        rep, inp, _, _ = run(text, select_mode="mouse")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        seq = [r for r in inp.records if r[0] in ("key_down", "down", "key")]
+        i = seq.index(("key", "e"))
+        self.assertEqual([r[0] + ":" + str(r[1]) for r in seq[i - 3:i]][0], "key_down:esc")
+        self.assertEqual(seq[i - 2][0], "down")
+        self.assertEqual(seq[i - 1], ("key_down", "space"))
+        # click：直接点，不碰暂停
+        rep, inp, _, _ = run(text, select_mode="click", step_mode="same_key")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertFalse(any(r == ("key_down", "esc") or r[0] == "touch" for r in inp.records))
+
+    def test_touch_failure_leaves_game_paused(self):
+        rep, inp, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n", inp_cls=TouchFailsMidway)
+        self.assertIn("触摸注入失败", rep["result"])
+        self.assertIn("--select mouse", rep["result"])
+        self.assertTrue(ck.latest().paused)
+
+    def test_no_swipe_for_cards_without_direction(self):
+        text = "卡栏: 望\n召唤: 棋子=望:9\n30 部署 望 E3 上\n40 部署 棋子 E5 上\n"
+        rep, inp, _, logs = run(text)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        steps = [s for g in rep["groups"] for s in g["steps"]]
+        self.assertIsNotNone(steps[0]["swipe_to"])                      # 望要选朝向
+        self.assertIsNone(steps[1]["swipe_to"])                         # 棋子游戏直接朝左
+        self.assertIn("direction_skipped", steps[1])
+
+    def test_custom_keys(self):
+        rep, inp, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n", skill_key="r", inp_cls=lambda ck: NullInput(ck, pause_keys=("p", "esc")),
+                             pause_key="p")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn(("key", "r"), inp.records)
+
+    def test_clock_jump_stops(self):
+        ck = JumpClock(speed=6.0)
+        rep, _, _, _ = run("卡栏: 伊内丝\n100 部署 伊内丝 D5 右\n", clock=ck)
+        self.assertIn("倒退", rep["result"])
+
+
+class Bar(unittest.TestCase):
+    def test_tracker(self):
+        b = BarTracker(["a", "b", "c"], {"t": {"owner": "b", "stock": 2}, "k": {"owner": "", "stock": 1}})
+        self.assertEqual(b.visible, ["a", "b", "c", "k"])
+        b.deploy("b", (1, 1))
+        self.assertEqual(b.visible, ["a", "t", "c", "k"])        # 召唤物卡紧跟主人的位置、关卡卡在最后（见 bar.py）
+        b.deploy("t", (2, 2))
+        b.deploy("t", (3, 3))
+        self.assertNotIn("t", b.visible)
+        b.retreat((1, 1))
+        self.assertEqual(b.visible, ["a", "b", "c", "k"])
+        b.deploy("a", (4, 4))
+        self.assertEqual(b.slot_if_returned("a"), 3)                 # 被打倒后回到最左
+        b.deploy("a", (5, 5))                                        # 没写撤退又部署：当它回来过
+        self.assertEqual(list(b.on_tile.values()).count("a"), 1)
+
+    def test_retreat_order_deterministic(self):
+        b = BarTracker(["a", "b"], {"t1": {"owner": "a", "stock": 1}, "t2": {"owner": "a", "stock": 1}})
+        b.deploy("a", (1, 1))
+        b.deploy("b", (2, 2))
+        self.assertEqual(b.visible, ["t1", "t2"])
+        b.retreat((2, 2))
+        self.assertEqual(b.visible, ["t1", "t2", "b"])
+
+
+class SideShift(unittest.TestCase):
+    def test_pose_shift(self):
+        from arkautoplay import camera as CAM
+        from arkautoplay import sidecal
+        st = load_stage("level_crisis_v2_05-01")
+        a = CAM.side_pose_guesses(st, 1920, 1080)[0]
+        self.assertAlmostEqual(sidecal.pose_shift_tiles(st, 1920, 1080, a, a), 0.0, places=6)
+        b = CAM.Pose(a.x + 1.0, a.y, a.z, a.yaw, a.pitch, a.roll)
+        d = sidecal.pose_shift_tiles(st, 1920, 1080, b, a)
+        self.assertTrue(0.7 < d < 1.3, d)
+
+
+class Cards(unittest.TestCase):
+    def test_learn_and_find_new_card(self):
+        rng = np.random.default_rng(1)
+        hud = Hud(1920, 1080, 90)
+        img = np.full((1080, 1920, 3), 30, np.uint8)
+        cw = hud.card_width_ref * hud.k
+        faces = [rng.integers(0, 255, (8, 8, 3)).astype(np.uint8) for _ in range(4)]
+
+        def paint(order):
+            im = img.copy()
+            n = len(order)
+            for i, fi in enumerate(order):
+                x0, y0, x1, y1 = (int(v) for v in hud.card_box(n - 1 - i, cw))
+                face = np.kron(faces[fi], np.ones((int((y1 - y0) / 8) + 1, int((x1 - x0) / 8) + 1, 1), np.uint8))
+                im[y0:y1, x0 + 2:x1 - 2] = face[: y1 - y0, : x1 - x0 - 4]
+                im[y0:y0 + 3, x0:x1] = 250                                     # 卡顶亮边，给量卡宽用
+            return im
+
+        cb = V.CardBar()
+        cb.learn(paint([0, 1, 2]), hud, ["a", "b", "c"])
+        slot, score, _ = cb.locate(paint([0, 2]), hud, "c")
+        self.assertEqual(slot, 0)
+        slot, cwid, how = cb.learn_new(paint([0, 2, 3]), hud, "t", 3)
+        self.assertEqual(slot, 0, how)
+        self.assertIn("t", cb.templates)
+
+
+if __name__ == "__main__":
+    unittest.main()
