@@ -52,7 +52,7 @@ class DryRun(unittest.TestCase):
         self.assertEqual([g["at"] for g in rep["groups"]], [40, 52, 120])
         g0 = [s["step"] for s in rep["groups"][0]["steps"]]
         self.assertEqual(g0, ["部署 伊内丝 (4,3) 右", "部署 可露希尔 (3,3) 上", "部署 指挥中心 (2,6)"])
-        # 指挥中心：出现在可露希尔原来的位置（望的左边），右数第 2 张（见 bar.py 的卡栏顺序）
+        # 指挥中心 0 费：出现在最左（望的左边），右数第 2 张（客户端开局排序，见 bar.py）
         self.assertEqual(rep["groups"][0]["steps"][2]["card_slot"], 1)
         # 第 52 帧离第 40 帧不到提前量 20：中间不取消暂停，直接步进 12 次
         self.assertEqual(rep["groups"][1]["steps_taken"], 12)
@@ -241,7 +241,7 @@ class Bar(unittest.TestCase):
         b = BarTracker(["a", "b", "c"], {"t": {"owner": "b", "stock": 2}, "k": {"owner": "", "stock": 1}})
         self.assertEqual(b.visible, ["a", "b", "c", "k"])
         b.deploy("b", (1, 1))
-        self.assertEqual(b.visible, ["a", "t", "c", "k"])        # 召唤物卡紧跟主人的位置、关卡卡在最后（见 bar.py）
+        self.assertEqual(b.visible, ["t", "a", "c", "k"])        # 召唤物（费用不知道当 0 费）在干员前、关卡卡在最后（见 bar.py）
         b.deploy("t", (2, 2))
         b.deploy("t", (3, 3))
         self.assertNotIn("t", b.visible)

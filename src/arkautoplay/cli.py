@@ -217,9 +217,15 @@ def cmd_convert(a):
                 uses[s.card] = uses.get(s.card, 0) + 1
                 if s.card not in seen:
                     seen.append(s.card)
-        from arkautoplay.bar import RETURNS_BY_ITSELF, is_dig_card
+        from arkautoplay.bar import DECK_COST, RETURNS_BY_ITSELF, is_dig_card
         ops = [c for c in seen if not c.startswith(("token_", "trap_"))]
-        level_cards = [c for c in seen if c.startswith("trap_") and not is_dig_card(c)]
+        if ops and all(c in DECK_COST for c in ops):           # 客户端开局排序：费用从低到高，同费用比职业、卡键（见 bar.py）
+            ops = sorted(ops, key=lambda c: (DECK_COST[c], c))
+            op_note = "干员按内置费用表从低到高排，客户端开局就这样排；费用是 7457 轴编队满潜、920 词条下的，潜能、词条不同会变"
+        else:
+            op_note = "有干员不在内置费用表里，干员按出场顺序排（游戏里是按费用从低到高）"
+        level_cards = sorted((c for c in seen if c.startswith("trap_") and not is_dig_card(c)),
+                             key=lambda c: (DECK_COST.get(c, 99), c))
         ax.bar = ops + level_cards
         for c in seen:
             if c.startswith("token_"):
@@ -228,7 +234,7 @@ def cmd_convert(a):
                 ax.tokens.setdefault(c, {"owner": "", "stock": 0})
             elif c.startswith("trap_") and c not in RETURNS_BY_ITSELF:
                 ax.tokens.setdefault(c, {"owner": "", "stock": uses[c]})
-        note = ("“卡栏:”是草稿（干员按出场顺序，关卡给的卡排在后面）：请改成开局时游戏里卡栏从左到右的真实顺序，找卡的模板按这个顺序学。\n"
+        note = (f"“卡栏:”是草稿（{op_note}，关卡给的卡排在后面）：请改成开局时游戏里卡栏从左到右的真实顺序，找卡的模板按这个顺序学。\n"
                 "“召唤:”里的库存是轴里用到的次数（草稿），主人是内置表猜的；不对就改（召唤: 名字=主人:库存，关卡给的卡主人写“关卡”）。"
                 "书刀挖出的字卡（财字、兵字……）开局 0 张、不在卡栏上，库存写 0，书刀每用一次记账加一张。")
     else:

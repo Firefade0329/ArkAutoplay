@@ -106,6 +106,36 @@
   "position": "NONE",
   "profession": "TRAP"
  },
+ "trap_285_tjggt": {
+  "name": "山脊",
+  "position": "NONE",
+  "profession": "TRAP",
+  "note": "涤墨关卡给的卡（character_table a550f5e）"
+ },
+ "trap_287_baizi": {
+  "name": "断",
+  "position": "NONE",
+  "profession": "TRAP",
+  "note": "涤墨关卡给的卡（character_table a550f5e）"
+ },
+ "trap_290_zishi": {
+  "name": "食字",
+  "position": "NONE",
+  "profession": "TRAP",
+  "note": "涤墨关卡给的卡（character_table a550f5e）"
+ },
+ "trap_294_ziyou": {
+  "name": "友字",
+  "position": "NONE",
+  "profession": "TRAP",
+  "note": "涤墨关卡给的卡（character_table a550f5e）"
+ },
+ "trap_295_ziyin": {
+  "name": "印字",
+  "position": "NONE",
+  "profession": "TRAP",
+  "note": "涤墨关卡给的卡（character_table a550f5e）"
+ },
  "trap_289_zicai": {
   "name": "财字",
   "position": "NONE",

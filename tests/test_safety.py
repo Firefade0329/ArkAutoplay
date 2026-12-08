@@ -427,26 +427,32 @@ class TeamBookkeeping(unittest.TestCase):
         self.assertEqual(b.count, n + 1)
 
     def test_card_order_follows_deck(self):
-        """队友真机：程序以为召唤物卡在最右，其实最右是书刀；b9eba26 按“干员全部在前”记成右数第 2 张也不对。
-        现在：每个干员后面紧跟它的召唤物卡，关卡卡在最后（C++ 引擎建牌组的顺序，见 bar.py）。"""
+        """队友真机两轮：以为召唤物在最右（最右其实是书刀）；改成右数第 2 张也不对。客户端机器码（研究项目读的）：
+        开局按（是否关卡卡、费用、职业、卡键）排好，屏幕从左往右只摆可见的卡；召唤物要主人在场、还有张数才显示。
+        下面三个读点是报告第 3 节的 7457 轴实例（引擎回放）。"""
         from arkautoplay.bar import BarTracker
-        ines, clo, wang, sd = "char_4087_ines", "char_4228_closur", "char_2027_wang", "trap_286_tjgsd"
+        ines, wang, clo, kal, man, pha, sd = ("char_4087_ines", "char_2027_wang", "char_4228_closur", "char_1052_kalts2",
+                                              "char_4204_mantra", "char_1042_phatm2", "trap_286_tjgsd")
         cc, piece, zc = "token_10066_closur_ourbase", "token_10064_wang_stone1", "trap_289_zicai"
-        b = BarTracker([ines, clo, wang, sd], {cc: {"owner": clo, "stock": 1}, piece: {"owner": wang, "stock": 30},
-                                               zc: {"owner": "", "stock": 0}})
-        self.assertEqual(b.slot_of(sd), 0)                                         # 开局最右是书刀
+        b = BarTracker([ines, wang, clo, kal, man, pha, sd],
+                       {cc: {"owner": clo, "stock": 1}, piece: {"owner": wang, "stock": 30}, zc: {"owner": "", "stock": 0}})
+        self.assertEqual(b.visible, [ines, wang, clo, kal, man, pha, sd])        # 开局
         b.deploy(ines, (4, 3))
         b.deploy(clo, (3, 3))
-        self.assertEqual(b.visible, [cc, wang, sd])
-        self.assertEqual(b.slot_of(cc), 2)                                         # 指挥中心在可露希尔原来的位置后面
-        b.deploy(wang, (2, 4))
-        self.assertEqual(b.visible, [cc, piece, sd])
+        self.assertEqual(b.visible, [cc, wang, kal, man, pha, sd])               # 439 帧放下可露希尔后：指挥中心在最左
+        self.assertEqual(b.slot_of(cc), 5)
+        b.deploy(cc, (3, 6))
+        self.assertEqual(b.visible, [wang, kal, man, pha, sd])                   # 指挥中心用完（剩 0 张）不显示
+        for c, t in ((kal, (2, 5)), (man, (3, 4)), (pha, (3, 5)), (wang, (2, 4))):
+            b.deploy(c, t)
         b.grant_at = {50: zc}
         b.deploy(sd, (1, 6), line=50)
-        self.assertEqual(b.visible, [cc, piece, sd, zc])                           # 字卡是关卡卡，在书刀右边
-        self.assertEqual((b.slot_of(zc), b.slot_of(sd)), (0, 1))
+        self.assertEqual(b.visible, [piece, zc, sd])                             # 2370 帧：棋子 → 财字 → 书刀（冷却中）
+        self.assertEqual((b.slot_of(piece), b.slot_of(zc), b.slot_of(sd)), (2, 1, 0))
         b.retreat((2, 4))
-        self.assertEqual(b.visible, [cc, wang, piece, sd, zc])                     # 撤回的干员回到原位
+        self.assertEqual(b.visible, [wang, zc, sd])                              # 望撤了：棋子不显示（主人不在场），望回来
+        b.deploy(sd, (7, 6), line=99)                                            # 轴里没用到的字卡：0 费关卡卡，排在书刀左边
+        self.assertEqual(b.visible, [wang, zc, "<字卡?>", sd])
 
     def test_new_token_card_trusts_screenshot(self):
         """召唤物卡第一次出现：截图里唯一一张新卡的位置和记账不一致时信截图；干员卡照旧信记账。"""
@@ -484,6 +490,26 @@ class TeamBookkeeping(unittest.TestCase):
         self.assertIn((3, 6), ex.occupied)
         self.assertNotIn((1, 6), ex.occupied)
         self.assertNotIn((4, 5), ex.occupied)
+
+    def test_convert_draft_sorts_by_cost(self):
+        """转换器的“卡栏:”草稿按客户端开局排序：干员费用从低到高（内置费用表），关卡卡在后；有干员不在表里就照出场顺序。"""
+        import contextlib
+        import io
+        from arkautoplay import cli
+
+        def draft(ops):
+            with tempfile.TemporaryDirectory() as d:
+                src = fixture(d, {"ops": ops})
+                out = Path(d) / "o.txt"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli.main(["convert", str(src), "-o", str(out)])
+                return AX.load(out, Names.default()).bar
+
+        sp = lambda i, card: {"id": f"s{i}", "op": "spawn", "frame": 10 * i, "col": 1, "row": 1, "card": card}  # noqa: E731
+        self.assertEqual(draft([sp(1, "char_4204_mantra"), sp(2, "trap_286_tjgsd"), sp(3, "char_4087_ines"), sp(4, "char_2027_wang")]),
+                         ["char_4087_ines", "char_2027_wang", "char_4204_mantra", "trap_286_tjgsd"])
+        self.assertEqual(draft([sp(1, "char_4204_mantra"), sp(2, "char_002_amiya"), sp(3, "char_4087_ines")]),
+                         ["char_4204_mantra", "char_002_amiya", "char_4087_ines"])
 
     def test_convert_draft_hides_dig_cards(self):
         import contextlib

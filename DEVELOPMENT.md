@@ -85,7 +85,7 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
 | 步进用“ESC 按下取消暂停、暂停键按下再暂停”，战斗里 ESC 也切换暂停 | 帧操小助手（CloudTracey/arknights-frame-assistant，GPL-3.0）的过帧实现，只借做法 | 社区工具（推断，没实测） |
 | 暂停时直接点单位选不中，要“取消暂停—点单位—再暂停”一瞬间做完 | 帧操小助手的“暂停选中 / 暂停技能 / 暂停撤退”实现：触摸注入点暂停键左半、点单位、点暂停键右半。默认 `--select touch` 照这个做（`winapi.touch_tap`，自己按微软文档写的结构体，布局和它一致：144 字节）；`mouse` 是我们按同样意思改成 ESC + 鼠标 + 暂停键；`click` 暂停中直接点 | 社区工具（推断，没实测） |
 | 哪些卡放下后要选朝向（`data/build_direction.json`） | `scripts/gen_direction_table.py` 从研究项目导出的预制体（客户端资源 26-10-22-13-56-52-86025105，游戏 2.7.81）读 `_buildCondition.needSpecifyDirection`；客户端代码读这个字段，为 0 时直接按朝左（3）调 `_OnDirectionSelected`，不进选朝向 | 客户端数据 + 机器码（研究项目读的） |
-| 卡栏从左到右：每个干员后面紧跟它的召唤物卡（编队顺序），关卡卡（`predefines.tokenCards` 的顺序）在最后；平时不重排，挂卡组光环时费用一变按 `Deck.Compare`（费用升序，同费用干员在前）重排 | 研究项目 C++ 模拟器建牌组的顺序；队友真机：按研究项目 Python 版 `Deck` 构造（干员卡全部在前）记账时指挥中心位置不对。`Deck.OnCardCostChanged`、`Deck.Compare`、`SortDeckRuntime`；界面 `UICardList._RefreshCardList` 没读完 | 推断（两个引擎不一致，按真机反馈选）；召唤物卡第一次出现时信截图 |
+| 卡栏顺序：开局按（是否预设 → 是否助战 → 当前费用 → 职业枚举 → 卡键）升序排一次，关卡给的卡算预设；屏幕从左往右只摆可见卡（剩 0 张、状态 NONE / USING、召唤物主人不在场的不显示）；挂卡组光环、费用又变了才按 `Deck.Compare` 重排 | 研究项目读的客户端机器码：`DefaultGameMode.SortDeck`（开局排序）、`UICardList._RefreshCardList`（摆卡）、`HorizontalLayoutGroup` 可见槽 0 在最左、`Deck.Card.get_isHiddenByCardState`、`Deck.TokenCard`；开局费用表取自研究项目模拟器开局那一帧 | 机器码 + 客户端数据；没在游戏画面上实拍 |
 | 召唤物剩 0 张时卡不显示 | `TokenCard.readyToSpawn` 先看 `isMaxDeployed`，剩 0 张 `isHiddenByCardState`（研究项目的界面审计） | 机器码（审计转述） |
 | 指挥中心撤退后不离场 | `RallyPoint.Withdraw`：召唤物形态撤退 = 转战术点形态，单位不结束、卡不回收（同一审计）；引擎 b139 回放 7457 轴四次撤回都没离场 | 机器码（审计转述）+ 模拟器 |
 | 书刀用完回卡栏、每次挖出一张字卡；字卡开局 0 张，用掉并进格子 | 引擎 b139 回放 7457 轴的每秒快照（书刀剩余一直是 1；财字 0 → 1 → 0）；书刀 `_withdrawable` 0 不能撤（审计 retreat.md） | 模拟器（照客户端还原）；字卡 id 按 `trap_<数字>_zi…` 认，只核对过财字 |
@@ -121,7 +121,7 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
   - 一键打包脱敏日志：队友远程反馈时方便。
 - 模拟器（ADB）输入：技能、撤退要点按钮，没做。
 - 选目标的技能。
-- **卡栏顺序**（队友真机两轮：以为召唤物在最右，其实最右是书刀；b9eba26 按 Python `Deck` 构造记成右数第 2 张也不对）：`bar.BarTracker._deck_order` 按 C++ 引擎建牌组的顺序排（干员后紧跟它的召唤物卡），`visible` 每次变动后按它排序。C++ 和 Python 在牌组顺序上不一致，要定论得读完客户端的 `UICardList._RefreshCardList`。`executor._find_card`：召唤物 / 关卡卡第一次出现时，截图里唯一一张认不出的卡和记账位置不一致，信截图（干员卡照旧信记账）。`save_shots`（面板“存排查截图”）时每次拖卡前存 `*_card_行号.png`，红框是要拖的卡。测试 `TeamBookkeeping.test_card_order_follows_deck`、`test_new_token_card_trusts_screenshot`。
+- **卡栏顺序**（队友真机：以为召唤物在最右，其实最右是书刀；之后两版猜的位置也不对，研究项目从客户端机器码读出了规则）：`bar.BarTracker` 先排出开局牌组（`deck`：干员照“卡栏:”，召唤物按 `DECK_COST` 插进干员里，关卡卡最后按（费用、卡键）），`visible` 是属性，每次按状态现算（干员在场不显示；召唤物要有张数且主人在场；字卡要有张数；书刀一直显示；轴里没用到的字卡记成 `UNKNOWN`）。干员费用不知道时当它比召唤物贵、同费用不比职业，这两条是记账的简化。转换器的“卡栏:”草稿也按费用排干员（`DECK_COST` 里都有才排）。`executor._find_card`：召唤物 / 关卡卡第一次出现时，截图里唯一一张认不出的卡和记账位置不一致，信截图（干员卡照旧信记账）。`save_shots`（面板“存排查截图”）时每次拖卡前存 `*_card_行号.png`，红框是要拖的卡。测试 `TeamBookkeeping.test_card_order_follows_deck`、`test_new_token_card_trusts_screenshot`。
 - **记账和轴对不上时信轴**（队友真机反馈，c7a3dd3 之后）：`bar.py` 的规则见文件开头；`check` 里“卡栏上没有这张卡”除了“召唤物的主人还没上过场”都降为提示；撤退的格上没有自己放的单位时照轴里的格去点。测试 `tests/test_safety.py` 的 `TeamBookkeeping`。
 - **选中后时钟被挡住**（队友真机反馈）：选中单位后印章条可能被单位面板挡住，读数来源变 `orange_frozen`、帧冻结；队友费用尺这时只要图标说在跑，就按右下角费用条的走动推帧（`ark_costruler/core/clock.py` 的 ORANGE_FROZEN 一支、`CostBarFallback.observe_step`）。`_select_unit` 用 `_settle(occluded_ok=True)`：被挡住的读数不看图标，帧连续 `occluded_still_ms`（400）不动算停着（记 `_occl_still_at`，`_gate` 按技能键前据此放行），帧在涨才补按暂停。`_pause_if_running` 仍然只在有帧走动的证据时补按（`_occluded_only`）。盲区：费用满了费用条不走，会把在跑看成停着（推断）。测试 `SelectOccluded`。
 - 非 1080p / 1440p 时钟：队友的尺子只有这两套配置。
