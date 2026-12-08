@@ -202,9 +202,12 @@ def save_pose(path, stage, w, h, pose, **meta):
     Path(path).write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def load_pose(path, w, h):
-    """读侧视标定。分辨率不同但同为 16:9 时位姿不变（投影随分辨率等比缩放）；宽高比不同则拒绝。"""
+def load_pose(path, w, h, level_id=None):
+    """读侧视标定。分辨率不同但同为 16:9 时位姿不变（投影随分辨率等比缩放）；宽高比不同则拒绝。
+    给了 level_id 时还要求是同一关标定的（换关卡镜头不同；第四轮审计 F16）。"""
     d = json.loads(Path(path).read_text(encoding="utf-8"))
+    if level_id and d.get("level_id") and d["level_id"] != level_id:
+        raise ValueError(f"侧视标定是关卡 {d['level_id']} 的，现在是 {level_id}，要重新标定")
     if abs(d["width"] / d["height"] - w / h) > 0.01:
         raise ValueError(f"侧视标定是 {d['width']}×{d['height']} 的，和现在的 {w}×{h} 宽高比不同，要重新标定")
     return Pose(**d["pose"]), d

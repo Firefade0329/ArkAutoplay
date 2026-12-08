@@ -269,6 +269,9 @@ def load_text(path, names=None, grid=None):
             card = None
             tile = None
             direction = None
+            if op == "deploy":                                # 部署：动作后面第一个词就是卡（M3、A1 这类简称也不会被当成格子；审计 F11）
+                card = names.resolve(rest[0])
+                rest = rest[1:]
             for tk in rest:
                 if tile is None and parse_tile(tk) is not None:
                     tile = parse_tile(tk, ax.grid, _stage_height(ax.level_id))
@@ -345,7 +348,7 @@ def _plain_same_frame(before, o):
 
 def load_engine_json(path, names=None):
     """本项目 C++ 引擎的 JSON，两种：
-    - 计划表（data/strategy/s6m/codex/*.json：操作列表或 {"ops": [...]}）：按计划帧转。带 when / after / delay / retry /
+    - 计划表（操作列表或 {"ops": [...]}）：按计划帧转。带 when / after / delay / retry /
       after_prev 的步，引擎里会等或顺延，实际执行帧可能晚于计划帧，标“【待改】”；同行带了 actual_frame 且和计划帧不同的也标。
       例外：只带 after_prev、紧跟的上一步同一帧且自己不带条件（_plain_same_frame），不标。
       引擎运行时若开了默认重试（retry_ops），没写 retry 的步也可能顺延——计划表里看不出来，转换时提示。
@@ -410,7 +413,10 @@ def _load_engine_report(raw, path):
             if OPS.get(str(o.get("op", "")).lower()) is None:
                 ax.diagnostics.append(f"第 {i} 次尝试 {o.get('op')!r}（第 {at.get('frame')} 帧）：客户端里没有对应的操作，没转")
                 continue
-            ax.steps.append(_engine_step(o, at["frame"], i, path, ax.diagnostics))
+            fr = at.get("frame")
+            if not isinstance(fr, int) or isinstance(fr, bool):
+                raise AxisError(f"{path}：attempt_log 第 {i} 次成功的尝试没有整数帧（frame = {fr!r}）")
+            ax.steps.append(_engine_step(o, fr, i, path, ax.diagnostics))
         how = "attempt_log 里成功的尝试，按发生先后"
     else:
         for i, r in enumerate(rows, 1):
@@ -514,8 +520,8 @@ def load_table(path, names=None, grid=None):
             if g("time"):
                 frame = parse_time(g("time"), prev, ax.tmode)
                 ax.raw_times.append(g("time"))
-            elif g("sec"):
-                frame = sec_frame(int(g("min") or 0) * 60 + int(g("sec")), int(g("fr") or 0), ax.tmode)
+            elif g("sec") or g("min") or g("fr"):                 # 分、秒、帧内只写了一部分：没写的当 0（审计 F11）
+                frame = sec_frame(int(g("min") or 0) * 60 + int(g("sec") or 0), int(g("fr") or 0), ax.tmode)
             elif prev is not None:
                 frame = prev
             else:

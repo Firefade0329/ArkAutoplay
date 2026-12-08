@@ -81,9 +81,11 @@ def find_game_window(titles=TITLES):
 
 def client_rect(hwnd):
     r = wt.RECT()
-    user32.GetClientRect(hwnd, ctypes.byref(r))
+    if not user32.GetClientRect(hwnd, ctypes.byref(r)):
+        raise OSError("读不到游戏窗口大小（窗口可能已经关了）")
     pt = wt.POINT(0, 0)
-    user32.ClientToScreen(hwnd, ctypes.byref(pt))
+    if not user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+        raise OSError("读不到游戏窗口位置（窗口可能已经关了）")
     return pt.x, pt.y, r.right - r.left, r.bottom - r.top
 
 
@@ -92,9 +94,11 @@ def foreground():
 
 
 def cursor_in_corner(px=5):
-    """鼠标在主显示器左上角 px 像素内（主屏左上角永远是 (0,0)；多屏时虚拟桌面原点不一定在哪块屏上）。"""
+    """鼠标在主显示器左上角 px 像素内（主屏左上角永远是 (0,0)；多屏时虚拟桌面原点不一定在哪块屏上）。
+    读不到鼠标位置（系统拒绝，比如切到了安全桌面）给 None，调用方照样当成不能发输入，但原因写清楚（审计 F09）。"""
     pt = wt.POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return None
     return 0 <= pt.x <= px and 0 <= pt.y <= px
 
 
@@ -349,7 +353,10 @@ class StopWatcher:
         """看一次，返回急停的原因；没事给空串。"""
         if self.armed is not None and not self.armed():
             return ""
-        if cursor_in_corner():
+        corner = cursor_in_corner()
+        if corner is None:
+            return "读不到鼠标位置（可能切到了安全桌面或锁屏）"
+        if corner:
             return "鼠标甩到了屏幕左上角"
         if self.key and key_pressed(self.key):
             wins = self.focus() if self.focus is not None else None

@@ -18,7 +18,8 @@ from arkautoplay import gamesettings as G  # noqa: E402
 from arkautoplay import inputs, winapi  # noqa: E402
 from arkautoplay.cli import load_stage  # noqa: E402
 from arkautoplay.clock import FakeClock, Reading  # noqa: E402
-from arkautoplay.executor import Executor, Settings, menu_diff  # noqa: E402
+from arkautoplay import vision as V  # noqa: E402
+from arkautoplay.executor import Executor, Settings, StepError, menu_diff  # noqa: E402
 from arkautoplay.hud import Hud  # noqa: E402
 from arkautoplay.names import Names  # noqa: E402
 
@@ -363,11 +364,30 @@ class SelectOccluded(unittest.TestCase):
         self.assertIn("没停住", str(cm.exception))
         self.assertEqual(len(self.pause_keys(fw)), 1, fw.sent)
 
-    def test_gate_needs_the_still_check(self):
-        """没经过选中后的“费用条没走”确认，被挡住的读数加图标说在跑：门槛照旧不放行。"""
+    def test_gate_confirms_still_on_the_spot(self):
+        """没经过选中后的确认（同组下一步、click 方式、按完技能键以后）：门槛当场按费用条看帧动没动（第四轮审计 F04）。
+        帧不动才放行；帧在涨就停下。都不按暂停键。"""
         ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
+        self.assertEqual(ex._gate("按 E", paused_at=842).frame, 842)
+        self.assertEqual(ex._occl_still_at, 842)
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen", frames=True))
         with self.assertRaises(inputs.Abort):
             ex._gate("按 E", paused_at=842)
+        self.assertEqual(self.pause_keys(fw), [], fw.sent)
+
+    def test_step_and_resume_do_not_trust_the_icon_alone(self):
+        """被挡住、帧不动、只有图标说在跑：步进不补按暂停、继续不当成已经在跑，都停下（第四轮审计 F04）。"""
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
+        ex._occl_still_at = 842
+        with self.assertRaises(inputs.Abort) as cm:
+            ex._step_to(843, 842)
+        self.assertIn("只有暂停图标说在跑", str(cm.exception))
+        self.assertEqual([e for e in self.pause_keys(fw) if e[1] == "key"], [], fw.sent)   # 没有补按
+        ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
+        ex._cur = 842
+        with self.assertRaises(inputs.Abort) as cm:
+            ex._resume()
+        self.assertIn("判断不了游戏有没有跑起来", str(cm.exception))
 
     def test_really_running_still_repauses(self):
         ex, fw = self.ex_with(LiveStub(842, False, "orange_seal", frames=True))
@@ -1040,6 +1060,166 @@ class SelectTestTile(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("不在地图里", buf.getvalue())
 
+
+
+class AuditRound4(unittest.TestCase):
+    """第四轮（全量）审计的离线复现，修好后的行为。"""
+
+    def test_card_width_reused_when_few_cards(self):
+        """F01：开局量出的是上限宽、现在卡不比开局多：直接用开局的卡宽，不再自相关（卡少时会量成背景纹理的宽度）。"""
+        from arkautoplay.hud import Hud
+        hud = Hud(1920, 1080, 90)
+        bar = V.CardBar()
+        bar.cw, bar.n_learned, bar.cw_full = 160.2, 7, True
+        with mock.patch.object(V, "card_width", side_effect=AssertionError("不该现量")):
+            self.assertEqual(bar.width(None, hud, 2), 160.2)
+        bar.cw_full = False
+        with mock.patch.object(V, "card_width", return_value=150.0):
+            self.assertEqual(bar.width(None, hud, 2), 150.0)
+
+    def test_learn_new_refuses_when_bar_has_more_cards(self):
+        """F02：记账最左那张再往左一格截图里是已知的卡：卡栏比记账多，新卡可能在更左边，不认、不学。"""
+        from arkautoplay.hud import Hud
+        hud = Hud(1920, 1080, 90)
+        bar = V.CardBar()
+        a, b, x = (np.eye(256)[i] for i in (0, 1, 2))
+        bar.templates = {"A": a, "B": b}
+        bar.cw, bar.n_learned, bar.cw_full = 160.2, 7, True
+        patches = {0: a, 1: x, 2: b}
+        with mock.patch.object(V, "card_patch", lambda img, hud, s, cw: patches.get(s)):
+            slot, cw, how = bar.learn_new(None, hud, "NEW", 2)
+        self.assertIsNone(slot)
+        self.assertIn("卡栏比记账多", how)
+        self.assertNotIn("NEW", bar.templates)
+
+    def test_bookkeeping_slot_holding_another_card_stops(self):
+        """F03：模板没认到、退回记账时，记账那一格截图里明显是另一张已知卡：停下，不拖错卡。"""
+        ax = make_axis("卡栏: 可露希尔 望\n40 部署 望 F7 下\n")
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, inputs.NullInput(ck), None, Settings(**FAST), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        ex.cards.templates = {"char_2027_wang": np.eye(256)[0], "char_4228_closur": np.eye(256)[1]}
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        with mock.patch.object(ex.cards, "locate", return_value=(None, 0.1, 160.2)), \
+                mock.patch.object(ex.cards, "best_at", return_value=("char_4228_closur", 0.97)):
+            with self.assertRaises(StepError) as cm:
+                ex._find_card("char_2027_wang", img)
+        self.assertIn("记账和卡栏对不上", str(cm.exception))
+
+    def test_http_clock_source_and_freshness(self):
+        """F05：外部尺子接口的来源用 sealClock.source；采样序号不变时读数时刻不前进（尺子卡住会被当成过期）。"""
+        import io
+        import json as _json
+        from arkautoplay.clock import HttpClock
+
+        def payload(idx, src="costbar_fallback", state="running", running=True, seal=True):
+            d = {"totalElapsedFrames": 900, "battleState": state, "isRunning": running, "sampleIndex": idx,
+                 "captureTimestampNs": idx * 1000}
+            if seal:
+                d["sealClock"] = {"source": src}
+            return io.BytesIO(_json.dumps(d).encode("utf-8"))
+
+        ck = HttpClock()
+        with mock.patch("urllib.request.urlopen", side_effect=[payload(5), payload(5), payload(6)]):
+            r1 = ck.latest()
+            time.sleep(0.01)
+            r2 = ck.latest()
+            time.sleep(0.01)
+            r3 = ck.latest()
+        self.assertEqual(r1.source, "costbar_fallback")
+        self.assertEqual(r1.t, r2.t)
+        self.assertGreater(r3.t, r2.t)
+        with mock.patch("urllib.request.urlopen", side_effect=[payload(7, src="idle", state="idle", running=False),
+                                                               payload(8, seal=False)]):
+            self.assertIsNone(ck.latest().frame)
+            self.assertEqual(ck.latest().source, "http")
+
+    def test_release_survives_a_failing_mouse_up(self):
+        """F07：清理时松鼠标报错，按着的键照样全部松开，鼠标状态也清掉。"""
+        pc = inputs.PcInput.__new__(inputs.PcInput)
+        released = []
+
+        class W:
+            def mouse_up_here(self):
+                raise OSError("拒绝")
+
+            def key_up(self, k):
+                released.append(k)
+
+        pc.w, pc.is_down, pc.held = W(), True, {"esc", "space"}
+        pc._release()
+        self.assertEqual((pc.is_down, pc.held, sorted(released)), (False, set(), ["esc", "space"]))
+
+    def test_dig_card_stock_never_negative(self):
+        """F08：没有书刀先挖就用了字卡（check 只提示）：库存不减成负数，后面真挖出来的字卡照样出现。"""
+        from arkautoplay.bar import BarTracker
+        wang, sd, zc = "char_2027_wang", "trap_286_tjgsd", "trap_289_zicai"
+        b = BarTracker([wang, sd], {zc: {"owner": "", "stock": 0}})
+        b.deploy(zc, (4, 5), frame=100)
+        self.assertEqual(b.stock[zc], 0)
+        b.grant_at = {9: zc}
+        b.deploy(sd, (1, 6), line=9, frame=200)
+        b.at(300)
+        self.assertIn(zc, b.visible)
+
+    def test_axis_parsing_edges(self):
+        """F11：部署后第一个词是卡（M3 这类简称不当格子）；CSV 分、秒、帧内只写一部分不悄悄沿用上一步；attempt_log 缺帧报轴错误。"""
+        import json as _json
+        names = Names.default()
+        ax = make_axis("卡栏: 伊内丝\n6 部署 M3 D5 右\n")
+        self.assertEqual((ax.steps[0].card, ax.steps[0].col, ax.steps[0].row), (names.resolve("M3"), 4, 3))
+        with tempfile.TemporaryDirectory() as d:
+            c = Path(d) / "a.csv"
+            c.write_text("分,秒,帧内,动作,对象,格子\n0,0,6,部署,伊内丝,D5\n1,,15,技能,,D5\n", encoding="utf-8")
+            ax = AX.load(c, names)
+            self.assertEqual(ax.steps[1].frame, AX.sec_frame(60, 15))
+            j = Path(d) / "r.json"
+            j.write_text(_json.dumps({"settled": [], "pending": [], "attempt_log": [{"ok": True, "id": "x", "op": "skill",
+                                                                                      "col": 4, "row": 3}]}), encoding="utf-8")
+            with self.assertRaises(AX.AxisError):
+                AX.load(j, names)
+
+    def test_battle_keys_prefer_normal_battle(self):
+        """F13：别的玩法同名功能排在前面也先认 normalBattle；那一节绑的别的键也记进“所有绑了的键”。"""
+        from arkautoplay import gamesettings as G
+        text = ('{"otherMode":{"pauseBattle":{"keyId":"alphaP"}},'
+                '"normalBattle":{"pauseBattle":{"keyId":"keySpace"},"releaseSkill":{"keyId":"alphaE"}}}')
+        self.assertEqual(G.parse_keys(text)["pauseBattle"], "space")
+        allk = G.all_key_names(text)
+        self.assertIn("p", allk.values())
+        self.assertIn("space", allk.values())
+
+    def test_side_pose_from_another_stage_refused(self):
+        """F16：侧视标定是别的关卡的就不用。"""
+        from arkautoplay import camera as CAM
+        st = load_stage("level_crisis_v2_05-01")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "side_pose.json"
+            CAM.save_pose(f, st, 1920, 1080, CAM.side_pose_guesses(st, 1920, 1080)[0])
+            CAM.load_pose(f, 1920, 1080, "level_crisis_v2_05-01")
+            with self.assertRaises(ValueError):
+                CAM.load_pose(f, 1920, 1080, "main_01-07")
+
+    def test_interrupted_mid_drag_flags_maybe_committed(self):
+        """F14：卡拖在半路被打断：原地松开可能落在半路的格上，明细标 maybe_committed、日志提示核对。"""
+        class AbortMidDrag(inputs.NullInput):
+            n = 0
+
+            def drag_to(self, a, b, ms=300, steps=20):
+                AbortMidDrag.n += 1
+                if AbortMidDrag.n == 2:                                  # 第 1 次是提卡，第 2 次是拖向目标格
+                    raise inputs.Abort("急停")
+                super().drag_to(a, b, ms, steps)
+
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
+        ck = FakeClock(speed=6.0)
+        logs = []
+        ex = Executor(ax, load_stage(ax.level_id), ck, AbortMidDrag(ck), None, Settings(**FAST), Names.default(), logs.append,
+                      size=(1920, 1080))
+        rep = ex.run()
+        step = rep["groups"][0]["steps"][0]
+        self.assertTrue(step.get("maybe_committed"), step)
+        self.assertTrue(any("半路" in s for s in logs), logs)
 
 if __name__ == "__main__":
     unittest.main()

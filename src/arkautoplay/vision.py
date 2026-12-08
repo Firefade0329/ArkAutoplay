@@ -193,21 +193,33 @@ class CardBar:
 
     def __init__(self):
         self.templates = {}
+        self.cw = None                # 开局学模板时量的卡宽
+        self.cw_full = False          # 开局卡宽是不是上限（卡没被压窄）
+        self.n_learned = 0
+
+    def width(self, img, hud, n=None):
+        """这次用的卡宽。开局量出的是上限宽（卡没被压窄）、现在卡不比开局多时直接用开局的（卡越少越不会被压窄，推断；
+        七人录像开局 7 张就是上限宽）；别的情况现量。卡只剩一两张时自相关没有周期峰、会量成背景纹理的宽度（第四轮审计 F01）。"""
+        if self.cw and self.cw_full and (n is None or n <= self.n_learned):
+            return self.cw
+        return card_width(img, hud)
 
     def learn(self, img, hud, cards_left_to_right):
         cw = card_width(img, hud)
         n = len(cards_left_to_right)
+        hi = hud.card_width_bounds_px()[1]
+        self.cw, self.n_learned, self.cw_full = cw, n, abs(cw - hi) <= 0.03 * hi
         for i, cid in enumerate(cards_left_to_right):
             p = card_patch(img, hud, n - 1 - i, cw)
             if p is not None:
                 self.templates[cid] = p
         return cw
 
-    def scores(self, img, hud, cid, cw=None, max_slots=14):
+    def scores(self, img, hud, cid, cw=None, max_slots=14, n=None):
         t = self.templates.get(cid)
         if t is None:
             return None, []
-        cw = cw or card_width(img, hud)
+        cw = cw or self.width(img, hud, n)
         out = []
         for s in range(max_slots):
             if hud.w - (s + 1) * cw < 0:
@@ -219,7 +231,7 @@ class CardBar:
     def learn_new(self, img, hud, cid, n_visible, threshold=0.6):
         """卡栏上出现了还没模板的卡（召唤物、主人上场后才有的卡）：找和所有已知模板都不像的卡位，正好一张就学它。
         返回 (右数第几张或 None, 卡宽, 说明)。已知卡暗着（费用不够）、在再部署倒计时时也可能不像，那时多于一张就放弃。"""
-        cw = card_width(img, hud)
+        cw = self.width(img, hud, n_visible)
         unknown = []
         for s in range(n_visible):
             p = card_patch(img, hud, s, cw)
@@ -228,18 +240,42 @@ class CardBar:
             best = max((float(np.dot(t, p)) for t in self.templates.values()), default=-1.0)
             if best < threshold:
                 unknown.append((s, p))
+        other, sc = self.best_at(img, hud, n_visible, cw)                  # 记账最左那张再往左一格
+        if other is not None and sc >= threshold:
+            return None, cw, (f"记账最左边再往左一张截图里像已知的卡 {other}（{sc:.2f}）：卡栏比记账多，"
+                              "新卡可能在更左边，不认、不学")
         if len(unknown) == 1:
             self.templates[cid] = unknown[0][1]
             return unknown[0][0], cw, "新卡（和已知卡都不像的那一张，顺便学了模板）"
         return None, cw, f"和已知卡都不像的有 {len(unknown)} 张，认不出哪张是它"
 
-    def locate(self, img, hud, cid, threshold=0.6):
-        """(右数第几张, 相似度, 卡宽)；没认到给 (None, 最高分, 卡宽)。"""
-        cw, sc = self.scores(img, hud, cid)
+    def best_at(self, img, hud, slot, cw, exclude=None):
+        """右数第 slot 张最像哪张已知卡：(卡 id, 相似度)；没有模板或这一格出了画面给 (None, -1)。"""
+        p = card_patch(img, hud, slot, cw) if hud.w - (slot + 1) * cw >= 0 else None
+        if p is None:
+            return None, -1.0
+        best = (None, -1.0)
+        for k, t in self.templates.items():
+            if k == exclude:
+                continue
+            s = float(np.dot(t, p))
+            if s > best[1]:
+                best = (k, s)
+        return best
+
+    def locate(self, img, hud, cid, threshold=0.6, n=None):
+        """(右数第几张, 相似度, 卡宽)；没认到给 (None, 最高分, 卡宽)。n = 记账的卡数：给了就只找到记账最左再往左两格
+        （再往左是战场背景）。认到的那一格另一张已知卡更像时也算没认到（第四轮审计 F03）。"""
+        cw, sc = self.scores(img, hud, cid, n=n, max_slots=14 if n is None else min(14, n + 2))
         if not sc:
             return None, None, cw
         i = int(np.argmax(sc))
-        return (i if sc[i] >= threshold else None), sc[i], cw
+        if sc[i] < threshold:
+            return None, sc[i], cw
+        other, so = self.best_at(img, hud, i, cw, exclude=cid)
+        if other is not None and so > sc[i] + 0.05:
+            return None, sc[i], cw
+        return i, sc[i], cw
 
 
 # —— 暂停 / 倍速图标（只给读截图用；实战用队友时钟的暂停判断） ——

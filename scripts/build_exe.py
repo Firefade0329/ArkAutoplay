@@ -79,6 +79,7 @@ def main():
     build("ArkAutoplay", panel, windowed=True, info=info)
     build("ArkAutoplay-cli", cli, windowed=False, info=info)
     shutil.copy2(ROOT / "README.md", OUT / "README.md")
+    shutil.copy2(ROOT / "ark-dimo-costruler" / "LICENSE-ArknightsCostBarRuler", OUT / "LICENSE-ArknightsCostBarRuler.txt")  # MIT：随副本附许可声明
     shutil.copytree(ROOT / "docs", OUT / "docs")
     (OUT / "examples").mkdir()
     for p in (SRC / "arkautoplay" / "data" / "examples").glob("*"):      # 只放写法示例；仓库 examples/ 里的真轴不随包发

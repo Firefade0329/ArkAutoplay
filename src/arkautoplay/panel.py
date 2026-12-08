@@ -234,6 +234,10 @@ class Panel:
         hwnd = winapi.find_game_window()
         if not hwnd:
             self.v_clock.set("时钟：没找到游戏窗口")
+            if self.worker is None and self.hwnd is not None:   # 游戏关了：旧窗口和时钟作废（审计 F10）
+                if self.clock is not None:
+                    self.clock.stop()
+                self.hwnd, self.clock = None, None
             return
         alive = self.clock is not None and self.clock.error is None and self.clock._thread is not None and self.clock._thread.is_alive()
         if hwnd == self.hwnd and alive:
@@ -245,8 +249,13 @@ class Panel:
             if self.clock.error:
                 self.log(f"时钟坏了（{self.clock.error}），重新连接")
             self.clock.stop()
+        try:
+            _, _, w, h = winapi.client_rect(hwnd)
+        except OSError as e:
+            self.log(f"连接失败：{e}")
+            self.hwnd, self.clock = None, None
+            return
         self.hwnd = hwnd
-        _, _, w, h = winapi.client_rect(hwnd)
         self.log(f"找到游戏窗口：画面 {w}×{h}")
         self.clock = SealClock(hwnd=hwnd, log=self.log)
         self.clock.start()
@@ -340,9 +349,9 @@ class Panel:
             messagebox.showwarning("ArkAutoplay", "急停键不能用，看日志")
             return
         mode = self.v_mode.get()
-        if mode != "dry" and (self.hwnd is None or self.clock is None):
-            self.connect()
-            if self.hwnd is None:
+        if mode != "dry":
+            self.connect()                               # 每次都核对：游戏重开、时钟坏了会重新连（审计 F10）
+            if self.hwnd is None or self.clock is None:
                 messagebox.showwarning("ArkAutoplay", "没找到游戏窗口")
                 return
         if mode == "live" and (self.hotkey is None or not self.hotkey.thread.is_alive()):
@@ -439,11 +448,10 @@ class Panel:
         self.log("停止")
 
     # —— 工具按钮 ——
-    def shot(self, delay=0.0, tag="shot"):
+    def shot(self, tag="shot"):
+        self.connect()
         if self.hwnd is None:
-            self.connect()
-            if self.hwnd is None:
-                return None
+            return None
         from arkautoplay import imgio
         from arkautoplay.capture import Grabber
         g = Grabber(self.hwnd).start()
@@ -474,7 +482,7 @@ class Panel:
         h, w = img.shape[:2]
         best = None
         score = lambda r: r.get("recall", 0) - 0.15 * (1 - r.get("precision", 0))  # noqa: E731
-        for pos in ("MELEE", "RANGED"):
+        for pos in ("MELEE", "RANGED", "ALL"):                # 拖的是能放任何格的卡（棋子等）时绿格是 ALL（审计 F10）
             r = sidecal.auto_calibrate(img, stage, Hud(w, h, self._num(self.v_ui, 90)), pos)
             if "pose" in r and (best is None or score(r) > score(best[1])):
                 best = (pos, r)

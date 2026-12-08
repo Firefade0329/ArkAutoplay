@@ -58,14 +58,21 @@ class SealClock:
         kwargs = {"hwnd": self.hwnd} if self.hwnd else {}
         backend = create_backend(self.backend_name, profile=profile, **kwargs)
         backend.start()
-        clock = None
-        if self.frames_per_dp:
-            from ark_costruler.core.clock import OrangeClock
-            from ark_costruler.core.costbar import CostBarFallback
+        try:
+            clock = None
+            if self.frames_per_dp:
+                from ark_costruler.core.clock import OrangeClock
+                from ark_costruler.core.costbar import CostBarFallback
 
-            lut, alt = RulerEngine._load_profile_luts(profile)
-            clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp)))
-        engine = RulerEngine(profile=profile, backend=backend, clock=clock) if clock else RulerEngine(profile=profile, backend=backend)
+                lut, alt = RulerEngine._load_profile_luts(profile)
+                clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp)))
+            engine = RulerEngine(profile=profile, backend=backend, clock=clock) if clock else RulerEngine(profile=profile, backend=backend)
+        except Exception:
+            try:
+                backend.stop()                                # 已经开了的截图后端要关掉（审计 F18）
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         return profile, backend, engine
 
     def _run(self):
@@ -132,10 +139,16 @@ class SealClock:
 
 
 class HttpClock:
+    """读外部费用尺 exe 的本机接口。读数来源取接口里的 sealClock.source（印章条 / 被挡住 / 费用条估算），
+    读数时刻只在采样序号或截图时刻变了时才更新（尺子卡住时读数会变旧，执行器的过期检查才管用；第四轮审计 F05）。
+    接口里没有这几个字段（原版尺子）时照旧：来源记 http，每次请求都当新读数。"""
+
     def __init__(self, url="http://127.0.0.1:2606/", timeout=0.2):
         self.url = url
         self.timeout = timeout
         self.error = None
+        self._key = None
+        self._fresh_t = None
 
     def start(self):
         pass
@@ -152,7 +165,14 @@ class HttpClock:
             return Reading(None, None, False, "error", t, str(e))
         st = str(s.get("battleState") or "")
         paused = True if "paus" in st.lower() else (False if st else None)
-        return Reading(s.get("totalElapsedFrames"), paused, bool(s.get("isRunning")), "http", t, st)
+        seal = s.get("sealClock") if isinstance(s.get("sealClock"), dict) else {}
+        source = str(seal.get("source") or "http")
+        running = bool(s.get("isRunning"))
+        frame = s.get("totalElapsedFrames") if running and st.lower() != "idle" and source != "idle" else None
+        key = (s.get("sampleIndex", s.get("frameId")), s.get("captureTimestampNs"))
+        if key == (None, None) or key != self._key or self._fresh_t is None:
+            self._key, self._fresh_t = key, t
+        return Reading(frame, paused, running, source, self._fresh_t, st)
 
 
 class FakeClock:

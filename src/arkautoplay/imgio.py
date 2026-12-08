@@ -1,6 +1,6 @@
 """PNG 读写和标注用的画图函数。只用标准库和 NumPy（项目 .venv 里没有 Pillow，也不为原型新装包）。
 
-- read_png：8 位、非隔行的灰度 / RGB / RGBA / 灰度带透明 PNG（游戏截图、本项目 tools/rawvideo.py 写的 PNG 都是这种）。
+- read_png：8 位、非隔行的灰度 / RGB / RGBA / 灰度带透明 PNG（游戏截图和常见截图工具存的 PNG 都是这种）。
 - write_png：写 RGB。
 - 画图：线、矩形、圆、箭头、5×7 点阵字（只有 ASCII：数字、大写字母和少量符号）。中文说明写在旁边的 JSON 和终端输出里。
 """

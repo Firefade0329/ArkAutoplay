@@ -43,12 +43,12 @@ def side_pose_file():
     return work_dir() / "side_pose.json"
 
 
-def load_side_pose(w, h, log=print):
+def load_side_pose(w, h, log=print, level_id=None):
     p = side_pose_file()
     if not p.exists():
         return None
     try:
-        pose, meta = CAM.load_pose(p, w, h)
+        pose, meta = CAM.load_pose(p, w, h, level_id)
         log(f"用侧视标定 {p}（{meta.get('how', '')}）")
         return pose
     except (ValueError, KeyError) as e:
@@ -185,7 +185,7 @@ def cmd_grid_guess(a):
             break
     best = rows[0]
     ties = [r for r in rows if r[0] == best[0]]
-    print(f"建议在轴文件里写：格子写法: {' '.join(best[1]) or '默认'}" + ("（有几种写法一样好，对一两步实际位置再定）" if len(ties) > 1 and best[1] else ""))
+    print(f"建议在轴文件里写：格子写法: {' '.join(best[1]) or '默认'}" + ("（有几种写法一样好，对一两步实际位置再定）" if len(ties) > 1 else ""))
     return 0
 
 
@@ -263,7 +263,7 @@ def cmd_map(a):
         h, w = img.shape[:2]
         pose = None
         if a.side:
-            pose = load_side_pose(w, h)
+            pose = load_side_pose(w, h, level_id=stage.level_id)
             if pose is None:
                 pose = CAM.side_pose_guesses(stage, w, h)[0]
                 print("没有侧视标定，用默认侧视模型")
@@ -473,10 +473,10 @@ def saved_server():
     return v or "auto"
 
 
-def apply_game_settings(settings, hwnd, log, info=None):
+def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     """从游戏自己的设置（注册表）读按键和帧率：按键跟着游戏走，帧率定步进间隔的下限（一个渲染帧）。
     要按的三个键（暂停、技能、撤退）没绑、认不出、互相重复，或者几个区服键位不一样又没指定区服，都不跑。
-    最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。"""
+    最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（跟看，不发输入）时这些只写进日志、照样跑。"""
     from arkautoplay import gamesettings
     try:
         g = gamesettings.read(hwnd, settings.server)
@@ -484,12 +484,19 @@ def apply_game_settings(settings, hwnd, log, info=None):
         log(f"读游戏设置出错（{e}），用默认键位")
         g = None
     if g is not None:
-        _apply_game_keys(settings, g, log, info)
+        try:
+            _apply_game_keys(settings, g, log, info)
+        except SystemExit as e:
+            if strict:
+                raise
+            log(f"注意（跟看不发输入，照样跑；实战前要解决）：{e}")
     else:
         settings.min_gap_ms = max(settings.min_gap_ms, 17.0)
     problem = stop_key_problem(settings.stop_key, settings, _game_keys(g))
     if problem:
-        raise SystemExit(problem)
+        if strict:
+            raise SystemExit(problem)
+        log(f"注意（跟看不发输入，照样跑；实战前要解决）：{problem}")
     settings.stop_key = settings.stop_key.strip().lower()
 
 
@@ -573,28 +580,37 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     from arkautoplay.capture import Grabber
     _, _, w, h = winapi.client_rect(hwnd)
     info["window"] = [w, h]
-    apply_game_settings(settings, hwnd, log, info)
+    apply_game_settings(settings, hwnd, log, info, strict=(mode == "live"))
     if (w, h) not in NATIVE_SIZES:
         log(f"注意：游戏画面是 {w}×{h}，不是 1920×1080 或 2560×1440。印章费用尺只有这两套配置，"
             "时钟多半读不准（会退回费用条，要给 --fpd 每费帧数）。建议把游戏调成这两种分辨率之一")
-    ck = clock
-    if ck is None:
-        ck = make_clock(clock_kind, hwnd, fpd, log)
-        ck.start()
-        cleanup.append(ck.stop)
-    grab = None
-    if mode == "live":
-        g = Grabber(hwnd).start()
-        cleanup.append(g.stop)
-        grab = g.grab
-        info["capture"] = g.mode
-        log(f"整幅截图用 {g.mode}")
-        inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
-    else:
-        inp = inputs.NullInput(None, log=None)
-    shots = work_dir("shots")
-    ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
-                  side_pose=load_side_pose(w, h, log), size=(w, h), shots_dir=shots, report_path=report_path, info=info)
+    try:
+        ck = clock
+        if ck is None:
+            ck = make_clock(clock_kind, hwnd, fpd, log)
+            ck.start()
+            cleanup.append(ck.stop)
+        grab = None
+        if mode == "live":
+            g = Grabber(hwnd).start()
+            cleanup.append(g.stop)
+            grab = g.grab
+            info["capture"] = g.mode
+            log(f"整幅截图用 {g.mode}")
+            inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
+        else:
+            inp = inputs.NullInput(None, log=None)
+        shots = work_dir("shots")
+        ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
+                      side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
+                      info=info)
+    except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
+        for f in reversed(cleanup):
+            try:
+                f()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
     def done():
         for f in reversed(cleanup):
@@ -622,7 +638,6 @@ def settings_from(a):
 
 
 def cmd_run(a):
-    from arkautoplay.executor import save_report
     mode = "dry" if a.dry else ("live" if a.live else "watch")
     logs = work_dir("logs")
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -636,10 +651,23 @@ def cmd_run(a):
         logf.flush()
 
     stop = threading.Event()
-    watcher = None
     from arkautoplay import build_label
     log(f"ArkAutoplay {build_label()}")
     log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "跟看（读真时钟，不发任何输入）", "live": "实战（会发键鼠）"}[mode])
+    try:
+        return _run_body(a, mode, log, logf, rp, stop)
+    except SystemExit as e:                               # 开跑前就拒绝了（键位、急停键……）：原因也写进日志文件
+        if not logf.closed and e.code not in (None, 0) and not isinstance(e.code, int):
+            log(f"没开跑：{e.code}")
+        raise
+    finally:
+        if not logf.closed:
+            logf.close()
+
+
+def _run_body(a, mode, log, logf, rp, stop):
+    from arkautoplay.executor import save_report
+    watcher = None
     rep = {"result": "没开始"}
     done = None
     try:
@@ -691,25 +719,29 @@ def cmd_step_test(a):
         ex._wait_battle()
         ex._wait_foreground(10 ** 9)
         cur = ex._pause_now()
+        ex._cur = cur
         print(f"暂停在第 {cur} 帧")
         for gap in a.gaps:
             adv = []
             for _ in range(a.taps):
                 ex.gap = gap
+                ex._gate("步进", paused_at=cur)                 # 和执行器一样：每次步进前核对游戏还停在这一帧（审计 F12）
                 ex._tap_step()
                 nxt, st = ex._settle(time.perf_counter())
+                if st == "running" and ex._occluded_only():
+                    raise inputs.Abort(f"步进后印章条被挡住、帧停在 {nxt}，只有暂停图标说在跑，不补按暂停")
                 if st == "running":
                     adv.append("两下只算了一下")
                     inp.key(s.pause_key)
                     nxt, st = ex._settle(time.perf_counter())
                     if st != "paused":
                         raise inputs.Abort("补按暂停后游戏没停下")
-                    cur = nxt
+                    cur = ex._cur = nxt
                     continue
                 if st != "paused":
                     raise inputs.Abort(f"步进后判断不了状态（第 {nxt} 帧）")
                 adv.append(nxt - cur)
-                cur = nxt
+                cur = ex._cur = nxt
             rows.append((max(gap, s.min_gap_ms), adv))
             print(f"间隔 {max(gap, s.min_gap_ms):5.1f} 毫秒：每次走 {adv} 帧")
         ex._sleep(500)                                       # 读数晚到：0.5 秒后再读一次，和最后的判断比
@@ -768,11 +800,17 @@ def cmd_select_test(a):
     ex = Executor(AX.Axis(steps=[], level_id=a.level), stage, ck, inp, g.grab, s, Names.default(), print, stop_event=stop,
                   size=(w, h), shots_dir=work_dir("shots"))
     try:
+        if a.select == "touch":
+            try:
+                inp.prepare_touch()                          # 先初始化触摸注入，别等暂停了游戏才发现用不了（审计 F12）
+            except OSError as e:
+                raise inputs.Abort(f"触摸注入初始化失败（{e}）：换 --select mouse 再试") from e
         print(f"先在 ({tile[0]},{tile[1]}) 放一个干员，然后点一下游戏窗口（别暂停）。选中方式：{a.select}")
         winapi.bring_to_front(hwnd)
         ex._wait_battle()
         ex._wait_foreground(10 ** 9)
         cur = ex._pause_now()
+        ex._cur = ex._target = cur
         ex._sleep(300)
         img0 = g.grab()
         f = ex._select_unit(p)

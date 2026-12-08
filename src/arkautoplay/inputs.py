@@ -161,7 +161,10 @@ class PcInput(InputBackend):
             return None
         if self.stop_event.is_set():
             return "急停"
-        if self.w.cursor_in_corner():
+        corner = self.w.cursor_in_corner()
+        if corner is None:
+            return "读不到鼠标位置（可能切到了安全桌面或锁屏）"
+        if corner:
             return "鼠标甩到了屏幕左上角"
         return None
 
@@ -174,9 +177,12 @@ class PcInput(InputBackend):
     def _release(self):
         """清理：只松开已经按着的鼠标键和键盘键，不移动光标，不发新的按下。
         拖卡时鼠标停在有效格上原地松开，游戏可能当成放下了（没实测）；调用方要在日志里写明。"""
-        if self.is_down:
-            self.w.mouse_up_here()
+        if self.is_down:                                  # 每一个松开都单独容错：一个失败不耽误松开别的（审计 F07）
             self.is_down = False
+            try:
+                self.w.mouse_up_here()
+            except OSError:
+                pass
         for k in list(self.held):                         # 按着没松的键也松开
             try:
                 self.w.key_up(k)

@@ -86,6 +86,41 @@ def main():
         check(len(frames) > 50 and frames[-1] > frames[0], f"内置印章费用尺（合成录像）读出帧 {frames[0] if frames else None} → {frames[-1] if frames else None}")
     run("印章费用尺", t_ruler)
 
+    def t_data():                                      # 打包丢了数据文件时，下面这些会悄悄变空（第四轮审计 F19）
+        from arkautoplay.names import Names
+        n = Names.default()
+        check(len(n.table) > 0, f"卡名表 names.json 读出 {len(n.table)} 张卡")
+        check(len(n.direction) > 0, f"选朝向表 build_direction.json 读出 {len(n.direction)} 张卡（空的话棋子这类卡会被划朝向）")
+    run("数据文件", t_data)
+
+    def t_profiles():
+        from arkautoplay.paths import setup_ruler_path
+        setup_ruler_path()
+        from ark_costruler.config import resolve_profile
+        from ark_costruler.core.engine import RulerEngine
+        for name in ("pc_1080p", "pc_1440p"):
+            prof = resolve_profile(name, None)
+            lut, alt = RulerEngine._load_profile_luts(prof)
+            check(lut is not None and alt is not None, f"费用尺配置 {name}：界面 90% / 100% 两套对照表都在")
+    run("费用尺配置", t_profiles)
+
+    def t_platform():
+        import sys as _sys
+        if _sys.platform != "win32":
+            return
+        import ctypes
+        from arkautoplay import winapi
+        from arkautoplay.paths import setup_ruler_path
+        setup_ruler_path()
+        import importlib
+        for mod in ("ark_costruler.capture.pc.wgc", "ark_costruler.capture.pc.bitblt"):
+            importlib.import_module(mod)
+        check(True, "截图后端 wgc、bitblt 能载入")
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            a, b = ctypes.sizeof(winapi.POINTER_TOUCH_INFO), ctypes.sizeof(winapi.INPUT)
+            check(a == 144 and b == 40, f"输入结构体大小 POINTER_TOUCH_INFO {a}（应为 144）、INPUT {b}（应为 40）")
+    run("截图和输入", t_platform)
+
     def t_dry():
         from arkautoplay import axis as AX
         from arkautoplay.clock import FakeClock

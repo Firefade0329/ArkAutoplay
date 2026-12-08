@@ -67,29 +67,53 @@ def key_name(key_id):
     return None
 
 
-def _walk(node, out):
+def _walk(node, out, path=()):
     if isinstance(node, dict):
         for k, v in node.items():
             if isinstance(v, dict) and isinstance(v.get("keyId"), str):
-                out.setdefault(k, v["keyId"])
+                out.append((path, k, v["keyId"]))
             else:
-                _walk(v, out)
+                _walk(v, out, path + (str(k),))
     elif isinstance(node, list):
         for v in node:
-            _walk(v, out)
+            _walk(v, out, path)
 
 
-def parse_key_ids(text):
-    """按键设置 JSON → {功能: 游戏的 keyId 原文}。按 JSON 完整解析（不管字段顺序、嵌套几层）；
-    JSON 坏了才退回正则（只认 {"keyId": ...} 打头的写法）。"""
-    out = {}
+def key_entries(text):
+    """按键设置 JSON → [(所在的节, 功能, keyId 原文)]，按出现先后。JSON 坏了才退回正则（只认 {"keyId": ...} 打头的写法）。"""
+    out = []
     try:
         _walk(json.loads(text or ""), out)
         return out
     except ValueError:
         pass
-    for func, kid in re.findall(r'"(\w+)"\s*:\s*\{\s*"keyId"\s*:\s*"([^"]*)"', text or ""):
+    return [((), func, kid) for func, kid in re.findall(r'"(\w+)"\s*:\s*\{\s*"keyId"\s*:\s*"([^"]*)"', text or "")]
+
+
+def parse_key_ids(text):
+    """按键设置 JSON → {功能: 游戏的 keyId 原文}。按 JSON 完整解析（不管字段顺序、嵌套几层）。
+    同一个功能名在几节里都有时，先认 normalBattle（普通战斗）那一节，再按出现先后（第四轮审计 F13）。"""
+    ents = key_entries(text)
+    out = {}
+    for path, func, kid in ents:
+        if "normalBattle" in path:
+            out.setdefault(func, kid)
+    for path, func, kid in ents:
         out.setdefault(func, kid)
+    return out
+
+
+def all_key_names(text):
+    """游戏里所有绑了、认得出的键：{名字: 键名}。同名功能在别的节绑了不同的键时也记下（名字写成“节.功能”），
+    急停键要全部避开。"""
+    out = {}
+    for path, func, kid in key_entries(text):
+        name = key_name(kid) if kid else None
+        if not name:
+            continue
+        label = func if func not in out else ".".join(path + (func,))
+        if out.get(func) != name:
+            out.setdefault(label, name)
     return out
 
 
@@ -155,7 +179,7 @@ def _server_info(winreg, sid, label, path, hwnd):
     if text:
         ids = parse_key_ids(text)
         keys = {f: ("" if kid == "" else key_name(kid)) for f, kid in ids.items()}
-        out["all_keys"] = {f: v for f, v in keys.items() if v}     # 游戏里所有绑了的键（别的玩法的也算），急停键要避开
+        out["all_keys"] = all_key_names(text)                       # 游戏里所有绑了的键（别的玩法的也算），急停键要避开
         for func, default in DEFAULT_KEYS.items():
             if func not in keys:
                 out["notes"].append(f"游戏的按键设置里没有“{FUNC_CN[func]}”这一项，按默认 {default} 算")

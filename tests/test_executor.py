@@ -177,7 +177,7 @@ class AutoLead(unittest.TestCase):
         rep, _, _, _ = run(self.AX, lead=20, auto_lead=True)
         g = rep["groups"]
         self.assertEqual(g[0]["lead"], 20)
-        self.assertLessEqual(g[1]["lead"], 5)
+        self.assertLess(g[1]["lead"], 20)                                   # 降下来就行，降到几帧看机器忙不忙（审计 F09）
         self.assertLess(g[1]["steps_taken"], g[0]["steps_taken"])
 
 

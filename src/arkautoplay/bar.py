@@ -22,13 +22,15 @@
 
 其他规则：
 - 指挥中心撤退后不离场：召唤物形态下撤退 = 转成战术点形态，单位不结束、卡不回收（`RallyPoint.Withdraw`；
-  研究项目 2026-12-08 的界面审计；引擎 b139 回放 7457 轴：632、1750、4195、5725 四次撤回都没离场）。
+  研究项目 2026-12-08 的界面审计；模拟器回放 7457 轴：632、1750、4195、5725 四次撤回都没离场）。
 - 书刀放下后挖完字自己离场，卡回卡栏冷却，剩余次数一直是 1；挖出的字变成一张字卡（财字、兵字……），剩余次数加 1；
   挖字要 DIG_FRAMES 帧，这段时间书刀卡不在卡栏上、字卡也还没出来，挖完两张同一帧出现（引擎回放 2309 放下、2341 字卡到手；
   试打录像按计时 2833 放下、2863 财字和冷却中的书刀一起回到卡栏）。记账要知道帧（deploy / retreat 带 frame、at(帧)）
   才按这个算；不给帧时当放下就挖完（旧行为）。
-  字卡用掉后并进格子、自己离场（引擎 b139 回放的每秒快照）。挖出哪个字取决于书刀放在哪一格，记账不知道：
-  按轴里书刀之后第一次用到的字卡算（plan）；轴里没用到的记成一张不知道是哪张的字卡（UNKNOWN，0 费，排在关卡卡最前面）。
+  字卡用掉后并进格子、自己离场（模拟器回放的每秒快照）。挖出哪个字取决于书刀放在哪一格，记账不知道：
+  按轴里书刀之后第一次用到的字卡算（plan，一把书刀配一张，按先后配对：前一把挖的字没用、后一把挖的用了时会配错）；
+  轴里没用到的记成一张不知道是哪张的字卡（UNKNOWN，当 0 费，排在关卡卡最前面；挖出的是 20 费的山字时它其实在书刀右边，
+  这时记账的位置会差一张）。
   字卡 id 按 `trap_<数字>_zi…` 认。
 """
 from __future__ import annotations
@@ -190,14 +192,14 @@ class BarTracker:
                 self.digs.append((frame + DIG_FRAMES, g))
             return
         if is_dig_card(card):                                     # 字卡：用掉一张，并进格子、不占格
-            self.stock[card] = self.stock.get(card, 0) - 1
+            self.stock[card] = max(0, self.stock.get(card, 0) - 1)   # 不减成负数：负数会吞掉后面真挖出来的字卡（审计 F08）
             return
         if self.on_field(card):                                   # 被打倒过：先当它回了卡栏
             for t, c in list(self.on_tile.items()):
                 if c == card:
                     self.on_tile.pop(t)
         if card in self.tokens:
-            self.stock[card] = self.stock.get(card, 1) - 1
+            self.stock[card] = max(0, self.stock.get(card, 1) - 1)
         self.on_tile[tuple(tile)] = card
 
     def retreat(self, tile, frame=None):
