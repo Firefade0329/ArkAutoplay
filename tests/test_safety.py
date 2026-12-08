@@ -22,7 +22,9 @@ from arkautoplay.executor import Executor, Settings, menu_diff  # noqa: E402
 from arkautoplay.hud import Hud  # noqa: E402
 from arkautoplay.names import Names  # noqa: E402
 
-FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0)
+# 模拟时钟多是 6 倍速：暂停延迟按帧算放大 6 倍、忽大忽小，所以固定用 20 帧提前量（自动调在 test_executor.AutoLead 里测）
+FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0,
+            lead=20, auto_lead=False)
 AXIS = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n"
 GAME = 1
 PRESS = ("down", "key", "touch", "mouse_down", "mouse_up", "mouse_move")      # 新输入（松开键、原地松开鼠标不算）
@@ -453,6 +455,52 @@ class TeamBookkeeping(unittest.TestCase):
         self.assertEqual(b.visible, [wang, zc, sd])                              # 望撤了：棋子不显示（主人不在场），望回来
         b.deploy(sd, (7, 6), line=99)                                            # 轴里没用到的字卡：0 费关卡卡，排在书刀左边
         self.assertEqual(b.visible, [wang, zc, "<字卡?>", sd])
+
+    def test_card_order_matches_footage(self):
+        """录像核对（2026-12-08，攻略组七人 920 录像，编队多一个麦哲伦）：指挥中心出现在最左；书刀挖出财字后
+        无人机 → 棋子 → 可露希尔（冷却）→ 财字 → 书刀（冷却）。“召唤物紧跟主人”的记法在这几处都对不上。"""
+        from arkautoplay.bar import BarTracker
+        ines, wang, clo, kal, man, mgl, pha, sd = ("char_4087_ines", "char_2027_wang", "char_4228_closur",
+                                                   "char_1052_kalts2", "char_4204_mantra", "char_248_mgllan",
+                                                   "char_1042_phatm2", "trap_286_tjgsd")
+        cc, piece, drone, zc = ("token_10066_closur_ourbase", "token_10064_wang_stone1", "token_10005_mgllan_drone1",
+                                "trap_289_zicai")
+        b = BarTracker([ines, wang, clo, kal, man, mgl, pha, sd],
+                       {cc: {"owner": clo, "stock": 1}, piece: {"owner": wang, "stock": 30},
+                        drone: {"owner": mgl, "stock": 30}, zc: {"owner": "", "stock": 0}})
+        b.deploy(ines, (4, 3), frame=6)
+        self.assertEqual(b.visible, [wang, clo, kal, man, mgl, pha, sd])         # 试打录像开局（伊内丝已上场）
+        b.deploy(clo, (3, 3), frame=437)
+        self.assertEqual(b.visible, [cc, wang, kal, man, mgl, pha, sd])          # 计时 00:14:17：指挥中心在最左
+        b.deploy(cc, (2, 6), frame=437)
+        for c, t, f in ((kal, (2, 5), 632), (man, (3, 4), 914), (mgl, (1, 4), 1000), (pha, (3, 5), 1500),
+                        (wang, (2, 4), 1500)):
+            b.deploy(c, t, frame=f)
+        b.retreat((3, 3), frame=2000)
+        b.grant_at = {50: zc}
+        b.deploy(sd, (1, 6), line=50, frame=2833)
+        b.at(2863 + 2)
+        self.assertEqual(b.visible, [drone, piece, clo, zc, sd])                 # 计时 01:35:13 起
+
+    def test_book_knife_off_bar_while_digging(self):
+        """书刀挖字期间卡不在卡栏上、字卡也没出来；挖完两张同一帧出现（引擎 32 帧，试打录像约 30 帧）。"""
+        from arkautoplay.bar import DIG_FRAMES, BarTracker
+        wang, sd, zc, piece = "char_2027_wang", "trap_286_tjgsd", "trap_289_zicai", "token_10064_wang_stone1"
+        b = BarTracker([wang, sd], {piece: {"owner": wang, "stock": 30}, zc: {"owner": "", "stock": 0}})
+        b.deploy(wang, (2, 4), frame=1500)
+        b.grant_at = {7: zc}
+        b.deploy(sd, (1, 6), line=7, frame=2309)
+        b.at(2309 + DIG_FRAMES - 1)
+        self.assertEqual(b.visible, [piece])                                     # 挖字中：书刀在场，财字还没给
+        self.assertEqual(b.slot_of(piece), 0)
+        self.assertIsNone(b.slot_of(sd))
+        b.at(2309 + DIG_FRAMES)
+        self.assertEqual(b.visible, [piece, zc, sd])
+        self.assertEqual(b.slot_of(piece), 2)
+        c = BarTracker([wang, sd], {piece: {"owner": wang, "stock": 30}, zc: {"owner": "", "stock": 0}})
+        c.grant_at = {7: zc}
+        c.deploy(sd, (1, 6), line=7)                                              # 不给帧：当场挖完（旧行为）
+        self.assertEqual(c.visible, [wang, zc, sd])
 
     def test_new_token_card_trusts_screenshot(self):
         """召唤物卡第一次出现：截图里唯一一张新卡的位置和记账不一致时信截图；干员卡照旧信记账。"""

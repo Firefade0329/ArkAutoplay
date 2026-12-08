@@ -119,7 +119,13 @@ def mark_swipe(img, b, e):
 @dataclass
 class Settings:
     ui_percent: float = 90          # 游戏设置里的界面缩放（PC 默认 90%）
-    lead: int = 20                  # 提前多少帧暂停
+    lead: int = 6                   # 提前多少帧暂停（auto_lead 开着时是开头的值，之后自动调）
+    auto_lead: bool = True          # 按实测的暂停延迟调提前量：最近 lead_window 次暂停比触发点多走的帧数取最大，加 lead_margin
+    lead_margin: int = 2
+    lead_window: int = 5
+    lead_min: int = 4
+    lead_max: int = 30
+    paused_step_max: int = 20       # 游戏本来就停着、离目标不到这么多帧：直接步进过去（不等人取消暂停）
     frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
     start_group: int = 0            # 从第几组开始（从 0 数；命令行 --from 从 1 数）
     max_late: int = 2               # 停下时超过目标帧多于这么多帧就不做、停下（负数 = 不管）
@@ -197,6 +203,9 @@ class Executor:
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
         self._armed = False
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
+        self.lead = self.s.lead                             # 现在用的提前量（auto_lead 时按实测调）
+        self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
+        self._pressed_pause = False
         self._target = None
         self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：只记日志
         self._src0 = None                                   # 开始时的时钟来源：中途从印章条退回费用条就停
@@ -443,6 +452,7 @@ class Executor:
         """确保游戏暂停，返回暂停在第几帧。已经暂停就不按暂停键；时钟读数不可用、不在战斗就不按、停下。"""
         r = self._gate("暂停")
         t = time.perf_counter()
+        self._pressed_pause = r.paused is not True              # 这次真按了暂停键（量提前量只用这种）
         if r.paused is not True:
             self.inp.key(self.s.pause_key)
             t = time.perf_counter()
@@ -566,6 +576,19 @@ class Executor:
             src = "、".join(sorted((getattr(self, "_settle_info", None) or {}).get("sources") or [])) or "无"
             raise Abort(f"选中单位后游戏没停住（{st}，时钟读数来源 {src}），停下")
         return f
+
+    def _note_lag(self, lag, tag=""):
+        """记一次暂停延迟（停住的帧 − 触发暂停的帧：读时钟、按键、游戏响应一共多走的帧），按它调下一次的提前量。
+        提前量 = 最近 lead_window 次里最大的延迟 + lead_margin，限在 lead_min–lead_max。"""
+        if not self.s.auto_lead or lag is None:
+            return
+        self._lags = (self._lags + [max(0, int(lag))])[-max(1, self.s.lead_window):]
+        new = min(max(max(self._lags) + self.s.lead_margin, self.s.lead_min), self.s.lead_max)
+        if new != self.lead:
+            self.log(f"{tag} 提前量 {self.lead} → {new} 帧（最近 {len(self._lags)} 次暂停比触发点多走了 "
+                     f"{'、'.join(str(x) for x in self._lags)} 帧）")
+            self.lead = new
+        self.info["lead_now"] = self.lead
 
     def _step_to(self, target, cur):
         n = 0
@@ -751,6 +774,7 @@ class Executor:
         img = self._shot()
         w, h = self._wh()
         hud = self._hud(w, h)
+        self.bar.at(self._cur)
         slot, cw, how = self._find_card(st.card, img)
         if self.s.save_shots and img is not None and slot is not None:
             self._save_card_pick(img, hud, slot, cw, st, how)
@@ -791,7 +815,7 @@ class Executor:
                 if img is not None:
                     self._save(mark_swipe(img, b, e), f"swipe_{st.line}")
             self.inp.drag(b, e, ms=self.s.swipe_ms, steps=8)
-        self.bar.deploy(st.card, (st.col, st.row), line=st.line)   # 只是记账：有没有真的放下没法确认（日志写“已发输入”）
+        self.bar.deploy(st.card, (st.col, st.row), line=st.line, frame=self._cur)   # 只是记账：有没有真的放下没法确认
         if (st.col, st.row) in self.bar.on_tile:              # 书刀、字卡放下后自己离场，不算占格
             self.occupied.add((st.col, st.row))
         self._sleep(self.s.after_deploy_ms)
@@ -838,7 +862,7 @@ class Executor:
         self._gate(f"按 {kname}", paused_at=self._cur)            # click 方式没核对过帧：按键前再看一次游戏停着
         self.inp.key(key)
         if st.op == "retreat":
-            self.bar.retreat((st.col, st.row))                   # 只是记账：撤没撤掉没法确认（日志写“已发输入”）
+            self.bar.retreat((st.col, st.row), frame=self._cur)  # 只是记账：撤没撤掉没法确认（日志写“已发输入”）
             if (st.col, st.row) not in self.bar.on_tile:         # 指挥中心撤了还在格上
                 self.occupied.discard((st.col, st.row))
         self._sleep(self.s.action_gap_ms)
@@ -890,11 +914,11 @@ class Executor:
         for f, steps in self.groups[:upto]:
             for st in steps:
                 if st.op == "deploy":
-                    self.bar.deploy(st.card, (st.col, st.row), line=st.line)
+                    self.bar.deploy(st.card, (st.col, st.row), line=st.line, frame=self.target_of(f))
                     if (st.col, st.row) in self.bar.on_tile:
                         self.occupied.add((st.col, st.row))
                 elif st.op == "retreat":
-                    self.bar.retreat((st.col, st.row))
+                    self.bar.retreat((st.col, st.row), frame=self.target_of(f))
                     if (st.col, st.row) not in self.bar.on_tile:
                         self.occupied.discard((st.col, st.row))
 
@@ -972,12 +996,23 @@ class Executor:
                     self.log(f"[跟看] {tag} 第 {target} 帧（时钟读到 {at}）该做：{nxt}")
                     continue
                 if not paused:
+                    trigger = target - self.lead
                     if gi == start:
-                        self._wait_foreground(target - self.s.lead)
-                    self._wait_until(target - self.s.lead)
+                        self._wait_foreground(trigger)
+                    r0 = self._read()
+                    if (r0.paused is True and r0.frame is not None
+                            and target - self.s.paused_step_max <= r0.frame <= target):
+                        seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
+                    else:
+                        seen = self._wait_until(trigger)
                     cur = self._pause_now()
                     paused = True
+                    rec.update(lead=self.lead, trigger_seen=seen, paused_at=cur)
+                    if self._pressed_pause:                       # 本来就停着（开局、手动暂停）不算延迟
+                        base = trigger if seen - trigger <= 2 else seen   # 开始等时已经过了触发点（开局）：从读到的帧算
+                        self._note_lag(cur - base, tag)
                 cur = self._step_to(target, cur)
+                self.bar.at(cur)
                 rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1))
                 late = cur - target
                 if late > 0:
@@ -993,8 +1028,8 @@ class Executor:
                     self._do(st)
                 cur = self._cur                               # 选中单位时可能走了帧
                 self._save_report()
-                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= self.s.lead:
-                    continue                                  # 下一组很近：不取消暂停，直接步进过去
+                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= self.lead + self.s.lead_margin:
+                    continue                                  # 下一组很近（提前量再加 margin 以内）：不取消暂停，直接步进过去
                 self._resume()
                 paused = False
             self.state = "完成"

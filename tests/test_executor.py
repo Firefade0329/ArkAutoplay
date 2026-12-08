@@ -19,7 +19,9 @@ from arkautoplay.hud import Hud  # noqa: E402
 from arkautoplay.inputs import NullInput  # noqa: E402
 from arkautoplay.names import Names  # noqa: E402
 
-FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0)
+# 模拟时钟多是 6 倍速：同样的暂停延迟按帧算是真机的 6 倍、忽大忽小，所以别的测试固定用 20 帧提前量；自动调在 AutoLead 里测
+FAST = dict(hold_wait_ms=0, swipe_wait_ms=0, after_deploy_ms=0, select_wait_ms=0, action_gap_ms=0, step_gap_ms=0,
+            lead=20, auto_lead=False)
 
 
 def make_axis(text):
@@ -142,6 +144,41 @@ class LatePauseClock(FakeClock):
                 self._advance()
                 self._frame += 10
         super().toggle_pause(tap)
+
+
+class AutoLead(unittest.TestCase):
+    """提前量按实测的暂停延迟自动调（2026-12-08 队友：提前 20 帧就开始一帧一帧步进，画面一直闪）。"""
+    AX = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n200 技能 D5\n300 撤退 D5\n"
+
+    def test_default_is_small_and_auto(self):
+        s = Settings()
+        self.assertEqual(s.lead, 6)
+        self.assertTrue(s.auto_lead)
+
+    def test_grows_after_late_pause(self):
+        # 暂停多走 10 帧：第一组按 6 帧提前量会超；量到延迟后提前量变成 延迟 + 2，后面两组不再超
+        rep, _, _, logs = run(self.AX, clock=LatePauseClock(speed=6.0), max_late=-1, lead=6, auto_lead=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        g = rep["groups"]
+        self.assertEqual(g[0]["lead"], 6)
+        self.assertGreater(g[0]["at"], 40)
+        self.assertGreaterEqual(g[1]["lead"], 12)
+        self.assertEqual([g[1]["at"], g[2]["at"]], [200, 300])
+        self.assertTrue(any("提前量 6 →" in s for s in logs), logs)
+
+    def test_fixed_lead_stays(self):
+        rep, _, _, logs = run(self.AX, clock=LatePauseClock(speed=6.0), max_late=-1, lead=8, auto_lead=False)
+        self.assertEqual([x["lead"] for x in rep["groups"]], [8, 8, 8])
+        self.assertGreater(rep["groups"][1]["at"], 200)
+        self.assertFalse(any("提前量" in s for s in logs))
+
+    def test_shrinks_when_pause_is_quick(self):
+        # 暂停几乎不延迟：从 20 帧降到下限附近，步进次数跟着变少
+        rep, _, _, _ = run(self.AX, lead=20, auto_lead=True)
+        g = rep["groups"]
+        self.assertEqual(g[0]["lead"], 20)
+        self.assertLessEqual(g[1]["lead"], 5)
+        self.assertLess(g[1]["steps_taken"], g[0]["steps_taken"])
 
 
 class AuditRuntime(unittest.TestCase):

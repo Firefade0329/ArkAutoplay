@@ -56,7 +56,8 @@ class Panel:
         self.v_mode = tk.StringVar(value="watch")
         self.v_ui = tk.StringVar(value=str(cfg.get("ui", 90)))
         self.v_offset = tk.StringVar(value=str(cfg.get("offset", 0)))
-        self.v_lead = tk.StringVar(value=str(cfg.get("lead", 20)))
+        self.v_lead = tk.StringVar(value=str(cfg.get("lead_start", 6)))   # 旧版存的 "lead"（默认 20）不再读
+        self.v_auto_lead = tk.BooleanVar(value=cfg.get("auto_lead", True))
         self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
         self.v_shots = tk.BooleanVar(value=cfg.get("save_shots", False))
         self.v_from = tk.StringVar(value="1")
@@ -92,7 +93,8 @@ class Panel:
         ttk.Label(r, text="偏移(帧)").pack(side="left")
         ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 8))
         ttk.Label(r, text="提前(帧)").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_lead, from_=5, to=90, width=4).pack(side="left", padx=(2, 8))
+        ttk.Spinbox(r, textvariable=self.v_lead, from_=2, to=60, width=4).pack(side="left", padx=(2, 2))
+        ttk.Checkbutton(r, text="自动调", variable=self.v_auto_lead).pack(side="left", padx=(0, 8))
         ttk.Label(r, text="从第几组").pack(side="left")
         ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 8))
         ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left")
@@ -147,7 +149,7 @@ class Panel:
 
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
-             "lead": self._num(self.v_lead, 20), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
+             "lead_start": self._num(self.v_lead, 6), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()),
              "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode()}
         try:
@@ -353,7 +355,8 @@ class Panel:
                 return
         from arkautoplay.cli import build_run
         from arkautoplay.executor import Settings
-        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 20), frame_offset=self._num(self.v_offset, 0),
+        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 6), frame_offset=self._num(self.v_offset, 0),
+                     auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
                      save_shots=bool(self.v_shots.get()),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),

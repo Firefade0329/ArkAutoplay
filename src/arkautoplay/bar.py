@@ -12,6 +12,11 @@
 - 平时不重排：只有挂着卡组光环、费用又变了才按费用重排（`Deck.OnCardCostChanged`），这套编队在引擎回放里没触发。
 - 例（7457 轴，引擎回放）：439 帧放下可露希尔后：指挥中心 → 望 → 凯尔希·思衡托 → 真言 → 酒神 → 书刀；
   2370 帧：棋子 → 财字 → 书刀（冷却中）。
+- 录像核对（2026-12-08，攻略组七人 920 的通关录像和未剪辑的试打录像，编队多一个麦哲伦）：
+  开局 望10 → 可露希尔13 → 凯尔希17 → 真言19 → 麦哲伦20 → 酒神28 → 书刀20（伊内丝已上场）；真言是助战的那一局，
+  真言排在酒神后面、书刀前面。放下可露希尔后指挥中心卡出现在最左边（望的左边）。书刀挖出财字后：
+  无人机2 → 棋子2 → 可露希尔13（冷却）→ 财字0 → 书刀20（冷却）。这几处都和上面的规则一致；
+  “召唤物紧跟主人”的旧记法（上一版）在这三处都对不上。棋子和伊内丝谁在左，录像里没见到两张同时在栏上（按规则棋子在左）。
 记账怎么用：干员的先后照“卡栏:”（游戏里看到的开局顺序，已经是排好的）；召唤物按费用插进干员里（费用表 DECK_COST，
 没有的当 0 费，干员费用不知道时当它比召唤物贵——推断）；关卡卡排在最后，按（费用、卡键）。助战、同费用时的职业比较不管。
 
@@ -19,6 +24,9 @@
 - 指挥中心撤退后不离场：召唤物形态下撤退 = 转成战术点形态，单位不结束、卡不回收（`RallyPoint.Withdraw`；
   研究项目 2026-12-08 的界面审计；引擎 b139 回放 7457 轴：632、1750、4195、5725 四次撤回都没离场）。
 - 书刀放下后挖完字自己离场，卡回卡栏冷却，剩余次数一直是 1；挖出的字变成一张字卡（财字、兵字……），剩余次数加 1；
+  挖字要 DIG_FRAMES 帧，这段时间书刀卡不在卡栏上、字卡也还没出来，挖完两张同一帧出现（引擎回放 2309 放下、2341 字卡到手；
+  试打录像按计时 2833 放下、2863 财字和冷却中的书刀一起回到卡栏）。记账要知道帧（deploy / retreat 带 frame、at(帧)）
+  才按这个算；不给帧时当放下就挖完（旧行为）。
   字卡用掉后并进格子、自己离场（引擎 b139 回放的每秒快照）。挖出哪个字取决于书刀放在哪一格，记账不知道：
   按轴里书刀之后第一次用到的字卡算（plan）；轴里没用到的记成一张不知道是哪张的字卡（UNKNOWN，0 费，排在关卡卡最前面）。
   字卡 id 按 `trap_<数字>_zi…` 认。
@@ -31,6 +39,7 @@ STAYS_ON_RETREAT = {"token_10066_closur_ourbase"}           # 指挥中心
 RETURNS_BY_ITSELF = {"trap_286_tjgsd"}                       # 书刀
 SPAWNED_BY_SKILL = {"token_10055_phatm2_mndclv"}             # 酒神技能生成的迷狂牢笼：撤它照格去点
 UNKNOWN = "<字卡?>"
+DIG_FRAMES = 32                                              # 书刀放下到挖完（见文件开头）
 _DIG_RE = re.compile(r"trap_\d+_zi[a-z]+")
 
 # 开局费用：研究项目模拟器开局那一帧（7457 轴编队：满潜、920 词条）。干员的费用随潜能、词条变，只给转换器排草稿用；
@@ -41,6 +50,7 @@ DECK_COST = {
     "trap_291_zibin": 0, "trap_292_zishan": 20, "trap_294_ziyou": 0, "trap_295_ziyin": 0,
     "char_4087_ines": 9, "char_2027_wang": 10, "char_4228_closur": 13, "char_1052_kalts2": 17,
     "char_4204_mantra": 19, "char_1042_phatm2": 28,
+    "char_248_mgllan": 20, "token_10005_mgllan_drone1": 2,   # 麦哲伦和无人机：七人录像的卡面
 }
 
 
@@ -58,6 +68,8 @@ class BarTracker:
         self.deployed = set()                                     # 部署过的卡（判断召唤物的主人上没上过场）
         self.unknown = 0                                          # 书刀挖出、轴里没用到的字卡（不知道是哪张）
         self.grant_at = {}                                        # 书刀那一步的行号 → 它挖出的字卡（按轴推）
+        self.now = None                                           # 记账到第几帧（不知道时为 None）
+        self.digs = []                                            # 还在挖的书刀：[(挖完的帧, 挖出的字卡或 None)]
         self.deck = self._deck_order()
         if steps is not None:
             self.plan(steps)
@@ -83,8 +95,8 @@ class BarTracker:
         return front + known + [c for c in level if c not in DECK_COST]
 
     def _shown(self, c, on):
-        if c in RETURNS_BY_ITSELF:                                # 书刀：剩余一直是 1，冷却中也显示
-            return True
+        if c in RETURNS_BY_ITSELF:                                # 书刀：剩余一直是 1，冷却中也显示；挖字时在场、不显示
+            return not self.digs
         if is_dig_card(c):
             return self.stock.get(c, 0) > 0
         if c in self.tokens:
@@ -132,7 +144,24 @@ class BarTracker:
         b = BarTracker(self.cards, self.tokens)
         b.stock, b.on_tile, b.deployed = dict(self.stock), dict(self.on_tile), set(self.deployed)
         b.unknown, b.grant_at = self.unknown, dict(self.grant_at)
+        b.now, b.digs = self.now, list(self.digs)
         return b
+
+    def at(self, frame):
+        """记账推进到 frame：挖完的书刀交出字卡、书刀卡回到卡栏（冷却）。frame 为 None 时不动。"""
+        if frame is None:
+            return
+        self.now = frame if self.now is None else max(self.now, frame)
+        done = [d for d in self.digs if d[0] <= self.now]
+        self.digs = [d for d in self.digs if d[0] > self.now]
+        for _, g in done:
+            self._grant(g)
+
+    def _grant(self, g):
+        if g is None:
+            self.unknown += 1
+        else:
+            self.stock[g] = self.stock.get(g, 0) + 1
 
     def on_field(self, card):
         return card not in self.tokens and card in self.on_tile.values()
@@ -150,14 +179,15 @@ class BarTracker:
                 b.on_tile.pop(t)
         return b.slot_of(card)
 
-    def deploy(self, card, tile, line=None):
+    def deploy(self, card, tile, line=None, frame=None):
+        self.at(frame)
         self.deployed.add(card)
-        if card in RETURNS_BY_ITSELF:                             # 书刀：卡留在栏上（冷却），不占格；挖出一张字卡
+        if card in RETURNS_BY_ITSELF:                             # 书刀：不占格；挖 DIG_FRAMES 帧后回卡栏冷却、交出一张字卡
             g = self.grant_at.get(line)
-            if g is None:
-                self.unknown += 1
+            if frame is None:                                     # 不知道帧：当场挖完
+                self._grant(g)
             else:
-                self.stock[g] = self.stock.get(g, 0) + 1
+                self.digs.append((frame + DIG_FRAMES, g))
             return
         if is_dig_card(card):                                     # 字卡：用掉一张，并进格子、不占格
             self.stock[card] = self.stock.get(card, 0) - 1
@@ -170,8 +200,9 @@ class BarTracker:
             self.stock[card] = self.stock.get(card, 1) - 1
         self.on_tile[tuple(tile)] = card
 
-    def retreat(self, tile):
+    def retreat(self, tile, frame=None):
         """撤掉格上自己放的单位，返回它的卡；格上没有自己放的单位给 None。指挥中心撤了还留在格上。"""
+        self.at(frame)
         tile = tuple(tile)
         card = self.on_tile.get(tile)
         if card is None:

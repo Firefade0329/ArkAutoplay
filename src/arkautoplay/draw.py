@@ -101,14 +101,16 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
     卡位用记账（截图里是哪张卡要靠人看：图上卡框编号 #1 是最右那张）；部署目标在普通视角里标白框，侧视落点要拖卡时
     才算得出来（实战每次自动标定），这里不画。"""
     out = img.copy()
-    bar = BarTracker(axis.bar, axis.tokens)
+    bar = BarTracker(axis.bar, axis.tokens, axis.steps)
     groups = axis.groups()
     for f, steps in groups[:first]:
         for s in steps:
             if s.op == "deploy":
-                bar.deploy(s.card, (s.col, s.row))
+                bar.deploy(s.card, (s.col, s.row), line=s.line, frame=f)
             elif s.op == "retreat":
-                bar.retreat((s.col, s.row))
+                bar.retreat((s.col, s.row), frame=f)
+    if first < len(groups):
+        bar.at(groups[first][0])
     lines = []
     cw = V.card_width(img, hud)
     vis = list(bar.visible)
@@ -122,6 +124,7 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
     n = 0
     for f, steps in groups[first:first + count]:
         lines.append(f"第 {f} 帧：")
+        bar.at(f)
         for s in steps:
             n += 1
             u, v = pr.tile(s.col, s.row)
@@ -136,14 +139,14 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
                     IO.arrow(out, (a[0], a[1] - 30 * hud.s), (u, v), ORANGE, 2, 14)
                 IO.rect(out, u - 12, v - 12, u + 12, v + 12, WHITE, 2)
                 IO.text(out, u + 14, v - 7, f"{n} {team_label(s.col, s.row)}", WHITE, 2)
-                bar.deploy(s.card, (s.col, s.row))
+                bar.deploy(s.card, (s.col, s.row), line=s.line, frame=f)
                 lines.append(f"  {n}. {s.text(names)}  ← 卡在右数第 {rec['card_slot']} 张；格子表格写法 {team_label(s.col, s.row)}")
             else:
                 IO.circle(out, u, v, 14, GREEN, 3)
                 k = sum(1 for r in recs if r["tile_label"] == rec["tile_label"])      # 同一格的标签往下错开
                 IO.text(out, u + 14, v + 12 + 18 * k, f"{n}-{'E' if s.op == 'skill' else 'Q'} {team_label(s.col, s.row)}", GREEN, 2)
                 if s.op == "retreat":
-                    bar.retreat((s.col, s.row))
+                    bar.retreat((s.col, s.row), frame=f)
                 lines.append(f"  {n}. {s.text(names)}  ← 点格子 {team_label(s.col, s.row)} 再按 {'E' if s.op == 'skill' else 'Q'}")
             recs.append(rec)
     IO.text(out, 10, 10, "DEMO ONLY - NO INPUT SENT   ORANGE = CARD AND TARGET   GREEN = SELECT + KEY   #N = CARD N FROM RIGHT", YELLOW, 2)

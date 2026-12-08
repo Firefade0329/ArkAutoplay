@@ -84,6 +84,7 @@ def check_axis(ax, stage, names):
             if not (0 <= s.col < stage.width and 0 <= s.row < stage.height):
                 errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
                 continue
+            bar.at(s.frame)
             if s.op == "deploy":
                 if s.card not in known:
                     errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
@@ -103,12 +104,12 @@ def check_axis(ax, stage, names):
                 if pos in ("MELEE", "RANGED", "ALL") and (s.col, s.row) not in stage.deploy_tiles(pos):
                     kind = {"MELEE": "近战位", "RANGED": "远程位", "ALL": "任何单位（不是可部署格）"}[pos]
                     warns.append(f"{where}：({s.col},{s.row}) 按关卡数据不能放{kind}，看看格子是不是写反了")
-                bar.deploy(s.card, (s.col, s.row), line=s.line)
+                bar.deploy(s.card, (s.col, s.row), line=s.line, frame=s.frame)
             elif s.op == "retreat":
                 if (s.col, s.row) not in bar.on_tile and s.card not in SPAWNED_BY_SKILL:
                     warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位；如果是游戏自己生成的召唤物"
                                  "（比如酒神的迷狂牢笼），照轴里写的格去点，实战照样执行")
-                bar.retreat((s.col, s.row))
+                bar.retreat((s.col, s.row), frame=s.frame)
             elif s.op == "skill":
                 if (s.col, s.row) not in bar.on_tile:
                     warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位")
@@ -611,6 +612,8 @@ def settings_from(a):
                  stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
+    if getattr(a, "fixed_lead", False):
+        s.auto_lead = False
     if a.no_auto_side:
         s.auto_side = False
     return s
@@ -870,7 +873,8 @@ def main(argv=None):
     p.add_argument("--dry", action="store_true", help="离线演练：模拟时钟，不连游戏")
     p.add_argument("--speed", type=float, default=10.0, help="离线演练时模拟时钟的倍速")
     p.add_argument("--ui", type=float, default=90)
-    p.add_argument("--lead", type=int, default=20, help="提前几帧暂停")
+    p.add_argument("--lead", type=int, default=6, help="提前几帧暂停（开头的值；之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
+    p.add_argument("--fixed-lead", action="store_true", help="提前量固定用 --lead，不自动调")
     p.add_argument("--offset", type=int, default=0, help="时钟帧 = 轴帧 + 轴文件偏移 + 这个数")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)
