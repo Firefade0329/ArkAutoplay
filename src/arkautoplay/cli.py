@@ -885,13 +885,19 @@ def cmd_pack_logs(a):
     root = work_root()
     if a.list:
         runs = feedback.list_runs(root)
+        if a.run:
+            runs = [r for r in runs if a.run in r["stem"]]
         if not runs:
-            print(f"{root / 'logs'} 里还没有运行日志")
+            print(f"{root / 'logs'} 里" + (f"没有名字带“{a.run}”的运行" if a.run else "还没有运行日志"))
             return 1
-        print(f"{root / 'logs'} 里的运行（新的在前，最多列 20 次）：")
-        for i, r in enumerate(runs[:20], 1):
+        show = runs[:max(1, a.count or 20)]
+        print(f"{root / 'logs'} 里" + (f"名字带“{a.run}”的" if a.run else "的") + f"运行共 {len(runs)} 次，列出最近 {len(show)} 次（新的在前）：")
+        for i, r in enumerate(show, 1):
             print(f"  {i:2d}. {r['stem']}  {', '.join(p.suffix for p in r['files'])}")
-        print("打包最近一次：pack-logs；最近 3 次：pack-logs --count 3；指定某一次：pack-logs --run 名字里的一段（如 20261209-0853）")
+        if len(show) < len(runs):
+            print("  更早的：--list --count 50，或者 --list --run 名字里的一段（如 20261209-11 只看那天 11 点的）")
+        print("打包最近一次：pack-logs；最近 3 次：pack-logs --count 3；按名字筛：pack-logs --run 名字里的一段"
+              f"（如 20261209-0853 是那一次，20261209-08 是那天 8 点的每一次；筛出几次打几次，最多 {feedback.RUN_MATCH_MAX} 次）")
         return 0
     try:
         res = feedback.pack(root, count=a.count, run=a.run, out=a.out, shots=not a.no_shots, label=a.note or "")
@@ -901,7 +907,10 @@ def cmd_pack_logs(a):
     size = res["zip"].stat().st_size
     n_shot = sum(1 for arc, _n in res["files"] if arc.startswith("shots/"))
     print(f"打好了：{res['zip']}（{size:,} 字节，{len(res['files'])} 个文件，其中截图和时钟记录 {n_shot} 个）")
-    print("包含的运行：" + "、".join(res["runs"]))
+    print(f"包含的运行（{len(res['runs'])} 次）：" + "、".join(res["runs"]))
+    if a.run and res["matched"] > len(res["runs"]):
+        print(f"注意：名字带“{a.run}”的运行有 {res['matched']} 次，只打了最近 {len(res['runs'])} 次；"
+              f"要全打加 --count {res['matched']}，或者把 --run 写得更具体")
     if res["missing"]:
         print(f"注意：明细里点名的 {len(res['missing'])} 个文件已经找不到，没放进去（包里的 说明.txt 列了是哪些）")
     print("文本文件里的本机路径已换成占位符。把这个 zip 发回来就行；另外说一句游戏窗口多大、问题出在第几组、游戏里实际看到了什么。")
@@ -935,9 +944,10 @@ def main(argv=None):
     sub.add_parser("panel", help="打开小面板（默认）")
     sub.add_parser("selftest", help="自检（不连游戏）")
     p = sub.add_parser("pack-logs", help="把最近一次运行的日志、截图、轴打成一个 zip，发回来排查用（不连游戏、不发输入）")
-    p.add_argument("--count", type=int, default=1, help="打包最近几次运行（默认 1）")
-    p.add_argument("--run", help="只打包名字里带这段字的运行，如 20261209-0853（用 --list 看有哪些）")
-    p.add_argument("--list", action="store_true", help="只列出有哪些运行，不打包")
+    p.add_argument("--count", type=int, default=None, help="打包最近几次运行（默认 1；和 --run 一起用时是筛出来的里面最近几次）")
+    p.add_argument("--run", help="只打包名字里带这段字的运行：20261209-0853 是那一次，20261209-08 是那天 8 点的每一次；"
+                                 "筛出几次打几次，最多 20 次（用 --list 看有哪些）")
+    p.add_argument("--list", action="store_true", help="只列出有哪些运行，不打包（可以加 --run 筛、--count 改列几次）")
     p.add_argument("--no-shots", action="store_true", help="不放截图（包会小很多）")
     p.add_argument("--note", help="一句话说明，写进包里的 说明.txt（比如：第 6 组凯尔希开技能时停下）")
     p.add_argument("-o", "--out", help="zip 存到哪（默认 ArkAutoplay_work 里，名字带时间）")

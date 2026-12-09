@@ -379,15 +379,23 @@ Excel 轴：另存为“CSV UTF-8”，或者把 `docs/轴格式说明.md` 和�
   .\ArkAutoplay-cli.exe pack-logs --list
   ```
 
-  再按名字里的日期时间指定那一次，或者把最近几次一起打包：
+  再按名字里的日期时间指定。`--run` 后面写名字里的一段，名字里带这段的每一次都会打进去（最多 20 次）：写到分钟就是那一次，写到小时就是那个小时里的每一次。
 
   ```powershell
   .\ArkAutoplay-cli.exe pack-logs --run 20261209-0853
   ```
 
   ```powershell
+  .\ArkAutoplay-cli.exe pack-logs --run 20261209-08
+  ```
+
+  或者把最近几次一起打包：
+
+  ```powershell
   .\ArkAutoplay-cli.exe pack-logs --count 3
   ```
+
+  运行很多、`--list` 一屏列不完时，`--list --run 20261209-08` 只列那个小时的，`--list --count 50` 多列一些。
 
 - 包里文本文件（日志、明细、轴）中的本机路径会换成 `<工作目录>`、`<程序目录>`、`<轴所在目录>`、`<用户目录>`，不带电脑用户名和文件夹名；截图是游戏画面，原样放。原文件不动。
 - 想让截图更全，出问题的那一局开着“存排查截图”（命令行 `--save-shots`）跑；没开也会有停下那一刻的截图和时钟记录。

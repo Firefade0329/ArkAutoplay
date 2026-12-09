@@ -24,6 +24,7 @@ TEXT_SUFFIXES = (".txt", ".json", ".csv", ".tsv", ".log")
 _STAMP = re.compile(r"(\d{8})-(\d{6})")
 SHOT_BEFORE_S = 10.0          # 运行开始前这么多秒内存的截图也算这次的（面板截图、标定）
 SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下时的截图写得慢）
+RUN_MATCH_MAX = 20            # 按名字筛、没说要几次时最多打这么多次（一次带截图几兆，免得打出几百兆）
 
 
 def _run_start(stem, fallback):
@@ -86,14 +87,21 @@ def _read_text(p):
     return None
 
 
-def pack(work_root, count=1, run=None, out=None, shots=True, label=""):
-    """打包。count = 最近几次运行；run = 只要名字里带这段字的那几次（比如 20261209-0853）。
-    返回 {"zip": 路径, "runs": [...], "files": [(包里的名字, 字节数)], "missing": [...]}；一次运行都没有时抛 FileNotFoundError。"""
+def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
+    """打包。count = 最近几次运行（不给：没给 run 时 1 次）；run = 只要名字里带这段字的那几次（比如 20261209-0853），
+    不给 count 时筛出几次打几次，最多 RUN_MATCH_MAX 次（队友真机：按时间段筛出 10 次，却只打了最新 1 次）。
+    返回 {"zip": 路径, "runs": [...], "matched": 筛出的次数, "files": [(包里的名字, 字节数)], "missing": [...]}；
+    一次运行都没有时抛 FileNotFoundError。"""
     work_root = Path(work_root)
     runs = list_runs(work_root)
     if run:
         runs = [r for r in runs if run in r["stem"]]
-    picked = runs[:max(1, int(count))]
+    matched = len(runs)
+    if count is not None:
+        n = max(1, int(count))
+    else:
+        n = min(matched, RUN_MATCH_MAX) if run else 1
+    picked = runs[:n]
     if not picked:
         raise FileNotFoundError(f"{work_root / 'logs'} 里没有" + (f"名字带“{run}”的" if run else "") + "运行日志")
     items = {}                                            # 包里的名字 → 源文件
@@ -167,4 +175,4 @@ def pack(work_root, count=1, run=None, out=None, shots=True, label=""):
             lines += [f"  {scrub(m)}" for m in missing]
         lines.append("文本文件里的本机路径已换成 <工作目录> / <程序目录> / <轴所在目录> / <用户目录>；截图原样。")
         z.writestr("说明.txt", "\n".join(lines) + "\n")
-    return {"zip": out, "runs": [r["stem"] for r in picked], "files": files, "missing": missing}
+    return {"zip": out, "runs": [r["stem"] for r in picked], "matched": matched, "files": files, "missing": missing}

@@ -7,6 +7,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from arkautoplay import feedback  # noqa: E402
@@ -87,6 +88,18 @@ class PackLogs(unittest.TestCase):
         self.assertEqual([n for n in self.names(res) if n.startswith("shots/")], [])
         with self.assertRaises(FileNotFoundError):
             feedback.pack(self.root, run="19990101")
+
+    def test_run_filter_packs_every_match(self):
+        """队友真机：按时间段筛（--run 20261209-110）筛出 10 次，却只打了最新 1 次。现在筛出几次打几次。"""
+        res = feedback.pack(self.root, run="-live", out=Path(self.tmp.name) / "all.zip")
+        self.assertEqual((res["runs"], res["matched"]), ([self.new, self.old], 2))
+        res = feedback.pack(self.root, run="-live", count=1, out=Path(self.tmp.name) / "one.zip")   # 说了要几次就几次
+        self.assertEqual((res["runs"], res["matched"]), ([self.new], 2))
+        with mock.patch.object(feedback, "RUN_MATCH_MAX", 1):                                       # 筛出太多：只打上限那么多
+            res = feedback.pack(self.root, run="-live", out=Path(self.tmp.name) / "cap.zip")
+        self.assertEqual((res["runs"], res["matched"]), ([self.new], 2))
+        res = feedback.pack(self.root, out=Path(self.tmp.name) / "latest.zip")                      # 不筛：还是最近 1 次
+        self.assertEqual(res["runs"], [self.new])
 
     def test_missing_files_are_listed_not_fatal(self):
         self.axis.unlink()
