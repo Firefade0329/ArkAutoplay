@@ -504,6 +504,42 @@ class TeamBookkeeping(unittest.TestCase):
         b.deploy(sd, (7, 6), line=99)                                            # 轴里没用到的字卡：0 费关卡卡，排在书刀左边
         self.assertEqual(b.visible, [wang, zc, "<字卡?>", sd])
 
+    KNIFE_OWNER = ("关卡: level_crisis_v2_05-01\n"
+                   "卡栏: 伊内丝 望 凯尔希 真言 酒神 可露希尔 书刀\n"
+                   "召唤: 指挥中心=可露希尔:1 棋子=望:99 财字={o} 兵字={o}\n"
+                   "30 部署 伊内丝 4,3 右 卡位7\n428 部署 可露希尔 2,4 上 卡位2\n同帧 部署 指挥中心 2,6 卡位6\n"
+                   "633 部署 凯尔希 2,5 右 卡位4\n888 部署 真言 3,3 上 卡位3\n1523 部署 酒神 3,5 右 卡位2\n"
+                   "1524 部署 望 3,4 上 卡位2\n同帧 部署 棋子 8,5 卡位2\n2617 部署 书刀 1,6 卡位1\n"
+                   "2630 部署 棋子 4,6 卡位1\n2740 部署 财字 7,6 卡位2\n3079 部署 书刀 10,1 卡位1\n"
+                   "3216 部署 棋子 6,6 卡位3\n3713 部署 兵字 4,5 卡位2\n3790 部署 棋子 3,6 卡位2\n")
+
+    def test_dig_card_owned_by_knife_sorts_as_level_card(self):
+        """队友真机（9af4f14，2026-12-09）：轴里“召唤”写 财字=书刀:1 兵字=书刀:1，记账把字卡当成书刀的召唤物、按 0 费
+        排到棋子左边（“以为财字在最左”）；截图（第 3297 帧）上是 棋子 → 兵字 → 书刀。卡位是他照游戏里看到的手写的。
+        现在主人写书刀和写关卡一样排。"""
+        from arkautoplay.bar import BarTracker
+        wang, sd = "char_2027_wang", "trap_286_tjgsd"
+        piece, zc, zb = "token_10064_wang_stone1", "trap_289_zicai", "trap_291_zibin"
+        orders = []
+        for owner in (sd, ""):
+            b = BarTracker([wang, sd], {piece: {"owner": wang, "stock": 99}, zc: {"owner": owner, "stock": 1},
+                                        zb: {"owner": owner, "stock": 1}})
+            b.deploy(wang, (3, 4), frame=1524)
+            b.grant_at = {7: zc, 9: zb}
+            b.deploy(sd, (1, 6), line=7, frame=2617)
+            b.at(2740)
+            orders.append(list(b.visible))
+            self.assertEqual(b.visible, [piece, zc, sd])                         # 2740 帧：棋子 → 财字 → 书刀
+            b.deploy(zc, (7, 6), frame=2740)
+            b.deploy(sd, (10, 1), line=9, frame=3079)
+            b.at(3297)
+            self.assertEqual(b.visible, [piece, zb, sd])                         # 3297 帧的截图：棋子 → 兵字 → 书刀
+        self.assertEqual(orders[0], orders[1])
+        for o in ("书刀:1", "书刀:0", "关卡:0"):                                    # 整条轴：手写的卡位和记账一处都不差
+            _, (errs, warns) = self.check(self.KNIFE_OWNER.format(o=o))
+            self.assertEqual(errs, [], o)
+            self.assertFalse([w for w in warns if "卡位" in w], (o, warns))
+
     def test_card_order_matches_footage(self):
         """录像核对（2026-12-08，攻略组七人 920 录像，编队多一个麦哲伦）：指挥中心出现在最左；书刀挖出财字后
         无人机 → 棋子 → 可露希尔（冷却）→ 财字 → 书刀（冷却）。“召唤物紧跟主人”的记法在这几处都对不上。"""

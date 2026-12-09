@@ -34,6 +34,9 @@
   轴里没用到的记成一张不知道是哪张的字卡（UNKNOWN，当 0 费，排在关卡卡最前面；挖出的是 20 费的山字时它其实在书刀右边，
   这时记账的位置会差一张）。
   字卡 id 按 `trap_<数字>_zi…` 认。
+- “召唤:”里把字卡的主人写成书刀（`财字=书刀:1`）和写成关卡一样排：关卡卡（`trap_` 开头）不管主人写谁都排在最后那一段。
+  以前写了主人就当成召唤物按 0 费插到干员里，记账以为字卡在最左（队友真机 2026-12-09：截图上是 棋子 → 兵字 → 书刀，
+  记账算成 兵字 → 棋子 → 书刀）。
 """
 from __future__ import annotations
 
@@ -86,7 +89,8 @@ class BarTracker:
     def _deck_order(self):
         """开局排序后的牌组（见文件开头）。"""
         ops = [c for c in self.cards if c not in self.tokens and not self.is_level(c)]
-        owned = sorted((t for t, v in self.tokens.items() if v.get("owner") and t not in ops),
+        owned = sorted((t for t, v in self.tokens.items()          # 关卡卡不算：主人写成书刀的字卡照样排在最后那一段
+                        if v.get("owner") and t not in ops and not self.is_level(t)),
                        key=lambda t: (DECK_COST.get(t, 0), t))
         front = list(ops)
         for t in owned:                                           # 插在第一个“比它贵”的干员前面（费用不知道当更贵）
