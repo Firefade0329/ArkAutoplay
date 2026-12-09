@@ -85,6 +85,7 @@ class Axis:
     support: str | None = None                     # 助战干员（卡 id）：开局排在自己的干员和召唤物后面、关卡卡前面；没借或没写是 None
     offset: int = 0
     source: str = ""
+    sha256: str = ""                               # 读入时轴文件的 SHA-256（load 填；不是从文件读的为空）
     grid: list = field(default_factory=list)       # 格子写法的改动（GRID_MODS），读入时已经换算成“列,行 从 0、行从下数”
     tmode: list = field(default_factory=list)      # 时间写法（TIME_MODS）
     raw_times: list = field(default_factory=list)  # 读入时的时间原文（查 Excel 改格式）
@@ -612,10 +613,17 @@ def load(path, names=None, grid=None):
     p = Path(path)
     suf = p.suffix.lower()
     if suf == ".json":
-        return load_engine_json(p, names)
-    if suf in (".csv", ".tsv"):
-        return load_table(p, names, grid)
-    return load_text(p, names, grid)
+        ax = load_engine_json(p, names)
+    elif suf in (".csv", ".tsv"):
+        ax = load_table(p, names, grid)
+    else:
+        ax = load_text(p, names, grid)
+    try:                                                  # 读入时文件的哈希：写进运行明细，事后能看出包里的轴是不是当时那份
+        import hashlib
+        ax.sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        pass
+    return ax
 
 
 def dump_text(ax, names=None, header_note=""):

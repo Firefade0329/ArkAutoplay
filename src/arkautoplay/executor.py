@@ -547,13 +547,20 @@ class Executor:
                 raise
 
     def _release_inputs(self):
-        """原地松开输入层按着的键和鼠标（不移动、不发新按下）；松开出错不再往外抛。"""
+        """原地松开输入层按着的键和鼠标（不移动、不发新按下）；松开出错不再往外抛。
+        没松开成的（系统一直拒绝）写进日志、返回；输入层还记着它们，下次清理和整次运行结束时再试（Dot 2026-12-09 第 1 条）。"""
         rel = getattr(self.inp, "_release", None)
-        if rel:
-            try:
-                rel()
-            except OSError as e:
-                self.log(f"  松开按键 / 鼠标时系统报错（{e}）")
+        if not rel:
+            return []
+        try:
+            failed = rel() or []
+        except OSError as e:
+            self.log(f"  松开按键 / 鼠标时系统报错（{e}）")
+            return []
+        if failed:
+            self.log(f"  注意：{'、'.join(failed)} 没松开成（系统拒绝了松开）：可能还按着。程序结束前会再试；"
+                     "还不行请手动各按一下这些键 / 点一下鼠标左键")
+        return failed
 
     def _key_up_quiet(self, name):
         try:
@@ -1009,9 +1016,7 @@ class Executor:
             else:
                 self._select(st, self.s.skill_key if st.op == "skill" else self.s.retreat_key, rec)
         except BaseException:
-            release = getattr(self.inp, "_release", None)            # 拖到一半出错：原地松开鼠标（不移动）
-            if release:
-                release()
+            self._release_inputs()                                   # 拖到一半出错：原地松开鼠标（不移动）
             if rec.get("drag_phase") == "at_target":
                 rec["maybe_committed"] = True
                 self.log(f"  注意：停下时正拖着卡停在目标格 ({st.col},{st.row}) 上，鼠标原地松开了——这张卡可能已经放下了"
@@ -1077,9 +1082,28 @@ class Executor:
         except Exception:  # noqa: BLE001
             pass
 
+    def _final_release(self):
+        """整次运行结束（做完、停下、出错都算）：输入层还记着按着的键 / 鼠标就再松一次；还是松不开，写进日志和明细。"""
+        stuck = getattr(self.inp, "stuck", None)
+        try:
+            if not stuck or not stuck():
+                return
+            left = self._release_inputs()
+        except Exception as e:  # noqa: BLE001              # 收尾不能再出新的错
+            self.log(f"  收尾松开按键时出错（{e}）")
+            return
+        if left:
+            self.info["stuck_inputs"] = list(left)
+            self.log(f"注意：结束时 {'、'.join(left)} 还是没松开成：现在可能还按着，请手动各按一下这些键 / 点一下鼠标左键")
+        else:
+            self.log("  结束时把之前没松开成的键 / 鼠标松开了")
+
     def _report(self, result):
-        return {"version": __version__, "result": result or "进行中", "seconds": round(time.time() - self.t_start, 1),
-                "axis": self.axis.source, "size": list(self.size) if self.size else None, "watch": self.watch,
+        from arkautoplay import build_label
+        return {"version": __version__, "build": build_label(),          # build：这次运行用的是哪一版程序（提交号、打包时间）
+                "result": result or "进行中", "seconds": round(time.time() - self.t_start, 1),
+                "axis": self.axis.source, "axis_sha256": getattr(self.axis, "sha256", "") or None,   # 读入那一刻轴文件的哈希
+                "size": list(self.size) if self.size else None, "watch": self.watch,
                 "info": self.info, "settings": asdict(self.s), "groups": self.report}
 
     def run(self, count=None):
@@ -1167,6 +1191,7 @@ class Executor:
             self.log(result)
             evidence = self._evidence("error")
         finally:
+            self._final_release()
             self._status()
         rep = self._report(result)
         rep["evidence"] = evidence

@@ -948,7 +948,7 @@ def main(argv=None):
     p.add_argument("--run", help="只打包名字里带这段字的运行：20261209-0853 是那一次，20261209-08 是那天 8 点的每一次；"
                                  "筛出几次打几次，最多 20 次（用 --list 看有哪些）")
     p.add_argument("--list", action="store_true", help="只列出有哪些运行，不打包（可以加 --run 筛、--count 改列几次）")
-    p.add_argument("--no-shots", action="store_true", help="不放截图（包会小很多）")
+    p.add_argument("--no-shots", action="store_true", help="不放截图，停下那一刻的截图也不放（包会小很多；时钟记录是文本，照放）")
     p.add_argument("--note", help="一句话说明，写进包里的 说明.txt（比如：第 6 组凯尔希开技能时停下）")
     p.add_argument("-o", "--out", help="zip 存到哪（默认 ArkAutoplay_work 里，名字带时间）")
     p = sub.add_parser("check", help="检查轴文件")

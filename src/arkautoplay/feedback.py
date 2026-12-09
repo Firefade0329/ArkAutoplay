@@ -3,9 +3,12 @@
 放进去的东西（都从 ArkAutoplay_work 里拿，原文件不动）：
 - `logs/` 里选中的那几次运行的文件（`run-日期-时间-模式.txt` / `.json`，`step-test-*.json` 这类也算一次）；
 - 那次运行期间存的截图和时钟记录（`shots/` 里修改时间落在那次运行里的文件，加上明细里点名的停下截图、时钟记录）；
-- 明细里写的轴文件（还在的话）；
+- 明细里写的轴文件（还在的话；不同文件夹里同名的轴各放各的，第二份起在 `axis/2/`、`axis/3/`……）；
 - ArkAutoplay_work 根下的小文件（侧视标定、面板设置）；
-- 一份 `说明.txt`：程序版本、打包时间、放了哪些文件。
+- 一份 `说明.txt`：打包用的是哪一版程序、打包时间、放了哪些文件；每次运行下面写它自己用的程序版本（明细里的 build），
+  以及包里的轴和那次运行读入时是不是同一份（明细里的 axis_sha256）。旧版本写的日志没记这两样，照实写“没记”。
+
+`shots=False`（`--no-shots`）：图片一张都不放，明细里点名的停下截图也不放；时钟记录是文本，照放。
 
 文本文件（.txt / .json / .csv / .tsv）放进去之前把本机路径换成占位符：ArkAutoplay_work 的位置 → `<工作目录>`，
 它的上一层（程序所在的文件夹）→ `<程序目录>`，轴文件所在的文件夹 → `<轴所在目录>`，用户目录 → `<用户目录>`；
@@ -21,6 +24,7 @@ import zipfile
 from pathlib import Path
 
 TEXT_SUFFIXES = (".txt", ".json", ".csv", ".tsv", ".log")
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 _STAMP = re.compile(r"(\d{8})-(\d{6})")
 SHOT_BEFORE_S = 10.0          # 运行开始前这么多秒内存的截图也算这次的（面板截图、标定）
 SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下时的截图写得慢）
@@ -77,6 +81,14 @@ def _scrubber(work_root, axis_dirs=()):
     return scrub
 
 
+def _sha256(p):
+    import hashlib
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _read_text(p):
     raw = p.read_bytes()
     for enc in ("utf-8-sig", "gbk"):
@@ -107,16 +119,40 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
     items = {}                                            # 包里的名字 → 源文件
     missing = []
     axis_dirs = set()
+    axis_arc = {}                                         # 轴的源路径 → 包里的名字（文件不在了是 None）
+    run_notes = {}                                        # 运行名 → 说明.txt 里这次运行下面的几行（版本、轴）
 
     def add(src, arc):
         src = Path(src)
         if src.is_file():
             items.setdefault(arc, src)
-        else:
+        elif str(src) not in missing:
             missing.append(str(src))
+
+    def add_axis(src):
+        """轴放进包。不同文件夹里同名的轴各放各的：第二份起放进 axis/2/、axis/3/……（以前同名的只留第一份，
+        Dot 2026-12-09 第 3 条）。返回包里的名字；文件不在了给 None。"""
+        src = Path(src)
+        try:
+            key = str(src.resolve()).lower()
+        except OSError:
+            key = str(src).lower()
+        if key not in axis_arc:
+            if not src.is_file():
+                add(src, "")
+                axis_arc[key] = None
+            else:
+                arc, n = f"axis/{src.name}", 1
+                while arc in items:
+                    n += 1
+                    arc = f"axis/{n}/{src.name}"
+                items[arc] = src
+                axis_arc[key] = arc
+        return axis_arc[key]
 
     shots_dir = work_root / "shots"
     for r in picked:
+        notes = run_notes.setdefault(r["stem"], [])
         for p in r["files"]:
             add(p, f"logs/{p.name}")
         for p in r["files"]:                              # 明细里点名的轴、停下截图、时钟记录
@@ -128,14 +164,30 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                 continue
             if not isinstance(rep, dict):
                 continue
+            if "result" in rep or "version" in rep:       # 运行明细：这次运行用的是哪一版程序（第 4 条）
+                b = rep.get("build")
+                notes.append("程序版本：" + (str(b) if b else "明细里没记（旧版本写的日志），不能确认是哪一版"))
             ax = rep.get("axis")
             if isinstance(ax, str) and ax:
-                add(ax, f"axis/{Path(ax).name}")
+                arc = add_axis(ax)
                 axis_dirs.add(str(Path(ax).parent))
+                if arc is None:
+                    notes.append(f"轴：{Path(ax).name}（文件已经找不到，没放进包）")
+                else:
+                    want, have = rep.get("axis_sha256"), _sha256(Path(ax))
+                    if not want:
+                        st = "明细里没记当时的哈希（旧版本写的日志），不能确认包里这份是不是当时用的"
+                    elif want == have:
+                        st = "和这次运行读入时一样"
+                    else:
+                        st = "这次运行之后改过：包里是现在的内容，不是当时用的那份"
+                    notes.append(f"轴：{arc}（{st}）")
             ev = rep.get("evidence") if isinstance(rep.get("evidence"), dict) else {}
             for k in ("screenshot", "clock_trace"):
                 v = ev.get(k)
                 if isinstance(v, str) and v:
+                    if not shots and Path(v).suffix.lower() in IMAGE_SUFFIXES:
+                        continue                          # 说了不放截图：停下那张也不放（时钟记录是文本，照放；第 2 条）
                     add(v, f"shots/{Path(v).name}")
         if shots and shots_dir.is_dir():
             for p in shots_dir.iterdir():
@@ -163,16 +215,21 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                     continue
             z.write(src, arc)
             files.append((arc, src.stat().st_size))
-        lines = [f"ArkAutoplay {build_label()}", f"打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"]
+        lines = [f"打包用的程序：ArkAutoplay {build_label()}（只表示是哪一版程序打的包；每次运行用的是哪一版，看下面那次运行自己的“程序版本”）",
+                 f"打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"]
         if label:
             lines.append(f"说明：{label}")
         lines.append("选中的运行（新的在前）：")
-        lines += [f"  {r['stem']}（{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['start']))} 开始）" for r in picked]
+        for r in picked:
+            lines.append(f"  {r['stem']}（{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['start']))} 开始）")
+            lines += [f"    {scrub(x)}" for x in run_notes.get(r["stem"], [])]
         lines.append(f"文件 {len(files)} 个：")
         lines += [f"  {a}  {n} 字节" for a, n in files]
         if missing:
             lines.append("明细里点名、但已经找不到的文件：")
             lines += [f"  {scrub(m)}" for m in missing]
-        lines.append("文本文件里的本机路径已换成 <工作目录> / <程序目录> / <轴所在目录> / <用户目录>；截图原样。")
+        lines.append("文本文件里的本机路径已换成 <工作目录> / <程序目录> / <轴所在目录> / <用户目录>；"
+                     + ("截图原样。" if shots else "按要求没放截图（--no-shots）；时钟记录是文本，照放。"))
         z.writestr("说明.txt", "\n".join(lines) + "\n")
-    return {"zip": out, "runs": [r["stem"] for r in picked], "matched": matched, "files": files, "missing": missing}
+    return {"zip": out, "runs": [r["stem"] for r in picked], "matched": matched, "files": files, "missing": missing,
+            "run_notes": run_notes}

@@ -826,6 +826,82 @@ class ReleaseOnError(unittest.TestCase):
         ev, err = self.touch_with([5])
         self.assertEqual(self.names(ev), ["DOWN"])                         # 没按下就不抬
 
+    def pc_with_failing_release(self, fails):
+        """fails：接下来多少次松开（键、鼠标都算）被系统拒绝；None = 一直拒绝。"""
+        inp = inputs.PcInput(GAME, armed=True)
+        fw = FakeW(FakeClock())
+        inp.w = fw
+        left = {"n": fails}
+        ok_key_up, ok_mouse_up = fw.key_up, fw.mouse_up_here
+
+        def refuse():
+            if left["n"] is None:
+                return True
+            if left["n"] > 0:
+                left["n"] -= 1
+                return True
+            return False
+
+        def key_up(name):
+            if refuse():
+                raise OSError(5, "测试：系统拒绝")
+            ok_key_up(name)
+
+        def mouse_up_here():
+            if refuse():
+                raise OSError(5, "测试：系统拒绝")
+            ok_mouse_up()
+        fw.key_up, fw.mouse_up_here = key_up, mouse_up_here
+        return inp, fw
+
+    def test_failed_key_up_is_remembered_and_retried(self):
+        """Dot 2026-12-09 第 1 条：第一次松键被系统拒绝，以前内部已经当它松开了，之后清理不再去松。
+        现在发成了才算松开；清理时再试，成了才忘掉。"""
+        inp, fw = self.pc_with_failing_release(1)
+        with mock.patch.object(winapi, "foreground", lambda: GAME):
+            inp.key_down("esc")
+        with self.assertRaises(OSError):
+            inp.key_up("esc")
+        self.assertEqual(inp.stuck(), ["esc"])                             # 还记着它可能按着
+        self.assertNotIn((GAME, "up", "esc"), fw.sent)
+        self.assertEqual(inp._release(), [])                               # 清理：再试一次，成了
+        self.assertIn((GAME, "up", "esc"), fw.sent)
+        self.assertEqual(inp.stuck(), [])
+
+    def test_release_that_keeps_failing_is_reported_not_forgotten(self):
+        inp, fw = self.pc_with_failing_release(None)
+        with mock.patch.object(winapi, "foreground", lambda: GAME):
+            inp.key_down("esc")
+            inp.down(100, 100)
+        self.assertEqual(inp._release(), ["鼠标左键", "esc"])               # 两样都没松开成：说出来
+        self.assertEqual(inp.stuck(), ["鼠标左键", "esc"])                  # 而且还记着
+        fw.key_up = lambda name: fw._after("up", name)                     # 系统恢复了
+        fw.mouse_up_here = lambda: fw._after("mouse_up_here")
+        self.assertEqual(inp._release(), [])
+        self.assertEqual(inp.stuck(), [])
+        self.assertIn((GAME, "up", "esc"), fw.sent)
+        self.assertIn((GAME, "mouse_up_here"), fw.sent)
+
+    def test_run_ends_by_reporting_keys_it_could_not_release(self):
+        """整次运行：步进按下 ESC 以后系统开始拒绝松键，同时急停。结束时日志和明细都要写明 ESC 可能还按着。"""
+        def trig(ev, fw, stop):
+            if ev == ("down", "esc") and not stop.is_set():
+                def refused(name):
+                    raise OSError(5, "测试：系统拒绝")
+                fw.key_up = refused
+                stop.set()
+        rep, fw, _ck, logs = live_run(trigger=trig)
+        self.assertTrue(rep["result"].startswith("停止"), rep["result"])
+        self.assertEqual(rep["info"].get("stuck_inputs"), ["esc"])
+        self.assertTrue(any("没松开成" in ln and "esc" in ln for ln in logs), logs)
+        self.assertTrue(any(ln.startswith("注意：结束时") and "esc" in ln for ln in logs), logs)
+
+    def test_report_names_the_build_and_the_axis_hash(self):
+        """Dot 2026-12-09 第 3、4 条：每次运行的明细自己记是哪一版程序、读入的轴文件的哈希。"""
+        rep, _fw, _ck, _logs = live_run()
+        self.assertTrue(rep["build"].startswith("0.1.0"), rep["build"])
+        self.assertRegex(rep["axis_sha256"], r"^[0-9a-f]{64}$")
+
     def test_pcinput_does_not_release_unpressed_keys(self):
         ck = FakeClock()
         inp = inputs.PcInput(GAME, armed=True)
@@ -1239,7 +1315,8 @@ class AuditRound4(unittest.TestCase):
             self.assertEqual(ck.latest().source, "http")
 
     def test_release_survives_a_failing_mouse_up(self):
-        """F07：清理时松鼠标报错，按着的键照样全部松开，鼠标状态也清掉。"""
+        """F07：清理时松鼠标报错，按着的键照样全部松开。鼠标没松开成就还记着、并说出来
+        （原来这里要求“鼠标状态也清掉”，Dot 2026-12-09 第 1 条指出这样之后就没人再去松了）。"""
         pc = inputs.PcInput.__new__(inputs.PcInput)
         released = []
 
@@ -1251,8 +1328,9 @@ class AuditRound4(unittest.TestCase):
                 released.append(k)
 
         pc.w, pc.is_down, pc.held = W(), True, {"esc", "space"}
-        pc._release()
-        self.assertEqual((pc.is_down, pc.held, sorted(released)), (False, set(), ["esc", "space"]))
+        self.assertEqual(pc._release(), ["鼠标左键"])
+        self.assertEqual((pc.is_down, pc.held, sorted(released)), (True, set(), ["esc", "space"]))
+        self.assertEqual(pc.stuck(), ["鼠标左键"])
 
     def test_dig_card_stock_never_negative(self):
         """F08：没有书刀先挖就用了字卡（check 只提示）：库存不减成负数，后面真挖出来的字卡照样出现。"""

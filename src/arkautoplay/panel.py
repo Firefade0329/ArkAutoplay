@@ -388,6 +388,8 @@ class Panel:
             except (OSError, ValueError):
                 pass
 
+        from arkautoplay import build_label
+        runlog(f"ArkAutoplay {build_label()}")                # 每次运行的日志开头都写是哪一版（命令行那边也写）
         try:
             self.ex, self.cleanup = build_run(self.v_axis.get().strip(), mode, s, runlog, self._on_status, self.stop_event,
                                               clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,

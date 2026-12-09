@@ -174,21 +174,39 @@ class PcInput(InputBackend):
             self._release()
             raise Abort(reason)
 
+    @staticmethod
+    def _try(fn, tries=3):
+        """松开用：系统拒绝（OSError）就隔 10 毫秒再试，一共 tries 次。成了给 True。"""
+        for i in range(tries):
+            try:
+                fn()
+                return True
+            except OSError:
+                if i + 1 < tries:
+                    time.sleep(0.01)
+        return False
+
     def _release(self):
         """清理：只松开已经按着的鼠标键和键盘键，不移动光标，不发新的按下。
-        拖卡时鼠标停在有效格上原地松开，游戏可能当成放下了（没实测）；调用方要在日志里写明。"""
+        拖卡时鼠标停在有效格上原地松开，游戏可能当成放下了（没实测）；调用方要在日志里写明。
+        返回没松开成的（系统每次都拒绝）：空列表 = 都松开了。没松开成的照旧记着（is_down / held），下次清理再试——
+        以前不管成没成都当成松开了，之后就没人再去松（Dot 2026-12-09 第 1 条）。不往外抛错。"""
+        failed = []
         if self.is_down:                                  # 每一个松开都单独容错：一个失败不耽误松开别的（审计 F07）
-            self.is_down = False
-            try:
-                self.w.mouse_up_here()
-            except OSError:
-                pass
-        for k in list(self.held):                         # 按着没松的键也松开
-            try:
-                self.w.key_up(k)
-            except OSError:
-                pass
-        self.held.clear()
+            if self._try(self.w.mouse_up_here):
+                self.is_down = False
+            else:
+                failed.append("鼠标左键")
+        for k in sorted(self.held):                       # 按着没松的键也松开
+            if self._try(lambda k=k: self.w.key_up(k)):
+                self.held.discard(k)
+            else:
+                failed.append(k)
+        return failed
+
+    def stuck(self):
+        """记着还按着、没确认松开的（鼠标左键、键名）。"""
+        return (["鼠标左键"] if self.is_down else []) + sorted(self.held)
 
     def key(self, name, hold_ms=30, force=False):
         self._guard(force)
@@ -202,8 +220,8 @@ class PcInput(InputBackend):
     def key_up(self, name):
         if name not in self.held:                         # 没按下过就不发松开（免得往前台窗口发多余的键）
             return
-        self.held.discard(name)
         self.w.key_up(name)                               # 松开不查保护：任何时候都要能松开
+        self.held.discard(name)                           # 发成了才算松开；系统报错时还记着，清理时再试
 
     def touch_tap(self, x, y, toggles_pause=False, force=False):
         self._guard(force)

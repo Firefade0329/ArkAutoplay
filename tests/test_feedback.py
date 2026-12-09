@@ -101,6 +101,63 @@ class PackLogs(unittest.TestCase):
         res = feedback.pack(self.root, out=Path(self.tmp.name) / "latest.zip")                      # 不筛：还是最近 1 次
         self.assertEqual(res["runs"], [self.new])
 
+    def patch_report(self, stem, **changes):
+        """改一次运行的明细（不动它的修改时间，免得打乱新旧顺序）。"""
+        js = self.root / "logs" / f"{stem}.json"
+        st = js.stat()
+        rep = json.loads(js.read_text(encoding="utf-8"))
+        rep.update(changes)
+        js.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+        os.utime(js, (st.st_atime, st.st_mtime))
+
+    def readme(self, res):
+        with zipfile.ZipFile(res["zip"]) as z:
+            return z.read("说明.txt").decode("utf-8")
+
+    def test_no_shots_leaves_out_the_stop_screenshot_too(self):
+        """Dot 2026-12-09 第 2 条：--no-shots 时明细里点名的停下截图还是进了包。"""
+        res = feedback.pack(self.root, shots=False, out=Path(self.tmp.name) / "noshots.zip")
+        names = self.names(res)
+        self.assertEqual([n for n in names if n.lower().endswith((".png", ".jpg", ".webp"))], [])
+        self.assertEqual([n for n in names if n.startswith("shots/")], [f"shots/{self.new[-11:-5]}_stop_clock.json"])   # 时钟记录是文本，照放
+        self.assertIn("--no-shots", self.readme(res))
+        self.assertEqual(res["missing"], [])
+
+    def test_same_named_axes_from_two_folders_are_both_packed(self):
+        """Dot 2026-12-09 第 3 条：两次运行用了不同文件夹里同名的轴，以前包里只剩一份。"""
+        other = Path(self.tmp.name) / "另一个文件夹" / "轴.csv"
+        other.parent.mkdir()
+        other.write_text("卡栏,望\n时间,动作,干员,位置,朝向\n9,部署,望,E4,上\n", encoding="utf-8")
+        self.patch_report(self.old, axis=str(other))
+        res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "two-axes.zip")
+        self.assertEqual([n for n in self.names(res) if n.startswith("axis/")], ["axis/2/轴.csv", "axis/轴.csv"])
+        with zipfile.ZipFile(res["zip"]) as z:
+            self.assertIn("伊内丝", z.read("axis/轴.csv").decode("utf-8"))            # 新的那次用的
+            self.assertIn("望", z.read("axis/2/轴.csv").decode("utf-8"))             # 旧的那次用的
+        self.assertTrue(any("axis/2/轴.csv" in x for x in res["run_notes"][self.old]), res["run_notes"])
+        self.assertTrue(any("axis/轴.csv" in x for x in res["run_notes"][self.new]), res["run_notes"])
+        text = self.readme(res)
+        self.assertNotIn("另一个文件夹", text)
+        self.assertNotIn("某个文件夹", text)
+
+    def test_readme_says_each_runs_build_and_whether_its_axis_changed(self):
+        """Dot 2026-12-09 第 3、4 条：说明里每次运行自己的程序版本；轴和当时读入的是不是同一份。旧日志没记的写明没记。"""
+        import hashlib
+        sha = hashlib.sha256(self.axis.read_bytes()).hexdigest()
+        self.patch_report(self.new, build="0.1.0（提交 abc1234，打包于 2026-12-09 10:00）", axis_sha256=sha)
+        res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "ids.zip")
+        new, old = res["run_notes"][self.new], res["run_notes"][self.old]
+        self.assertIn("程序版本：0.1.0（提交 abc1234，打包于 2026-12-09 10:00）", new)
+        self.assertTrue(any(x.startswith("轴：axis/轴.csv") and "读入时一样" in x for x in new), new)
+        self.assertTrue(any(x.startswith("程序版本：") and "没记" in x for x in old), old)      # 旧版本写的日志：不冒充
+        self.assertTrue(any(x.startswith("轴：") and "没记当时的哈希" in x for x in old), old)
+        text = self.readme(res)
+        self.assertIn("打包用的程序：", text.splitlines()[0])
+        self.assertIn("提交 abc1234", text)
+        self.axis.write_text(self.axis.read_text(encoding="utf-8") + "30,部署,望,E4,上\n", encoding="utf-8")   # 运行之后轴改了
+        res = feedback.pack(self.root, out=Path(self.tmp.name) / "changed.zip")
+        self.assertTrue(any("之后改过" in x for x in res["run_notes"][self.new]), res["run_notes"])
+
     def test_missing_files_are_listed_not_fatal(self):
         self.axis.unlink()
         res = feedback.pack(self.root)
