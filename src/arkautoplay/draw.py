@@ -101,7 +101,7 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
     卡位用记账（截图里是哪张卡要靠人看：图上卡框编号 #1 是最右那张）；部署目标在普通视角里标白框，侧视落点要拖卡时
     才算得出来（实战每次自动标定），这里不画。"""
     out = img.copy()
-    bar = BarTracker(axis.bar, axis.tokens, axis.steps)
+    bar = BarTracker(axis.bar, axis.tokens, axis.steps, support=getattr(axis, "support", None))
     groups = axis.groups()
     for f, steps in groups[:first]:
         for s in steps:

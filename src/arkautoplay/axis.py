@@ -5,7 +5,8 @@
     关卡: level_crisis_v2_05-01
     卡栏: 伊内丝 可露希尔 凯尔希 真言 望 酒神 书刀                # 开局卡栏，从左到右（字卡开局不显示，不写）
     召唤: 指挥中心=可露希尔:1 棋子=望:99                        # 召唤物=主人:库存（主人上场后才出现在卡栏）
-    偏移: 0                                                    # 执行帧 = 轴里写的帧 + 偏移
+    助战: 真言                                                 # 可不写。借来的干员：开局排在自己的干员后面、关卡卡前面
+    偏移: 0                                                   # 执行帧 = 轴里写的帧 + 偏移
 
     # 时间      动作   对象        格子   朝向
     6           部署   伊内丝      4,3    右
@@ -81,6 +82,7 @@ class Axis:
     level_id: str = "level_crisis_v2_05-01"
     bar: list = field(default_factory=list)        # 开局卡栏（卡 id），从左到右
     tokens: dict = field(default_factory=dict)     # 卡 id → {"owner": id, "stock": n}
+    support: str | None = None                     # 助战干员（卡 id）：开局排在自己的干员和召唤物后面、关卡卡前面；没借或没写是 None
     offset: int = 0
     source: str = ""
     grid: list = field(default_factory=list)       # 格子写法的改动（GRID_MODS），读入时已经换算成“列,行 从 0、行从下数”
@@ -164,7 +166,7 @@ def _parse_time(tok, prev, tmode=()):
     raise AxisError(f"看不懂的时间 {tok!r}")
 
 
-HEADER_KEYS = ("关卡", "卡栏", "召唤", "偏移", "别名", "格子写法", "时间写法")
+HEADER_KEYS = ("关卡", "卡栏", "召唤", "助战", "偏移", "别名", "格子写法", "时间写法")
 TODO_MARK = "【待改】"
 # 格子写法（“格子写法:”一行，可以写几个，空格隔开）。默认：数字对是“列,行”、从 0 数；字母数字是“字母 = 行、数字 = 列（从 1 数）”；
 # 行都从下往上数（最下面那行是 0 / A）。
@@ -258,6 +260,8 @@ def _header(line, ax, names):
             owner = m.group(2).strip()
             owner = "" if owner in ("关卡", "无", "-") else names.resolve(owner)
             ax.tokens[names.resolve(m.group(1))] = {"owner": owner, "stock": int(m.group(3) or 1)}
+    elif key == "助战":
+        ax.support = None if val in ("", "无", "-", "没有") else names.resolve(val)
     elif key == "偏移":
         try:
             ax.offset = int(val)
@@ -626,6 +630,8 @@ def dump_text(ax, names=None, header_note=""):
     if ax.tokens:
         lines.append("召唤: " + " ".join(f"{names.display(t)}={names.display(v['owner']) if v.get('owner') else '关卡'}:{v['stock']}"
                                          for t, v in ax.tokens.items()))
+    if ax.support:
+        lines.append(f"助战: {names.display(ax.support)}")
     lines.append(f"偏移: {ax.offset}")
     lines.append("")
     has_slot = any(s.slot is not None for s in ax.steps)

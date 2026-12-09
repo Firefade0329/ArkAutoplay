@@ -6,6 +6,8 @@
 卡栏顺序（客户端 CN 2.7.81 机器码，研究项目读的）：
 - 牌组开局排一次（`DefaultGameMode.SortDeck`），依次按升序比：是否预设（关卡给的卡算预设，
   排在所有干员和召唤物后面，0 费也一样）→ 是否助战 → 当前费用 → 职业枚举值 → 卡键（字符串）。
+  所以助战干员排在自己所有的干员、召唤物后面，关卡卡（书刀、字卡）前面，不看费用。轴里用“助战:”一行说是谁：
+  转换器排草稿、check 核对“卡栏:”、召唤物插位都用它。助战干员自己的召唤物带不带助战标记没读过，位置照旧按费用推（没核对）。
 - 屏幕上从左往右只摆可见的卡（`UICardList._RefreshCardList`，`HorizontalLayoutGroup` 可见槽 0 在最左）。
   不显示：剩 0 张、已在场（状态 USING）、召唤物的主人不在场（`Deck.Card.get_isHiddenByCardState`、
   `Deck.TokenCard` 的覆写）。冷却中、还有张数的卡照样显示。召唤物卡出现时就在它排序后的位置。
@@ -62,7 +64,8 @@ def is_dig_card(card):
 
 
 class BarTracker:
-    def __init__(self, cards, tokens=None, steps=None):
+    def __init__(self, cards, tokens=None, steps=None, support=None):
+        self.support = support                                    # 助战干员（卡 id）：自己这边的召唤物不会排到它后面
         self.cards = list(cards)                                  # 开局卡栏，从左到右（游戏里看到的）
         self.tokens = dict(tokens or {})                          # 召唤物 / 关卡卡 id → {"owner": 主人 id（关卡卡为空）, "stock": n}
         self.stock = {t: (0 if is_dig_card(t) else int(v.get("stock", 1))) for t, v in self.tokens.items()}
@@ -91,6 +94,8 @@ class BarTracker:
             i = next((k for k, c in enumerate(front)
                       if c in ops and (DECK_COST.get(c) is None or DECK_COST[c] > tc)), len(front))
             j = max((k + 1 for k, c in enumerate(front) if c in owned), default=0)  # 召唤物之间保持排好的先后
+            if self.support in front and self.tokens[t].get("owner") != self.support:
+                i = min(i, front.index(self.support))            # 助战排在所有非助战的牌后面：自己的召唤物再贵也在它左边
             front.insert(max(i, j), t)
         level = [c for c in self.cards if c not in front] + [t for t in self.tokens if t not in front and t not in self.cards]
         known = sorted((c for c in level if c in DECK_COST), key=lambda c: (DECK_COST[c], c))
@@ -143,7 +148,7 @@ class BarTracker:
                 self.grant_at[pending.pop(0)] = s.card
 
     def copy(self):
-        b = BarTracker(self.cards, self.tokens)
+        b = BarTracker(self.cards, self.tokens, support=self.support)
         b.stock, b.on_tile, b.deployed = dict(self.stock), dict(self.on_tile), set(self.deployed)
         b.unknown, b.grant_at = self.unknown, dict(self.grant_at)
         b.now, b.digs = self.now, list(self.digs)

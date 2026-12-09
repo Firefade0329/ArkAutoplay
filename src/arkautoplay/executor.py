@@ -197,7 +197,7 @@ class Executor:
         self.shots_dir = shots_dir
         self.report_path = report_path
         self.info = dict(info or {})
-        self.bar = BarTracker(axis.bar, axis.tokens, axis.steps)
+        self.bar = BarTracker(axis.bar, axis.tokens, axis.steps, support=getattr(axis, "support", None))
         self.cards = V.CardBar()
         self.learned = False
         self.occupied = set()

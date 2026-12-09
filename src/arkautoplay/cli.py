@@ -57,14 +57,22 @@ def load_side_pose(w, h, log=print, level_id=None):
 
 
 # —— 检查 ——
-def check_axis(ax, stage, names):
-    """返回 (问题列表, 提示列表)。问题 = 实战一定会出错；提示 = 可能写错了。"""
+def check_axis(ax, stage, names, trace=None):
+    """返回 (问题列表, 提示列表)。问题 = 实战一定会出错；提示 = 可能写错了。
+    trace 给一个字典时，往里记每个部署步（行号）之前程序推算的卡栏：(这张卡右数第几张（从 0 数）或 None, [卡栏从左到右的卡 id])。"""
     errs, warns = [], []
     known = set(ax.bar) | set(ax.tokens)
     if not ax.bar:
         errs.append("没写“卡栏:”（开局卡栏从左到右），实战找卡要用它")
     from arkautoplay.bar import SPAWNED_BY_SKILL, BarTracker, is_dig_card
-    bar = BarTracker(ax.bar, ax.tokens, ax.steps)
+    bar = BarTracker(ax.bar, ax.tokens, ax.steps, support=ax.support)
+    if ax.support:                                               # 助战：排在自己的干员后面、关卡卡前面（客户端开局排序，见 bar.py）
+        ops = [c for c in ax.bar if c not in ax.tokens and not bar.is_level(c)]
+        if ax.support not in ax.bar:
+            errs.append(f"“助战:”写的 {names.display(ax.support)} 不在“卡栏:”里")
+        elif ops and ops[-1] != ax.support:
+            warns.append(f"“助战:”写的是 {names.display(ax.support)}：游戏开局把助战干员排在自己所有干员的后面、关卡给的卡（书刀这类）前面，"
+                         f"不看费用；“卡栏:”里干员的最后一个却是 {names.display(ops[-1])}。照游戏里开局看到的顺序核对一下“卡栏:”")
     dirs = {}                                                    # 表里没有的卡 → {写了朝向的行, 没写的行}
     nodir = {}                                                   # 游戏不让选朝向、轴里却写了的卡 → 行号
     for f, steps in ax.groups():
@@ -85,6 +93,8 @@ def check_axis(ax, stage, names):
                 errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
                 continue
             bar.at(s.frame)
+            if s.op == "deploy" and trace is not None:
+                trace[s.line] = (bar.slot_of(s.card), list(bar.visible))
             if s.op == "deploy":
                 if s.card not in known:
                     errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
@@ -137,9 +147,12 @@ def cmd_check(a):
     names = Names.default()
     ax = _load_axis(a.axis, names)
     stage = load_stage(ax.level_id)
-    errs, warns = check_axis(ax, stage, names)
+    trace = {}
+    errs, warns = check_axis(ax, stage, names, trace)
     print(f"轴 {a.axis}：关卡 {ax.level_id}，{len(ax.steps)} 步 / {len(ax.groups())} 组，偏移 {ax.offset}")
     print("卡栏（左→右）：" + " ".join(names.display(c) for c in ax.bar))
+    if ax.support:
+        print("助战：" + names.display(ax.support))
     if ax.tokens:
         from arkautoplay.bar import is_dig_card
         print("召唤：" + " ".join(f"{names.display(t)}（书刀挖出，开局 0 张）" if is_dig_card(t) else
@@ -147,8 +160,15 @@ def cmd_check(a):
                                   for t, v in ax.tokens.items()))
     if a.list:
         from arkautoplay.draw import team_label
+        print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
+              "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
         for s in ax.steps:
             print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")
+            if s.line in trace:
+                slot, vis = trace[s.line]
+                seen = "卡栏上没有这张卡" if slot is None else f"右数第 {slot + 1} 张"
+                wrote = "" if s.slot is None else ("（和你写的卡位一样）" if s.slot == slot else f"（你写的是卡位 {s.slot + 1}，实战照你写的）")
+                print(f"{'':20s}推算：{seen}{wrote}｜卡栏：{' '.join(names.display(c) for c in vis) or '空'}")
     for e in errs:
         print("问题：" + e)
     for w in warns:
@@ -201,7 +221,9 @@ def cmd_convert(a):
     ax = AX.load(a.src, names)
     if a.level:
         ax.level_id = a.level
-    dropped = {}                                                 # 游戏不让选朝向的卡：丢掉写了的朝向
+    if getattr(a, "support", None):
+        ax.support = names.resolve(a.support)
+    dropped = {}                                               # 游戏不让选朝向的卡：丢掉写了的朝向
     not_left = []                                                # 其中原表不是朝左的：游戏里做不到，逐条列出来核对
     for s in ax.steps:
         if s.op == "deploy" and s.direction and names.needs_direction(s.card) is False:
@@ -227,11 +249,19 @@ def cmd_convert(a):
                     seen.append(s.card)
         from arkautoplay.bar import DECK_COST, RETURNS_BY_ITSELF, is_dig_card
         ops = [c for c in seen if not c.startswith(("token_", "trap_"))]
+        sup = ax.support                                         # 助战：不看费用，排在自己的干员后面（见 bar.py）
         if ops and all(c in DECK_COST for c in ops):           # 客户端开局排序：费用从低到高，同费用比职业、卡键（见 bar.py）
-            ops = sorted(ops, key=lambda c: (DECK_COST[c], c))
+            ops = sorted(ops, key=lambda c: (c == sup, DECK_COST[c], c))
             op_note = "干员按内置费用表从低到高排，客户端开局就这样排；费用是 7457 轴编队满潜、920 词条下的，潜能、词条不同会变"
         else:
+            ops = [c for c in ops if c != sup] + [c for c in ops if c == sup]
             op_note = "有干员不在内置费用表里，干员按出场顺序排（游戏里是按费用从低到高）"
+        if sup and sup in ops:
+            op_note += f"；助战 {names.display(sup)} 排在自己的干员后面"
+        elif sup:
+            op_note += f"；--support 写的 {names.display(sup)} 在轴里没部署过，没排进卡栏"
+        else:
+            op_note += "；借了助战的话加 --support 名字 重转，或者自己把助战干员挪到干员的最后"
         level_cards = sorted((c for c in seen if c.startswith("trap_") and not is_dig_card(c)),
                              key=lambda c: (DECK_COST.get(c, 99), c))
         ax.bar = ops + level_cards
@@ -848,6 +878,36 @@ def cmd_selftest(_a):
     return selftest.main()
 
 
+def cmd_pack_logs(a):
+    """把最近的运行日志、截图、轴打成一个 zip（发回来排查用）。"""
+    from arkautoplay import feedback
+    from arkautoplay.paths import work_root
+    root = work_root()
+    if a.list:
+        runs = feedback.list_runs(root)
+        if not runs:
+            print(f"{root / 'logs'} 里还没有运行日志")
+            return 1
+        print(f"{root / 'logs'} 里的运行（新的在前，最多列 20 次）：")
+        for i, r in enumerate(runs[:20], 1):
+            print(f"  {i:2d}. {r['stem']}  {', '.join(p.suffix for p in r['files'])}")
+        print("打包最近一次：pack-logs；最近 3 次：pack-logs --count 3；指定某一次：pack-logs --run 名字里的一段（如 20261209-0853）")
+        return 0
+    try:
+        res = feedback.pack(root, count=a.count, run=a.run, out=a.out, shots=not a.no_shots, label=a.note or "")
+    except FileNotFoundError as e:
+        print(f"没打包：{e}。先跑一次（实战 / 跟看 / 离线演练都会写日志），或者用 pack-logs --list 看有哪些")
+        return 1
+    size = res["zip"].stat().st_size
+    n_shot = sum(1 for arc, _n in res["files"] if arc.startswith("shots/"))
+    print(f"打好了：{res['zip']}（{size:,} 字节，{len(res['files'])} 个文件，其中截图和时钟记录 {n_shot} 个）")
+    print("包含的运行：" + "、".join(res["runs"]))
+    if res["missing"]:
+        print(f"注意：明细里点名的 {len(res['missing'])} 个文件已经找不到，没放进去（包里的 说明.txt 列了是哪些）")
+    print("文本文件里的本机路径已换成占位符。把这个 zip 发回来就行；另外说一句游戏窗口多大、问题出在第几组、游戏里实际看到了什么。")
+    return 0
+
+
 def cmd_panel(_a):
     from arkautoplay import panel
     return panel.main()
@@ -874,9 +934,16 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("panel", help="打开小面板（默认）")
     sub.add_parser("selftest", help="自检（不连游戏）")
+    p = sub.add_parser("pack-logs", help="把最近一次运行的日志、截图、轴打成一个 zip，发回来排查用（不连游戏、不发输入）")
+    p.add_argument("--count", type=int, default=1, help="打包最近几次运行（默认 1）")
+    p.add_argument("--run", help="只打包名字里带这段字的运行，如 20261209-0853（用 --list 看有哪些）")
+    p.add_argument("--list", action="store_true", help="只列出有哪些运行，不打包")
+    p.add_argument("--no-shots", action="store_true", help="不放截图（包会小很多）")
+    p.add_argument("--note", help="一句话说明，写进包里的 说明.txt（比如：第 6 组凯尔希开技能时停下）")
+    p.add_argument("-o", "--out", help="zip 存到哪（默认 ArkAutoplay_work 里，名字带时间）")
     p = sub.add_parser("check", help="检查轴文件")
     p.add_argument("axis")
-    p.add_argument("--list", action="store_true", help="列出每一步")
+    p.add_argument("--list", action="store_true", help="列出每一步；部署步下面多一行程序推算的卡栏和这张卡右数第几张")
     p = sub.add_parser("grid-guess", help="格子写法拿不准时，试各种写法，看哪种最说得通")
     p.add_argument("axis")
     p.add_argument("--top", type=int, default=6)
@@ -884,6 +951,7 @@ def main(argv=None):
     p.add_argument("src")
     p.add_argument("-o", "--out")
     p.add_argument("--level", help="关卡 id（默认 level_crisis_v2_05-01）")
+    p.add_argument("--support", help="助战干员的名字（借来的那个）：卡栏草稿里把它排在自己的干员后面，并写进“助战:”一行")
     p = sub.add_parser("map", help="画格子示意图（--shot 给截图时叠格线）")
     p.add_argument("--level", default="level_crisis_v2_05-01")
     p.add_argument("--shot")
@@ -956,7 +1024,7 @@ def main(argv=None):
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
     p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     a = ap.parse_args(argv)
-    fn = {"panel": cmd_panel, "selftest": cmd_selftest, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
+    fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
           "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
     try:

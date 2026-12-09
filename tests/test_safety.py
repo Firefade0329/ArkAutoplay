@@ -389,6 +389,34 @@ class SelectOccluded(unittest.TestCase):
             ex._resume()
         self.assertIn("判断不了游戏有没有跑起来", str(cm.exception))
 
+    def test_seal_visible_at_first_then_covered_by_the_unit_panel(self):
+        """队友真机 2026-12-09（他自己改的版本，门槛还是第四轮审计之前的写法）：触摸选中凯尔希，头一百多毫秒印章条还看得见、
+        读数是停着，选中后的确认就这样过了；随后单位面板滑进来把印章条盖住（那时印章条填充只有 140 像素，全在面板底下），
+        费用尺退回看暂停图标，界面缩放 100% 时那一行亮度 115、界限 110，读成“在跑”，按 E 前被拦下。
+        现在的门槛当场按费用条确认帧没动就放行，不按暂停键。"""
+        class SealThenCovered(LiveStub):
+            def __init__(self, frame, visible_s):
+                super().__init__(frame, True, "orange_seal")
+                self.visible_s, self.t0 = visible_s, None
+
+            def latest(self):
+                now = time.perf_counter()
+                if self.t0 is None or now - self.t0 < self.visible_s:
+                    return Reading(self.frame, True, True, "orange_seal", now)
+                return Reading(self.frame, False, True, "orange_frozen", now)
+
+        ck = SealThenCovered(851, 0.25)
+        ex, fw = self.ex_with(ck)
+        ex._cur = 851
+        ck.t0 = time.perf_counter()
+        self.assertEqual(ex._select_unit((600.0, 400.0)), 851)
+        self.assertIsNone(ex._occl_still_at)                                             # 选中后的确认看到的是没被挡住的印章条
+        time.sleep(0.3)                                                                  # 相当于 select_wait_ms：面板已经盖上
+        r = ex._gate("按 E", paused_at=851)
+        self.assertEqual((r.frame, r.source), (851, "orange_frozen"))
+        self.assertEqual(ex._occl_still_at, 851)
+        self.assertEqual(self.pause_keys(fw), [], fw.sent)
+
     def test_really_running_still_repauses(self):
         ex, fw = self.ex_with(LiveStub(842, False, "orange_seal", frames=True))
         ex._cur = 842
@@ -578,6 +606,46 @@ class TeamBookkeeping(unittest.TestCase):
                          ["char_4087_ines", "char_2027_wang", "char_4204_mantra", "trap_286_tjgsd"])
         self.assertEqual(draft([sp(1, "char_4204_mantra"), sp(2, "char_002_amiya"), sp(3, "char_4087_ines")]),
                          ["char_4204_mantra", "char_002_amiya", "char_4087_ines"])
+
+    def test_support_operator_sorts_last_among_operators(self):
+        """助战（用户 2026-12-09；客户端开局排序第二键“是否助战”）：排在自己的干员、召唤物后面，关卡卡前面，不看费用。"""
+        import contextlib
+        import io
+        from arkautoplay import bar as B
+        from arkautoplay import cli
+        ines, wang, mantra, pha, sd = "char_4087_ines", "char_2027_wang", "char_4204_mantra", "char_1042_phatm2", "trap_286_tjgsd"
+        sp = lambda i, card: {"id": f"s{i}", "op": "spawn", "frame": 10 * i, "col": 1, "row": 1, "card": card}  # noqa: E731
+        with tempfile.TemporaryDirectory() as d:                                         # 转换器：--support 真言 → 真言 19 费也排到酒神 28 后面
+            src = fixture(d, {"ops": [sp(1, mantra), sp(2, sd), sp(3, pha), sp(4, ines)]})
+            out = Path(d) / "o.txt"
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["convert", str(src), "-o", str(out), "--support", "真言"])
+            ax = AX.load(out, Names.default())
+            self.assertEqual(ax.bar, [ines, pha, mantra, sd])
+            self.assertEqual(ax.support, mantra)
+            self.assertIn("助战: 真言", out.read_text(encoding="utf-8"))
+        _, (errs, warns) = self.check("卡栏: 伊内丝 酒神 真言 书刀\n助战: 真言\n10 部署 伊内丝 4,3 右\n")
+        self.assertEqual((errs, [w for w in warns if "助战" in w]), ([], []))                   # 写对了：不多话
+        _, (errs, warns) = self.check("卡栏: 伊内丝 真言 酒神 书刀\n助战: 真言\n10 部署 伊内丝 4,3 右\n")
+        self.assertEqual(errs, [])
+        self.assertEqual(len([w for w in warns if "助战" in w and "酒神" in w]), 1, warns)       # 助战没排在干员最后：提示
+        _, (errs, _w) = self.check("卡栏: 伊内丝 酒神 书刀\n助战: 真言\n10 部署 伊内丝 4,3 右\n")
+        self.assertTrue(any("助战" in e and "不在" in e for e in errs), errs)
+        tok = {"token_x": {"owner": wang, "stock": 3}}                                   # 自己的召唤物再贵也在助战左边
+        with mock.patch.dict(B.DECK_COST, {"token_x": 30}):
+            self.assertEqual(B.BarTracker([ines, wang, mantra, sd], tok).deck, [ines, wang, mantra, "token_x", sd])
+            self.assertEqual(B.BarTracker([ines, wang, mantra, sd], tok, support=mantra).deck, [ines, wang, "token_x", mantra, sd])
+
+    def test_check_trace_gives_the_inferred_bar(self):
+        """check --list 用：每个部署步之前推算的卡栏和这张卡右数第几张。"""
+        from arkautoplay.cli import check_axis
+        ax = make_axis(self.TEXT)
+        trace = {}
+        check_axis(ax, load_stage(ax.level_id), Names.default(), trace)
+        by_frame = {s.frame: s.line for s in ax.steps if s.op == "deploy" and s.card == "trap_289_zicai"}
+        slot, vis = trace[by_frame[2766]]
+        self.assertEqual((slot, vis), (1, ["trap_289_zicai", "trap_286_tjgsd"]))           # 财字在书刀左边，右数第 2 张
+        self.assertEqual(sorted(trace), sorted(s.line for s in ax.steps if s.op == "deploy"))
 
     def test_convert_draft_hides_dig_cards(self):
         import contextlib
