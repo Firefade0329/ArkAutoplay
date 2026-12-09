@@ -30,6 +30,44 @@ class Reading:
     note: str = ""
 
 
+def guarded_costbar(roi, frames_per_dp=30):
+    """队友费用尺的费用条读取器，外面包一层：费用条整条看不见、再原样回来时，不把它当成“往前走了一小段”。
+
+    队友真机（2026-12-09，1920×1080，界面缩放 100%）：暂停中部署，收尾时画面暗了约半秒，印章条和费用条都读不到
+    （费用条读成 0 像素）；恢复后两条都和之前一模一样，可费用条从 0 变回 1～5 像素，费用尺按“被挡住时费用条走了”
+    给帧数加了 1（时钟记录里标的是 costbar_assist_occlusion）。游戏没动，程序却读到帧变了，停在“继续前游戏不在暂停”。
+    只在费用条很短时出（开局头几帧、每点费用刚回零的头几帧）：长的时候 0 → 几十像素跳得太大，费用尺自己不认。
+    这里只拦一种情况：白条从没满的长度直接变成 0（真的费用条只会从接近满的地方回零），之后回来时长度和消失前一样。
+    回来时长度不一样（消失期间游戏真的在走）照原样交给费用尺。"""
+    from dataclasses import replace
+
+    from ark_costruler.core.costbar import CostBarFallback
+
+    class GuardedCostBar(CostBarFallback):
+        _gone_from = None                                     # 白条消失前的长度（像素）；没在“消失中”为 None
+
+        def reset(self):
+            super().reset()
+            self._gone_from = None
+
+        def observe_step(self, frame, *, master_committed_delta=0):
+            prev = self._last_white_px
+            r = super().observe_step(frame, master_committed_delta=master_committed_delta)
+            if r.total_px <= 0:
+                return r
+            if r.white_px == 0:
+                if self._gone_from is None and prev and prev < int(r.total_px * 0.80):
+                    self._gone_from = prev
+                return r
+            came_back_same = self._gone_from is not None and r.white_px == self._gone_from
+            self._gone_from = None
+            if came_back_same and r.step_frames > 0:
+                return replace(r, step_frames=0)
+            return r
+
+    return GuardedCostBar(roi, frames_per_dp=frames_per_dp)
+
+
 class SealClock:
     """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。"""
 
@@ -67,6 +105,8 @@ class SealClock:
                 lut, alt = RulerEngine._load_profile_luts(profile)
                 clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp)))
             engine = RulerEngine(profile=profile, backend=backend, clock=clock) if clock else RulerEngine(profile=profile, backend=backend)
+            old = engine.clock.costbar                        # 换成包了一层的费用条读取器（见 guarded_costbar）
+            engine.clock.costbar = guarded_costbar(old.cost_bar_roi, frames_per_dp=old.frames_per_dp)
         except Exception:
             try:
                 backend.stop()                                # 已经开了的截图后端要关掉（审计 F18）

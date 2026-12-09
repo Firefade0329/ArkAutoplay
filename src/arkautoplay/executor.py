@@ -310,7 +310,10 @@ class Executor:
         self.info["clock_source"] = r.source
         self.log(f"时钟锁定：第 {r.frame} 帧，来源 {r.source}")
         if r.source == "costbar_fallback" and "crisis" in (self.axis.level_id or ""):
-            self.log("注意：涤墨这类关卡本该读印章条，现在退回了费用条——画面分辨率、界面缩放不对时会这样，帧可能不准")
+            if r.note == "seal_not_seen_yet":                 # 开局头一两帧印章条还没显示出来：正常，随后自己换成印章条
+                self.log("  开局这一下印章条还没显示出来，先按费用条读；印章条一出来时钟自己换过去（每段运行的来源记在明细的 run_segments 里）")
+            else:
+                self.log("注意：涤墨这类关卡本该读印章条，现在退回了费用条——画面分辨率、界面缩放不对时会这样，帧可能不准")
         get = getattr(self.clock, "ui_scaler", None)
         v = get() if (get and r.source.startswith("orange")) else None   # 只有读到印章条时界面缩放才是认出来的
         if v:
