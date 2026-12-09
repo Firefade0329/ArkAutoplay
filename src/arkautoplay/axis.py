@@ -24,6 +24,8 @@
 数字是列（从 1 数），D5 = (4,3)。朝向：上/下/左/右（或 U/D/L/R）。召唤物、关卡给的卡可以不写朝向。
 表格的格子不是这种写法时，加一行“格子写法: …”（GRID_MODS：行列 / 从1 / 从上数 / 字母是列，可以组合），
 拿不准就用 `grid-guess` 命令把每种写法试一遍。完整说明见 docs/轴格式说明.md。
+卡位（可不写）：部署那一行任意位置写 `卡位3`（也认 `卡位:3`、`卡位=3`、`slot=3`），意思是这一步暂停时这张卡在卡栏里从右数
+第 3 张（最右边那张是 1）。写了就照它拖，不找卡；没写照旧（截图模板找卡，找不到用记账）。
 """
 from __future__ import annotations
 
@@ -63,12 +65,14 @@ class Step:
     direction: str | None = None
     line: int = 0
     note: str = ""
+    slot: int | None = None       # 轴里写的卡位：卡栏右数第几张，从 0 数（文件里写“卡位N”，N = slot + 1）；没写是 None
 
     def text(self, names=None):
         nm = names.display(self.card) if (names and self.card) else (self.card or "")
         d = DIR_CN.get(self.direction, "")
         op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
-        return f"{op} {nm} ({self.col},{self.row}) {d}".replace("  ", " ").strip()
+        tail = "" if self.slot is None else f" 卡位{self.slot + 1}"
+        return f"{op} {nm} ({self.col},{self.row}) {d}".replace("  ", " ").strip() + tail
 
 
 @dataclass
@@ -200,6 +204,42 @@ def parse_tile(tok, mods=(), height=8):
     return col, row
 
 
+SLOT_MAX = 30                       # 卡位写到多大算写错（卡栏上不会有这么多张）
+_SLOT_RE = re.compile(r"(?:卡位|slot)\s*[:：=]?\s*(?:右数?第?)?\s*(\d+)\s*张?", re.I)
+_SLOT_CELL_RE = re.compile(r"(?:(?:卡位|slot)\s*[:：=]?\s*)?(?:右数?第?)?\s*(\d+)\s*张?", re.I)
+
+
+def _slot_value(n):
+    n = int(n)
+    if not 1 <= n <= SLOT_MAX:
+        raise AxisError(f"卡位是卡栏从右数第几张，最右边那张是 1，要在 1–{SLOT_MAX} 之间，这里是 {n}")
+    return n - 1
+
+
+def take_slot(line):
+    """从文本格式的一行里取出“卡位N”。返回 (去掉卡位后的行, 右数第几张（从 0 数）或 None)。"""
+    found = list(_SLOT_RE.finditer(line))
+    if not found:
+        if re.search(r"卡位", line):
+            raise AxisError("卡位写法看不懂：写成 卡位3（这一步暂停时这张卡在卡栏里从右数第 3 张，最右边那张是 1）")
+        return line, None
+    if len(found) > 1:
+        raise AxisError(f"卡位写了两次（{'、'.join(m.group(0).strip() for m in found)}）")
+    m = found[0]
+    return line[:m.start()] + " " + line[m.end():], _slot_value(m.group(1))
+
+
+def parse_slot_cell(cell):
+    """表格“卡位”列的一格：3、卡位3、右数第3张 都行；空着给 None。"""
+    t = str(cell).strip()
+    if not t:
+        return None
+    m = _SLOT_CELL_RE.fullmatch(t)
+    if not m:
+        raise AxisError(f"卡位看不懂：{cell!r}（写卡栏从右数第几张的数字，最右边那张是 1）")
+    return _slot_value(m.group(1))
+
+
 def _header(line, ax, names):
     key, _, val = re.split(r"([:：])", line, maxsplit=1)
     key = key.strip()
@@ -257,6 +297,7 @@ def load_text(path, names=None, grid=None):
                 _header(line, ax, names)
                 continue
             note = raw.split("#", 1)[1].strip() if "#" in raw else ""
+            line, card_slot = take_slot(line)
             toks = line.split()
             if len(toks) < 3:
                 raise AxisError("一步至少要写 时间 动作 格子")
@@ -285,9 +326,11 @@ def load_text(path, names=None, grid=None):
                 raise AxisError("没写格子")
             if op == "deploy" and not card:
                 raise AxisError("部署要写放谁")
+            if card_slot is not None and op != "deploy":
+                raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot))
             prev = frame
         except AxisError as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {raw}") from None
@@ -454,6 +497,7 @@ COL_ALIASES = {
     "tile": ("格子", "格", "地块", "位置", "坐标", "格号", "落点", "tile", "location", "pos", "position"),
     "col": ("列", "x", "col"), "row": ("行", "y", "row"),
     "dir": ("朝向", "方向", "direction", "dir"),
+    "slot": ("卡位", "卡栏位置", "卡位右数", "slot", "card_slot"),
     "note": ("备注", "说明", "注释", "note", "comment"),
 }
 
@@ -545,9 +589,12 @@ def load_table(path, names=None, grid=None):
             direction = DIRS.get(d) if d else None
             if d and direction is None:
                 raise AxisError(f"朝向写法看不懂：{g('dir')!r}")
+            card_slot = parse_slot_cell(g("slot"))
+            if card_slot is not None and op != "deploy":
+                raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note")))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot))
             prev = frame
         except (AxisError, ValueError) as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {', '.join(cells)}") from None
@@ -581,14 +628,16 @@ def dump_text(ax, names=None, header_note=""):
                                          for t, v in ax.tokens.items()))
     lines.append(f"偏移: {ax.offset}")
     lines.append("")
-    lines.append("# 时间(帧)  动作  对象  格子(列,行)  朝向   # 秒表写法 / 原 id")
+    has_slot = any(s.slot is not None for s in ax.steps)
+    lines.append("# 时间(帧)  动作  对象  格子(列,行)  朝向" + ("  卡位(右数第几张)" if has_slot else "") + "   # 秒表写法 / 原 id")
     prev = None
     for s in ax.steps:
         t = "同帧" if s.frame == prev else str(s.frame)
         op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[s.op]
         card = names.display(s.card) if s.card else ""
         d = DIR_CN.get(s.direction, "")
-        cols = [t.ljust(8), op, card.ljust(6) if card else "", f"{s.col},{s.row}", d]
+        cols = [t.ljust(8), op, card.ljust(6) if card else "", f"{s.col},{s.row}", d,
+                "" if s.slot is None else f"卡位{s.slot + 1}"]
         body = "  ".join(c for c in cols if c != "")
         lines.append(f"{body:<40} # {fmt_time(s.frame)}" + (f" {s.note}" if s.note else ""))
         prev = s.frame

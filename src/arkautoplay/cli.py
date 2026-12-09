@@ -88,6 +88,13 @@ def check_axis(ax, stage, names):
             if s.op == "deploy":
                 if s.card not in known:
                     errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
+                elif s.slot is not None:                         # 写了卡位：实战照它拖，这里只说记账算的和它一不一样
+                    exp = bar.slot_of(s.card)
+                    if exp != s.slot:
+                        vis = " ".join(names.display(c) for c in bar.visible) or "空"
+                        seen = "这时卡栏上没有这张卡" if exp is None else f"它在右数第 {exp + 1} 张"
+                        warns.append(f"{where}：轴里写的是卡位 {s.slot + 1}，按记账{seen}（记账的卡栏，左→右：{vis}）；"
+                                     "实战照轴里写的卡位拖，不找卡")
                 elif bar.slot_of(s.card) is None:
                     if bar.on_field(s.card):
                         warns.append(f"{where}：按记账 {names.display(s.card)} 还在场上，没写撤退；当它被打倒回了卡栏（实战按截图找卡）")

@@ -28,7 +28,7 @@
 
 在仓库根，PowerShell：
 
-- 全部单元测试（2026-12-08 是 135 个，约 3 分钟；模拟时钟的测试对机器负载敏感，别和别的重任务一起跑）：
+- 全部单元测试（2026-12-08 是 142 个，约 3 分钟；模拟时钟的测试对机器负载敏感，别和别的重任务一起跑）：
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s tests`
 - 自检（不连游戏，应为 20/20）：
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m arkautoplay selftest`

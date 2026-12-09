@@ -93,6 +93,46 @@ class DryRun(unittest.TestCase):
         self.assertTrue(any("地图外" in e for e in errs))
         self.assertTrue(any("不能放近战位" in w for w in warns))
 
+    def test_written_slot_is_dragged_as_written(self):
+        """轴里写了“卡位N”：照写的拖，记账算的不一样只写日志；没写卡位的步照旧找卡。"""
+        rep, _, _, logs = run("卡栏: 伊内丝 可露希尔 望\n召唤: 指挥中心=可露希尔:1\n"
+                              "40 部署 伊内丝 D5 右 卡位1\n同帧 部署 可露希尔 D4 上\n同帧 部署 指挥中心 G3 卡位2\n")
+        self.assertEqual(rep["result"], "完成")
+        steps = rep["groups"][0]["steps"]
+        self.assertEqual([s["card_slot"] for s in steps], [0, 1, 1])                 # 报告里是右数第几张、从 0 数
+        self.assertEqual([s["card_how"] for s in steps], ["轴里写的卡位 1", "记账", "轴里写的卡位 2"])
+        self.assertGreater(steps[0]["card_at"][0], steps[1]["card_at"][0])           # 卡位 1 在最右，按下点比右数第 2 张靠右
+        self.assertEqual(steps[1]["card_at"], steps[2]["card_at"])
+        # 伊内丝按记账在右数第 3 张，轴里写的是卡位 1：照写的，日志说明；指挥中心写的和记账一样，不多话
+        self.assertEqual(sum("轴里写的是卡位" in s for s in logs), 1, logs)
+        self.assertTrue(any("轴里写的是卡位 1" in s and "记账算的是右数第 3 张" in s for s in logs), logs)
+
+    def test_written_slot_with_screenshot(self):
+        """有截图时：卡位在画面外就停（还没按卡）；在画面里就照写的，不看模板认成什么。"""
+        from arkautoplay.executor import StepError
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右 卡位30\n")
+        ck = FakeClock()
+        logs = []
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(), logs.append,
+                      size=(1920, 1080))
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        with self.assertRaises(StepError) as cm:
+            ex._written_slot(ax.steps[0], img)
+        self.assertIn("画面外", str(cm.exception))
+        ax.steps[0].slot = 1
+        slot, cw, how = ex._written_slot(ax.steps[0], img)
+        self.assertEqual((slot, how), (1, "轴里写的卡位 2"))
+        self.assertIsNotNone(cw)
+
+    def test_check_hints_when_slot_differs_from_bookkeeping(self):
+        ax = make_axis("卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位1\n50 部署 可露希尔 D4 上 卡位1\n")
+        errs, warns = check_axis(ax, load_stage(ax.level_id), Names.default())
+        self.assertEqual(errs, [])
+        hints = [w for w in warns if "轴里写的是卡位" in w]
+        self.assertEqual(len(hints), 1, warns)                                       # 第一步记账是右数第 2 张；第二步一致，不提示
+        self.assertIn("它在右数第 2 张", hints[0])
+        self.assertIn("伊内丝 可露希尔", hints[0])
+
 
 class DroppedKeys(NullInput):
     def __init__(self, ck):

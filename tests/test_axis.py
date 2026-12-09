@@ -235,5 +235,67 @@ class Files(unittest.TestCase):
         self.assertEqual(back.tokens, ax.tokens)
 
 
+class CardSlot(unittest.TestCase):
+    """部署步可以写“卡位N”（这一步暂停时这张卡在卡栏里从右数第几张，最右边是 1）。可不写。"""
+
+    def setUp(self):
+        self.names = Names.default()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def load(self, name, text):
+        p = self.d / name
+        p.write_text(text, encoding="utf-8")
+        return AX.load(p, self.names)
+
+    HEAD = "卡栏: 伊内丝 可露希尔 望\n召唤: 棋子=望:9\n"
+
+    def test_text_forms(self):
+        ax = self.load("a.txt", self.HEAD
+                       + "6 部署 伊内丝 4,3 右 卡位3\n"
+                       + "40 部署 可露希尔 D4 卡位:2 上\n"
+                       + "50 部署 望 slot=1 F7 下\n"
+                       + "60 部署 棋子 E5 卡位 1      # 注释里写 卡位9 不算\n"
+                       + "70 部署 棋子 E6 卡位：右数第2张\n"
+                       + "80 部署 棋子 E4\n"
+                       + "90 技能 4,3\n")
+        self.assertEqual([s.slot for s in ax.steps], [2, 1, 0, 0, 1, None, None])        # 存的是右数第几张、从 0 数
+        self.assertEqual([(s.col, s.row, s.direction) for s in ax.steps[:3]],
+                         [(4, 3, "right"), (3, 3, "up"), (6, 5, "down")])               # 卡位写在哪都不影响别的列
+        self.assertEqual(ax.steps[0].text(self.names), "部署 伊内丝 (4,3) 右 卡位3")
+        self.assertEqual(ax.steps[5].text(self.names), "部署 棋子 (3,4)")
+
+    def test_text_errors(self):
+        for body, word in (("6 部署 伊内丝 4,3 右 卡位0\n", "最右边那张是 1"),
+                           ("6 部署 伊内丝 4,3 右 卡位99\n", "最右边那张是 1"),
+                           ("6 部署 伊内丝 4,3 右 卡位2 卡位3\n", "写了两次"),
+                           ("6 部署 伊内丝 4,3 右 卡位\n", "看不懂"),
+                           ("6 部署 伊内丝 4,3 右\n9 技能 4,3 卡位1\n", "只有部署")):
+            with self.assertRaises(AX.AxisError) as cm:
+                self.load("b.txt", self.HEAD + body)
+            self.assertIn(word, str(cm.exception))
+
+    def test_table_column(self):
+        ax = self.load("c.csv", "卡栏,伊内丝 可露希尔\n时间,动作,干员,位置,朝向,卡位,备注\n"
+                                '6,部署,伊内丝,"4,3",右,2,\n9秒20帧,技能,,"4,3",,,开技能\n00:14:18,部署,可露希尔,D4,上,右数第1张,\n')
+        self.assertEqual([s.slot for s in ax.steps], [1, None, 0])
+        for row, word in (('9,技能,,"4,3",,1,\n', "只有部署"), ('9,部署,可露希尔,D4,上,最左,\n', "卡位看不懂")):
+            with self.assertRaises(AX.AxisError) as cm:
+                self.load("d.csv", "卡栏,伊内丝 可露希尔\n时间,动作,干员,位置,朝向,卡位,备注\n" + row)
+            self.assertIn(word, str(cm.exception))
+
+    def test_dump_roundtrip(self):
+        ax = self.load("a.txt", self.HEAD + "6 部署 伊内丝 4,3 右 卡位3\n40 部署 可露希尔 D4 上\n")
+        text = AX.dump_text(ax, self.names)
+        self.assertIn("卡位3", text)
+        back = self.load("e.txt", text)
+        self.assertEqual([s.slot for s in back.steps], [2, None])
+        plain = self.load("f.txt", self.HEAD + "6 部署 伊内丝 4,3 右\n")
+        self.assertNotIn("卡位", AX.dump_text(plain, self.names))                          # 没写卡位的轴，转出来和以前一样
+
+
 if __name__ == "__main__":
     unittest.main()

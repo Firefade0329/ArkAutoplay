@@ -704,7 +704,7 @@ class Executor:
             imgio.rect(out, b[0], b[1], b[2], b[3], (255, 0, 0), 3)
             imgio.text(out, b[0] + 4, b[1] + 4, f"#{slot + 1}", (255, 0, 0), 2)
             self._save(out, f"card_{st.line}")
-            self.log(f"  拖卡截图：{self._name(st.card)} 认在右数第 {slot + 1} 张（{how}），红框")
+            self.log(f"  拖卡截图：{self._name(st.card)} 拖右数第 {slot + 1} 张（{how}），红框")
         except Exception as e:  # noqa: BLE001
             self.log(f"  拖卡截图没存上：{e}")
 
@@ -767,6 +767,26 @@ class Executor:
             return exp, cw, "记账"
         cw = V.card_width(img, self._hud(img.shape[1], img.shape[0])) if img is not None else None
         return exp, cw, "记账"
+
+    def _written_slot(self, st, img):
+        """这一步在轴里写了“卡位N”：就拖卡栏右数第 N 张，不找卡。写卡位是给“自动找卡会错”的时候用的，所以模板、记账
+        和它不一致时只写日志、照样按写的拖；只有这一格在画面外才停。返回和 _find_card 一样的 (右数第几张, 卡宽, 说明)。"""
+        slot = st.slot
+        how = f"轴里写的卡位 {slot + 1}"
+        exp = self.bar.slot_of(st.card)
+        if exp is not None and exp != slot:
+            self.log(f"  卡 {self._name(st.card)}：轴里写的是卡位 {slot + 1}，记账算的是右数第 {exp + 1} 张；照轴里写的拖")
+        if img is None:
+            return slot, None, how
+        h, w = img.shape[:2]
+        hud = self._hud(w, h)
+        cw = self.cards.width(img, hud, max(self.bar.count, slot + 1))
+        if hud.w - (slot + 1) * cw < 0:
+            raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 在画面外（卡宽 {cw:.0f} 像素，画面宽 {hud.w}）：卡位是从右数第几张，最右边那张是 1")
+        other, sc = self.cards.best_at(img, hud, slot, cw)
+        if other is not None and other != st.card and sc >= self.s.card_threshold:
+            self.log(f"  卡 {self._name(st.card)}：轴里写的卡位 {slot + 1} 那一格，截图里像 {self._name(other)}（{sc:.2f}）；照轴里写的拖")
+        return slot, cw, how
 
     # —— 侧视 ——
     def _side(self, cid):
@@ -837,7 +857,10 @@ class Executor:
         w, h = self._wh()
         hud = self._hud(w, h)
         self.bar.at(self._cur)
-        slot, cw, how = self._find_card(st.card, img)
+        if st.slot is not None:                               # 轴里写了卡位：照写的拖，不找卡
+            slot, cw, how = self._written_slot(st, img)
+        else:
+            slot, cw, how = self._find_card(st.card, img)
         if self.s.save_shots and img is not None and slot is not None:
             self._save_card_pick(img, hud, slot, cw, st, how)
         if slot is None:
