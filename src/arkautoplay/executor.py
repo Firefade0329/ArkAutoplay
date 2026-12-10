@@ -119,12 +119,16 @@ def mark_swipe(img, b, e):
 @dataclass
 class Settings:
     ui_percent: float = 90          # 游戏设置里的界面缩放（PC 默认 90%）
-    lead: int = 6                   # 提前多少帧暂停（auto_lead 开着时是开头的值，之后自动调）
+    lead: int = 2                   # 提前多少帧暂停（auto_lead 开着时是开头的值，之后自动调）。真机两位队友 152 次暂停：
+    #                                 按下暂停后游戏又走 0 帧 34 次、1 帧 108 次、2 帧 9 次、3 帧 1 次，所以 2 帧够用；
+    #                                 提前得多只是多走几步，不会更准（2026-12-09 以前默认 6、下限 4、余量 2）
     auto_lead: bool = True          # 按实测的暂停延迟调提前量：最近 lead_window 次暂停比触发点多走的帧数取最大，加 lead_margin
-    lead_margin: int = 2
+    lead_margin: int = 1
     lead_window: int = 5
-    lead_min: int = 4
+    lead_min: int = 2
     lead_max: int = 30
+    near_frames: int = 6            # 下一组离现在不到这么多帧（或不到 提前量 + lead_margin）：不取消暂停，直接步进过去
+    simple: bool = False            # 简易模式（见 simple_mode）：照轴执行，不认卡、不比对、不截图核对；帧对不上只记日志
     paused_step_max: int = 20       # 游戏本来就停着、离目标不到这么多帧：直接步进过去（不等人取消暂停）
     frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
     start_group: int = 0            # 从第几组开始（从 0 数；命令行 --from 从 1 数）
@@ -138,9 +142,16 @@ class Settings:
     step_mode: str = "two_keys"     # two_keys：按下 ESC 取消暂停、隔 gap 按下暂停键再一起松开；same_key：同一个键按两下
     select_mode: str = "touch"      # 技能 / 撤退前怎么选中单位（暂停时直接点选不中，要一瞬间取消暂停—点单位—再暂停）：
     #                                 touch：触摸注入点暂停键左半、点单位、点暂停键右半（帧操小助手就这么做）；
-    #                                 mouse：ESC 按下 → 鼠标点单位 → 暂停键按下；click：暂停中直接用鼠标点
+    #                                 mouse：ESC 按下 → 鼠标点单位 → 暂停键按下；
+    #                                 click：暂停中直接用鼠标点——游戏目前不支持（暂停时点不中单位），面板里不再列，只留给命令行备用
     pause_touch_dx: float = 35.0    # touch 模式点暂停键时离中心左右各多少（参考单位；暂停键点击体宽 140，客户端数据）
-    step_gap_ms: float = 30.0       # 步进时“取消暂停→暂停”之间等多久（初值，会自动调）
+    step_gap_ms: float = 33.33      # 步进时“取消暂停→暂停”之间等多久（初值）。游戏一个逻辑帧是 33.33 毫秒（客户端固定步长
+    #                                 0.0333333 秒；真机长运行段量出每秒 30.03 帧），每跑满这么久走一帧、零头留到下一步：
+    #                                 间隔短了会空一步，长了会一步走两帧。以前初值 30、空一步加 3、走两帧减 3，调得太粗——
+    #                                 真机 174 组里间隔在 31–34 的 5% 超 1 帧，30 及以下 12%，35 以上 19%
+    step_gap_adjust_ms: float = 0.5  # 空一步加这么多、走了两帧减这么多（只在 step_gap_lo–step_gap_hi 之间调）
+    step_gap_lo: float = 30.0
+    step_gap_hi: float = 37.0
     min_gap_ms: float = 9.0         # 间隔下限：一个渲染帧（开跑前按游戏帧率改），太短两下会落进同一渲染帧
     key_hold_ms: int = 8            # same_key 模式每次按多久
     settle_ms: int = 700            # 按暂停键后最多等多久确认状态
@@ -182,11 +193,29 @@ class StepError(RuntimeError):
     pass
 
 
+SIMPLE_NOTE = ("简易模式：照轴执行。不认卡、不拿推算的卡栏比对、选中后不截图核对、提前量不自动调；"
+               "帧对不上、超过目标帧、按了继续没看到时钟在走，都只记日志、照做。"
+               "仍然会停的：急停、游戏窗口不在前台、时钟读不到（或从印章条退回费用条）、暂停键不起作用。")
+
+
+def simple_mode(s):
+    """简易模式（用户 2026-12-09 要的“完全听话”的内置简化版）：把 Settings 改成照轴执行的那一套。
+    每个部署步必须写卡位（cli.check_axis(simple=True) 开跑前查，_deploy 里再兜一次）；Executor 里按 s.simple 走的分支：
+    不学卡栏模板只量卡宽、_written_slot 不比对、_gate 帧对不上只记日志、_resume 没看到时钟在走不停。"""
+    s.simple = True
+    s.auto_lead = False              # 提前量就用填的那个数
+    s.menu_check = "off"             # 选中单位后不截图核对
+    s.max_late = -1                  # 超过目标帧多少都照做
+    return s
+
+
 class Executor:
     def __init__(self, axis, stage, clock, inp, grab=None, settings=None, names=None, log=print, status=None,
                  stop_event=None, side_pose=None, size=None, shots_dir=None, report_path=None, info=None):
         self.axis, self.stage, self.clock, self.inp, self.grab = axis, stage, clock, inp, grab
         self.s = settings or Settings()
+        if self.s.simple:
+            simple_mode(self.s)
         self.names = names
         self.log = log
         self.status_cb = status
@@ -202,6 +231,7 @@ class Executor:
         self.learned = False
         self.occupied = set()
         self.gap = max(self.s.step_gap_ms, self.s.min_gap_ms)
+        self._empty_run = 0                                 # 连着空了几步（步进间隔怎么调看它）
         self.last_steps = 0
         self.watch = isinstance(inp, NullInput) and inp.fake is None
         self.report = []
@@ -443,8 +473,12 @@ class Executor:
         occl_ok = (r.source == "orange_frozen" and r.frame == paused_at
                    and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
         if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
-            raise Abort(f"{what}前游戏不在暂停（时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，"
-                        f"原来停在第 {paused_at} 帧），不发输入，停下")
+            seen = f"时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，原来停在第 {paused_at} 帧"
+            if not self.s.simple:
+                raise Abort(f"{what}前游戏不在暂停（{seen}），不发输入，停下")
+            self.log(f"  简易模式：{what}前{seen}；只记一笔，照做")
+            if paused_at == self._cur:                        # 之后按时钟现在读到的帧算
+                self._cur = r.frame
         return r
 
     def _pause_if_running(self):
@@ -492,14 +526,23 @@ class Executor:
     def _resume(self):
         """按暂停键继续，并看到时钟在走。按之前核对游戏还停在原来那帧（已经在跑就不按，免得反而暂停）。
         之后这段运行的帧速只记进日志（info.run_segments），不据此停或按键。"""
-        self._gate("继续", paused_at=self._cur)
+        r = self._gate("继续", paused_at=self._cur)
+        if self.s.simple and r.paused is False and r.source == "orange_seal":
+            self.log(f"  简易模式：要按{self._pk()}继续时游戏已经在跑，不按（按了反而会暂停）")
+            self._seg = (r.frame, r.t, r.source)
+            return
         self.inp.key(self.s.pause_key)
         self._occl_still_at = None
         f, st = self._settle(time.perf_counter())
+        why = None
         if st == "running" and self._occluded_only():
-            raise Abort(f"按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：判断不了游戏有没有跑起来，停下")
-        if st != "running":
-            raise Abort(f"按了{self._pk()}继续，时钟没在走（{st}，第 {f} 帧）：游戏可能还停着，停下")
+            why = f"按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：判断不了游戏有没有跑起来"
+        elif st != "running":
+            why = f"按了{self._pk()}继续，时钟没在走（{st}，第 {f} 帧）：游戏可能还停着"
+        if why and not self.s.simple:
+            raise Abort(why + "，停下")
+        if why:                                               # 简易模式：不停，接着等下一组的帧；游戏真停着时等待那里每 10 秒会说一句
+            self.log(f"  简易模式：{why}；不停，接着等下一组（游戏要是真停着，手动按一下{self._pk()}）")
         r = self._read()
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
@@ -655,7 +698,11 @@ class Executor:
                 raise Abort(f"步进 {self.s.max_steps} 次还没到第 {target} 帧（停在 {cur}）：暂停键可能没起作用")
             self.state = "步进"
             self._status(frame=cur, target=target)
-            self._gate("步进", paused_at=cur)
+            r = self._gate("步进", paused_at=cur)
+            if self.s.simple and r.frame is not None and r.frame != cur:   # 简易模式放行了对不上的帧：从时钟现在读到的帧接着走
+                cur = r.frame
+                if cur >= target:
+                    break
             self._tap_step()
             nxt, st = self._settle(time.perf_counter())
             if st == "running" and self._occluded_only():
@@ -670,10 +717,18 @@ class Executor:
             elif st != "paused":
                 raise Abort(f"步进后时钟判断不了状态（第 {nxt} 帧）：时钟读不到或一直在变，停下")
             adv = nxt - cur
-            if adv <= 0:
-                self.gap = min(self.gap + 3, 100)
-            elif adv > 1:
-                self.gap = max(self.gap - 3, self.s.min_gap_ms)
+            adj, hi = self.s.step_gap_adjust_ms, self.s.step_gap_hi
+            lo = max(self.s.step_gap_lo, self.s.min_gap_ms)
+            if adv <= 0:                                     # 空了一步：间隔略短，加一点点（见 Settings.step_gap_ms）
+                self._empty_run += 1
+                if self._empty_run >= 4:                     # 连着空 4 步：不是差一点的事（游戏卡了、渲染帧很长），照老办法大步加
+                    self.gap = min(self.gap + 3, 100)
+                elif self.gap < hi:
+                    self.gap = min(self.gap + adj, hi)
+            else:
+                self._empty_run = 0
+                if adv > 1:                                  # 一步走了两帧：间隔略长，减一点点；之前被大步加过的就大步减回来
+                    self.gap = max(self.gap - (adj if self.gap <= hi else 3.0), min(lo, self.gap))   # 本来就比下限小的不往上拉
             cur = nxt
         self.last_steps = n
         return cur
@@ -685,12 +740,15 @@ class Executor:
             return
         h, w = img.shape[:2]
         hud = self._hud(w, h)
-        names = list(self.bar.visible)
+        names = [] if self.s.simple else list(self.bar.visible)   # 简易模式只量卡宽，不学模板
         cw = self.cards.learn(img, hud, names)
         lo, hi = hud.card_width_bounds_px()
         if not lo - 2 <= cw <= hi + 2:
             raise StepError(f"量出的卡宽 {cw:.1f} 像素不在 {lo:.0f}–{hi:.0f} 之间：截到的可能不是战斗画面，或者界面缩放填错了")
         self.learned = True
+        if self.s.simple:
+            self.log(f"量了卡宽：{cw:.1f} 像素（简易模式：照轴里写的卡位拖，不认卡）")
+            return
         dup = []
         ids = list(self.cards.templates)
         for i in range(len(ids)):
@@ -783,16 +841,19 @@ class Executor:
         和它不一致时只写日志、照样按写的拖；只有这一格在画面外才停。返回和 _find_card 一样的 (右数第几张, 卡宽, 说明)。"""
         slot = st.slot
         how = f"轴里写的卡位 {slot + 1}"
-        exp = self.bar.slot_of(st.card)
+        simple = self.s.simple                                # 简易模式：不拿记账、模板和它比，连提示都不出
+        exp = None if simple else self.bar.slot_of(st.card)
         if exp is not None and exp != slot:
             self.log(f"  卡 {self._name(st.card)}：轴里写的是卡位 {slot + 1}，记账算的是右数第 {exp + 1} 张；照轴里写的拖")
         if img is None:
             return slot, None, how
         h, w = img.shape[:2]
         hud = self._hud(w, h)
-        cw = self.cards.width(img, hud, max(self.bar.count, slot + 1))
+        cw = self.cards.width(img, hud, None if simple else max(self.bar.count, slot + 1))
         if hud.w - (slot + 1) * cw < 0:
             raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 在画面外（卡宽 {cw:.0f} 像素，画面宽 {hud.w}）：卡位是从右数第几张，最右边那张是 1")
+        if simple:
+            return slot, cw, how
         other, sc = self.cards.best_at(img, hud, slot, cw)
         if other is not None and other != st.card and sc >= self.s.card_threshold:
             self.log(f"  卡 {self._name(st.card)}：轴里写的卡位 {slot + 1} 那一格，截图里像 {self._name(other)}（{sc:.2f}）；照轴里写的拖")
@@ -867,6 +928,8 @@ class Executor:
         w, h = self._wh()
         hud = self._hud(w, h)
         self.bar.at(self._cur)
+        if self.s.simple and st.slot is None:
+            raise StepError(f"简易模式要每个部署步都写卡位，第 {st.line} 行（{self._step_text(st)}）没写")
         if st.slot is not None:                               # 轴里写了卡位：照写的拖，不找卡
             slot, cw, how = self._written_slot(st, img)
         else:
@@ -1111,6 +1174,12 @@ class Executor:
         self.t_start = time.time()
         result = "完成"
         evidence = {}
+        if self.s.simple:
+            self.info["simple"] = True
+            self.log(SIMPLE_NOTE)
+        if self.s.select_mode == "click" and not self.watch:
+            self.log("注意：选中方式是“暂停中直接点”（click）。游戏目前不支持：暂停时点不中单位，技能和撤退会按不出来。"
+                     "换成触摸注入（默认）或键盘+鼠标（--select mouse）")
         try:
             cur = self._wait_battle()
             start = self._choose_start(cur)
@@ -1166,14 +1235,15 @@ class Executor:
                 if not self.learned and any(s.op == "deploy" for s in steps):
                     self._learn_cards()
                 self.log(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
-                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self.gap:.0f} 毫秒）")
+                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self.gap:.1f} 毫秒）")
                 self._cur, self._target = cur, target
                 for st in steps:
                     self._do(st)
                 cur = self._cur                               # 选中单位时可能走了帧
                 self._save_report()
-                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= self.lead + self.s.lead_margin:
-                    continue                                  # 下一组很近（提前量再加 margin 以内）：不取消暂停，直接步进过去
+                near = max(self.lead + self.s.lead_margin, self.s.near_frames)
+                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= near:
+                    continue                                  # 下一组很近（near_frames 或 提前量 + margin 以内）：不取消暂停，直接步进过去
                 self._resume()
                 paused = False
             self.state = "完成"

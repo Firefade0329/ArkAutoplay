@@ -57,16 +57,18 @@ def load_side_pose(w, h, log=print, level_id=None):
 
 
 # —— 检查 ——
-def check_axis(ax, stage, names, trace=None):
+def check_axis(ax, stage, names, trace=None, simple=False):
     """返回 (问题列表, 提示列表)。问题 = 实战一定会出错；提示 = 可能写错了。
-    trace 给一个字典时，往里记每个部署步（行号）之前程序推算的卡栏：(这张卡右数第几张（从 0 数）或 None, [卡栏从左到右的卡 id])。"""
+    trace 给一个字典时，往里记每个部署步（行号）之前程序推算的卡栏：(这张卡右数第几张（从 0 数）或 None, [卡栏从左到右的卡 id])。
+    simple（简易模式）：只查轴本身能不能照着做——每个部署步写没写卡位、格子在不在地图里、该写的朝向写没写；
+    “卡栏:”“召唤:”可以不写，推算的卡栏一概不比、不提示。"""
     errs, warns = [], []
     known = set(ax.bar) | set(ax.tokens)
-    if not ax.bar:
+    if not ax.bar and not simple:
         errs.append("没写“卡栏:”（开局卡栏从左到右），实战找卡要用它")
     from arkautoplay.bar import SPAWNED_BY_SKILL, BarTracker, is_dig_card
     bar = BarTracker(ax.bar, ax.tokens, ax.steps, support=ax.support)
-    if ax.support:                                               # 助战：排在自己的干员后面、关卡卡前面（客户端开局排序，见 bar.py）
+    if ax.support and not simple:                                # 助战：排在自己的干员后面、关卡卡前面（客户端开局排序，见 bar.py）
         ops = [c for c in ax.bar if c not in ax.tokens and not bar.is_level(c)]
         if ax.support not in ax.bar:
             errs.append(f"“助战:”写的 {names.display(ax.support)} 不在“卡栏:”里")
@@ -96,7 +98,10 @@ def check_axis(ax, stage, names, trace=None):
             if s.op == "deploy" and trace is not None:
                 trace[s.line] = (bar.slot_of(s.card), list(bar.visible))
             if s.op == "deploy":
-                if s.card not in known:
+                if simple:
+                    if s.slot is None:
+                        errs.append(f"{where}：简易模式要每个部署步都写卡位（卡位N：暂停时这张卡在卡栏里从右数第几张，最右边是 1），这一步没写")
+                elif s.card not in known:
                     errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
                 elif s.slot is not None:                         # 写了卡位：实战照它拖，这里只说记账算的和它一不一样
                     exp = bar.slot_of(s.card)
@@ -122,6 +127,8 @@ def check_axis(ax, stage, names, trace=None):
                     kind = {"MELEE": "近战位", "RANGED": "远程位", "ALL": "任何单位（不是可部署格）"}[pos]
                     warns.append(f"{where}：({s.col},{s.row}) 按关卡数据不能放{kind}，看看格子是不是写反了")
                 bar.deploy(s.card, (s.col, s.row), line=s.line, frame=s.frame)
+            elif simple:
+                pass                                             # 简易模式：撤退 / 技能不拿记账核对
             elif s.op == "retreat":
                 if (s.col, s.row) not in bar.on_tile and s.card not in SPAWNED_BY_SKILL:
                     warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位；如果是游戏自己生成的召唤物"
@@ -148,8 +155,11 @@ def cmd_check(a):
     ax = _load_axis(a.axis, names)
     stage = load_stage(ax.level_id)
     trace = {}
-    errs, warns = check_axis(ax, stage, names, trace)
+    simple = bool(getattr(a, "simple", False))
+    errs, warns = check_axis(ax, stage, names, trace, simple=simple)
     print(f"轴 {a.axis}：关卡 {ax.level_id}，{len(ax.steps)} 步 / {len(ax.groups())} 组，偏移 {ax.offset}")
+    if simple:
+        print("按简易模式查：每个部署步都要写卡位；不比对推算的卡栏")
     print("卡栏（左→右）：" + " ".join(names.display(c) for c in ax.bar))
     if ax.support:
         print("助战：" + names.display(ax.support))
@@ -432,7 +442,8 @@ def cmd_clock(a):
 NATIVE_SIZES = ((1920, 1080), (2560, 1440))
 SELECT_CHOICES = ("touch", "mouse", "click")
 SELECT_HELP = ("技能 / 撤退前怎么选中单位：touch = 触摸注入，点暂停键—点单位—点暂停键一瞬间做完（默认，帧操小助手的做法）；"
-               "mouse = 同样的意思用 ESC + 鼠标 + 暂停键；click = 暂停中直接用鼠标点")
+               "mouse = 同样的意思用 ESC + 鼠标 + 暂停键；click = 暂停中直接用鼠标点——游戏目前不支持（暂停时点不中单位），"
+               "选了技能和撤退会按不出来，只留着备用")
 
 
 STOP_KEY_DEFAULT = "p"
@@ -596,7 +607,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     names = Names.default()
     ax = _load_axis(axis_path, names)
     stage = load_stage(ax.level_id)
-    errs, warns = check_axis(ax, stage, names)
+    errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
     for w in warns:
         log("提示：" + w)
     if errs:
@@ -671,6 +682,9 @@ def settings_from(a):
         s.auto_lead = False
     if a.no_auto_side:
         s.auto_side = False
+    if getattr(a, "simple", False):
+        from arkautoplay.executor import simple_mode
+        simple_mode(s)
     return s
 
 
@@ -954,6 +968,7 @@ def main(argv=None):
     p = sub.add_parser("check", help="检查轴文件")
     p.add_argument("axis")
     p.add_argument("--list", action="store_true", help="列出每一步；部署步下面多一行程序推算的卡栏和这张卡右数第几张")
+    p.add_argument("--simple", action="store_true", help="按简易模式的规矩查：每个部署步都要写卡位；不比对推算的卡栏，“卡栏:”“召唤:”可以不写")
     p = sub.add_parser("grid-guess", help="格子写法拿不准时，试各种写法，看哪种最说得通")
     p.add_argument("axis")
     p.add_argument("--top", type=int, default=6)
@@ -998,8 +1013,11 @@ def main(argv=None):
     p.add_argument("--dry", action="store_true", help="离线演练：模拟时钟，不连游戏")
     p.add_argument("--speed", type=float, default=10.0, help="离线演练时模拟时钟的倍速")
     p.add_argument("--ui", type=float, default=90)
-    p.add_argument("--lead", type=int, default=6, help="提前几帧暂停（开头的值；之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
+    p.add_argument("--lead", type=int, default=2, help="提前几帧暂停（默认 2；开头的值，之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
     p.add_argument("--fixed-lead", action="store_true", help="提前量固定用 --lead，不自动调")
+    p.add_argument("--simple", action="store_true",
+                   help="简易模式：照轴执行。每个部署步都要写卡位；不认卡、不比对推算的卡栏、选中后不截图核对、提前量不自动调；"
+                        "帧对不上、超过目标帧只记日志照做。急停、窗口不在前台、时钟读不到仍会停")
     p.add_argument("--fast-drag", action="store_true", help="快速拖卡：按住卡后光标直接跳到目标格，停 0.22 秒就松手（没在真机上验证）")
     p.add_argument("--offset", type=int, default=0, help="时钟帧 = 轴帧 + 轴文件偏移 + 这个数")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))

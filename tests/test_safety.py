@@ -318,6 +318,90 @@ class Gate(unittest.TestCase):
         self.assertFalse(any(e[1] == "touch" for e in fw.sent))
 
 
+class SimpleModeGate(unittest.TestCase):
+    """简易模式（用户 2026-12-09）：帧对不上、按了继续没看到时钟在走，只记日志照做；硬条件照旧会停。"""
+
+    def simple_ex(self, clock):
+        from arkautoplay.executor import simple_mode
+        ex, fw = Gate.ex_with(self, clock)
+        simple_mode(ex.s)
+        logs = []
+        ex.log = logs.append
+        return ex, fw, logs
+
+    def test_frame_mismatch_is_logged_not_fatal(self):
+        """真机两次误停都在这一条上（时钟多数 1 帧）：普通模式停，简易模式记一笔照做，之后按时钟现在的帧算。"""
+        reading = Reading(9, True, True, "orange_seal", time.perf_counter())
+        ex, _ = Gate.ex_with(self, StubClock(reading))
+        with self.assertRaises(inputs.Abort):
+            ex._gate("继续", paused_at=8)
+        ex, fw, logs = self.simple_ex(StubClock(reading))
+        ex._cur = 8
+        self.assertEqual(ex._gate("继续", paused_at=8).frame, 9)
+        self.assertEqual(ex._cur, 9)
+        self.assertTrue(any("简易模式" in ln and "第 9 帧" in ln and "第 8 帧" in ln for ln in logs), logs)
+        self.assertEqual(fw.sent, [])
+
+    def test_hard_stops_remain(self):
+        ex, _, _ = self.simple_ex(StubClock(Reading(None, None, False, "idle", time.perf_counter())))
+        with self.assertRaises(inputs.Abort):                              # 时钟读不到
+            ex._gate("继续", paused_at=8)
+        ex, _, _ = self.simple_ex(StubClock(Reading(100, True, True, "costbar_fallback", time.perf_counter())))
+        ex._src0 = "orange_seal"
+        with self.assertRaises(inputs.Abort):                              # 从印章条退回了费用条
+            ex._gate("测试")
+        ex, fw, _ = self.simple_ex(StubClock(Reading(100, True, True, "orange_seal", time.perf_counter())))
+        fw.fg = 999
+        with self.assertRaises(inputs.Abort):                              # 游戏窗口不在前台
+            ex.inp.key("space")
+        ex, fw, _ = self.simple_ex(StubClock(Reading(100, True, True, "orange_seal", time.perf_counter())))
+        ex.inp.stop_event.set()
+        with self.assertRaises(inputs.Abort):                              # 急停
+            ex.inp.key("space")
+        self.assertEqual(fw.sent, [])
+
+    def test_resume_when_already_running_does_not_press(self):
+        ex, fw, logs = self.simple_ex(StubClock(Reading(100, False, True, "orange_seal", time.perf_counter())))
+        ex._cur = 100
+        ex._resume()
+        self.assertEqual(fw.sent, [])                                      # 按了反而会暂停，所以不按
+        self.assertTrue(any("已经在跑" in ln for ln in logs), logs)
+
+    def test_resume_not_confirmed_keeps_going(self):
+        """按了继续，时钟一直读成停着：普通模式停下，简易模式记一笔、接着等下一组。"""
+        ex, fw = Gate.ex_with(self, LiveStub(100, True, "orange_seal"))
+        ex._cur = 100
+        with self.assertRaises(inputs.Abort):
+            ex._resume()
+        ex, fw, logs = self.simple_ex(LiveStub(100, True, "orange_seal"))
+        ex._cur = 100
+        ex._resume()
+        self.assertIn((GAME, "key", "space"), fw.sent)
+        self.assertTrue(any("简易模式" in ln and "不停" in ln for ln in logs), logs)
+
+    def test_whole_run_with_slots_and_no_bar_line(self):
+        rep, fw, _ck, logs = live_run(text="30 部署 伊内丝 4,3 右 卡位7\n60 技能 4,3\n", simple=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any(ln.startswith("简易模式：照轴执行") for ln in logs), logs)
+
+
+class ClickSelect(unittest.TestCase):
+    """“暂停中直接点”（click）：游戏目前不支持（用户 2026-12-09）。面板不再列；命令行留着，选了开跑时提醒。"""
+
+    def test_panel_no_longer_offers_it(self):
+        from arkautoplay import panel
+        self.assertEqual([k for k, _ in panel.SELECT_MODES], ["touch", "mouse"])
+
+    def test_cli_keeps_it_and_the_run_warns(self):
+        from arkautoplay import cli
+        self.assertIn("click", cli.SELECT_CHOICES)
+        self.assertIn("游戏目前不支持", cli.SELECT_HELP)
+        _rep, _fw, _ck, logs = live_run(select_mode="click")
+        self.assertTrue(any("暂停中直接点" in ln and "游戏目前不支持" in ln for ln in logs), logs)
+        _rep, _fw, _ck, logs = live_run()
+        self.assertFalse(any("暂停中直接点" in ln for ln in logs), logs)
+
+
 class LiveStub:
     """每次读都给新时间戳的固定读数；frames=True 时帧每读一次加 1（真的在跑）。"""
 

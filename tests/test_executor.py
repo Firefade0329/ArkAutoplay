@@ -134,6 +134,116 @@ class DryRun(unittest.TestCase):
         self.assertIn("伊内丝 可露希尔", hints[0])
 
 
+class SimpleMode(unittest.TestCase):
+    """简易模式（用户 2026-12-09 要的“完全听话”的内置简化版）：照轴执行，每个部署步写卡位；不认卡、不比对。"""
+    AX = "40 部署 伊内丝 D5 右 卡位1\n同帧 部署 可露希尔 D4 上 卡位3\n200 技能 D5\n"      # 没有“卡栏:”“召唤:”
+
+    def test_runs_an_axis_with_no_bar_line_and_never_compares(self):
+        rep, inp, _, logs = run(self.AX, simple=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        steps = rep["groups"][0]["steps"]
+        self.assertEqual([s["card_slot"] for s in steps], [0, 2])
+        self.assertEqual([s["card_how"] for s in steps], ["轴里写的卡位 1", "轴里写的卡位 3"])
+        self.assertTrue(rep["info"].get("simple"))
+        self.assertTrue(any(ln.startswith("简易模式：照轴执行") for ln in logs), logs)
+        self.assertFalse(any("记账" in ln or "帧（最近" in ln for ln in logs), logs)      # 不比对、不自动调提前量
+        self.assertEqual(inp.records.count(("key", "e")), 1)
+        s = rep["settings"]
+        self.assertEqual((s["auto_lead"], s["menu_check"], s["max_late"]), (False, "off", -1))
+
+    def test_same_axis_is_refused_by_the_normal_check_but_passes_the_simple_one(self):
+        ax = make_axis(self.AX)
+        stage = load_stage(ax.level_id)
+        errs, _ = check_axis(ax, stage, Names.default())
+        self.assertTrue(any("卡栏" in e for e in errs), errs)                             # 普通模式：没写卡栏不行
+        errs, warns = check_axis(ax, stage, Names.default(), simple=True)
+        self.assertEqual(errs, [])
+        self.assertFalse([w for w in warns if "记账" in w], warns)
+
+    def test_every_deploy_needs_a_slot(self):
+        ax = make_axis("卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位2\n60 部署 可露希尔 D4 上\n")
+        errs, _ = check_axis(ax, load_stage(ax.level_id), Names.default(), simple=True)
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("简易模式要每个部署步都写卡位", errs[0])
+        self.assertIn("可露希尔", errs[0])
+        rep, inp, _, _ = run("卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位2\n60 部署 可露希尔 D4 上\n", simple=True)
+        self.assertIn("简易模式要每个部署步都写卡位", rep["result"])                      # 绕过检查直接跑：到那一步停，不去猜
+        self.assertEqual(sum(r[0] == "down" for r in inp.records), 2)                    # 只拖了第一张（按卡、划朝向各按下一次）
+
+    def test_slot_is_not_compared_with_bookkeeping_or_templates(self):
+        text = "卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位1\n"                      # 记账算的是右数第 2 张
+        _, _, _, logs = run(text)
+        self.assertTrue(any("轴里写的是卡位 1" in s for s in logs), logs)                 # 普通模式：照写的拖，但会说一句
+        _, _, _, logs = run(text, simple=True)
+        self.assertFalse(any("轴里写的是卡位" in s for s in logs), logs)                  # 简易模式：一句都不说
+        ax = make_axis(text)
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST, simple=True), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        from unittest import mock
+        with mock.patch.object(ex.cards, "best_at", side_effect=AssertionError("简易模式不该拿模板比")):
+            slot, cw, how = ex._written_slot(ax.steps[0], img)
+        self.assertEqual((slot, how), (0, "轴里写的卡位 1"))
+        self.assertIsNotNone(cw)
+
+
+class StepGap(unittest.TestCase):
+    """步进间隔（用户 2026-12-09：一帧是 33.33 毫秒，不是 33）。初值 33.33；空一步、走两帧都只微调 0.5 毫秒。"""
+
+    def stepper(self, frames, **kw):
+        """_step_to 用假的“按一下”和假的读数跑：frames = 每走一步以后时钟读到的帧。"""
+        from unittest import mock
+        ax = make_axis("卡栏: 伊内丝\n900 部署 伊内丝 D5 右\n")
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**kw), Names.default(), lambda *_: None,
+                      size=(1920, 1080))
+        it = iter(frames)
+        gaps = []
+
+        def settle(_t, **_k):
+            gaps.append(round(ex.gap, 2))                      # 这一步用的间隔
+            return next(it), "paused"
+        with mock.patch.object(ex, "_gate", lambda what, paused_at=None: ck.latest()), \
+                mock.patch.object(ex, "_tap_step", lambda: None), mock.patch.object(ex, "_settle", settle):
+            end = ex._step_to(frames[-1], 100)
+        return ex, end, gaps
+
+    def test_starts_at_one_logic_frame_and_adjusts_gently(self):
+        # 100 →(空) 100 → 101 →(两帧) 103 →(空×4) 103 →(两帧) 105
+        ex, end, gaps = self.stepper([100, 101, 103, 103, 103, 103, 103, 105])
+        self.assertEqual(end, 105)
+        self.assertEqual(gaps, [33.33, 33.83, 33.83, 33.33, 33.83, 34.33, 34.83, 37.83])
+        self.assertAlmostEqual(ex.gap, 34.83, places=2)                                # 大步加过的，走两帧时大步减回来
+
+    def test_gentle_adjust_stays_between_the_limits(self):
+        ex, _, gaps = self.stepper([100] * 3 + [101] + [100 + k for k in range(3, 40, 2)], step_gap_ms=36.5)
+        self.assertLessEqual(max(gaps[:5]), 37.0)                                      # 往上最多微调到 37
+        self.assertGreaterEqual(min(gaps), 30.0)                                       # 往下最多微调到 30
+        self.assertAlmostEqual(ex.gap, 30.0, places=2)
+
+    def test_a_gap_already_below_the_floor_is_left_alone(self):
+        ex, _, gaps = self.stepper([102, 104], step_gap_ms=0)                           # 测试用的极短间隔：走两帧不往上拉
+        self.assertEqual(set(gaps), {9.0})
+        self.assertEqual(ex.gap, 9.0)
+
+
+class NearGroups(unittest.TestCase):
+    """提前量降到 2 以后，“下一组很近就不取消暂停、直接步进过去”的界限单独管（near_frames，默认 6）。"""
+
+    def test_next_group_within_six_frames_is_stepped_to(self):
+        rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n46 技能 D5\n", lead=2)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        g = rep["groups"]
+        self.assertNotIn("paused_at", g[1])                                            # 没有取消暂停再暂停
+        self.assertEqual(g[1]["at"] - g[0]["at"], g[1]["steps_taken"])
+
+    def test_farther_group_resumes_and_pauses_again(self):
+        rep, _, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n80 技能 D5\n", lead=2, max_late=-1)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn("paused_at", rep["groups"][1])
+
+
 class DroppedKeys(NullInput):
     def __init__(self, ck):
         super().__init__(ck, drop_keys=True)
@@ -192,17 +302,18 @@ class AutoLead(unittest.TestCase):
 
     def test_default_is_small_and_auto(self):
         s = Settings()
-        self.assertEqual(s.lead, 6)
+        self.assertEqual((s.lead, s.lead_min, s.lead_margin), (2, 2, 1))   # 2026-12-09：默认 2 帧（真机 152 次暂停里 151 次够用）
         self.assertTrue(s.auto_lead)
+        self.assertEqual(s.step_gap_ms, 33.33)                             # 步进间隔初值 = 一个逻辑帧
 
     def test_grows_after_late_pause(self):
-        # 暂停多走 10 帧：第一组按 6 帧提前量会超；量到延迟后提前量变成 延迟 + 2，后面两组不再超
+        # 暂停多走 10 帧：第一组按 6 帧提前量会超；量到延迟后提前量变成 延迟 + 1，后面两组不再超
         rep, _, _, logs = run(self.AX, clock=LatePauseClock(speed=6.0), max_late=-1, lead=6, auto_lead=True)
         self.assertEqual(rep["result"], "完成", rep["result"])
         g = rep["groups"]
         self.assertEqual(g[0]["lead"], 6)
         self.assertGreater(g[0]["at"], 40)
-        self.assertGreaterEqual(g[1]["lead"], 12)
+        self.assertGreaterEqual(g[1]["lead"], 11)
         self.assertEqual([g[1]["at"], g[2]["at"]], [200, 300])
         self.assertTrue(any("提前量 6 →" in s for s in logs), logs)
 

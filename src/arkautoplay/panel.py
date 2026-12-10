@@ -21,7 +21,9 @@ from arkautoplay import axis as AX
 from arkautoplay.paths import DATA, work_dir
 
 MODES = (("watch", "跟看（不发输入）"), ("live", "实战（发键鼠）"), ("dry", "离线演练（不连游戏）"))
-SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"), ("click", "暂停中直接点"))
+# “暂停中直接点”（click）不再列：游戏目前不支持，暂停时点不中单位（用户 2026-12-09）。以前选过它的配置会回到默认的触摸注入；
+# 哪天游戏支持了，命令行的 --select click 还留着。
+SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"))
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
@@ -56,7 +58,8 @@ class Panel:
         self.v_mode = tk.StringVar(value="watch")
         self.v_ui = tk.StringVar(value=str(cfg.get("ui", 90)))
         self.v_offset = tk.StringVar(value=str(cfg.get("offset", 0)))
-        self.v_lead = tk.StringVar(value=str(cfg.get("lead_start", 6)))   # 旧版存的 "lead"（默认 20）不再读
+        self.v_lead = tk.StringVar(value=str(cfg.get("lead_start", 2)))   # 旧版存的 "lead"（默认 20）不再读
+        self.v_simple = tk.BooleanVar(value=cfg.get("simple", False))
         self.v_auto_lead = tk.BooleanVar(value=cfg.get("auto_lead", True))
         self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
         self.v_shots = tk.BooleanVar(value=cfg.get("save_shots", False))
@@ -112,6 +115,7 @@ class Panel:
         cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
         cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
         cb.bind("<Return>", lambda _e: self.apply_stop_key())
+        ttk.Checkbutton(r, text="简易模式（照轴执行，每步要写卡位）", variable=self.v_simple).pack(side="left", padx=(10, 0))
 
         r = ttk.Frame(f)
         r.grid(row=10, column=0, columnspan=4, sticky="w", pady=2)
@@ -151,8 +155,8 @@ class Panel:
 
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
-             "lead_start": self._num(self.v_lead, 6), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
-             "save_shots": bool(self.v_shots.get()), "fast_drag": bool(self.v_fast.get()),
+             "lead_start": self._num(self.v_lead, 2), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
+             "save_shots": bool(self.v_shots.get()), "fast_drag": bool(self.v_fast.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode()}
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -323,7 +327,7 @@ class Panel:
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
             return None
-        errs, warns = check_axis(ax, stage, names)
+        errs, warns = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
         self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
         for w in warns[:20]:
             self.log("提示：" + w)
@@ -366,13 +370,16 @@ class Panel:
                 return
         from arkautoplay.cli import build_run
         from arkautoplay.executor import Settings
-        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 6), frame_offset=self._num(self.v_offset, 0),
+        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 2), frame_offset=self._num(self.v_offset, 0),
                      auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
                      save_shots=bool(self.v_shots.get()), fast_drag=bool(self.v_fast.get()),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
                      stop_key=self.stop_key, server=self._server(),
                      menu_check=self._menu_mode())
+        if self.v_simple.get():                               # 简易模式：提前量不自动调、不截图核对、超帧照做（executor.simple_mode）
+            from arkautoplay.executor import simple_mode
+            simple_mode(s)
         self._save_cfg()
         self.stop_event.clear()
         logs = work_dir("logs")
