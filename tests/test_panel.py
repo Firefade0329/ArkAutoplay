@@ -68,6 +68,70 @@ class PanelDry(unittest.TestCase):
             self.assertEqual(json.loads((Path(d) / "panel.json").read_text(encoding="utf-8"))["stop_key"], "k")
             p.close()
 
+    def test_pack_logs_button(self):
+        """面板的“打包日志”（用户 2026-12-09：不敲命令也能把日志发回来）：跑一次离线演练，点按钮，得到一个 zip，
+        里面有这次的日志、轴和说明；点取消不打包；还没跑过时只说一句。不弹真的对话框、不开资源管理器。"""
+        import tempfile
+        import zipfile
+        from tkinter import simpledialog
+        from unittest import mock
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"没有图形界面：{e}")
+        root.withdraw()
+        from arkautoplay import panel as P
+        from arkautoplay import winapi
+        from arkautoplay.paths import DATA
+
+        def work(d):
+            def f(*sub):
+                p = Path(d).joinpath(*sub)
+                p.mkdir(parents=True, exist_ok=True)
+                return p
+            return f
+        revealed = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", work(d)), \
+                mock.patch.object(P.Panel, "connect", lambda self: None), \
+                mock.patch.object(P.Panel, "_reveal", staticmethod(revealed.append)), \
+                mock.patch.object(winapi, "cursor_in_corner", lambda px=5: False), \
+                mock.patch.object(winapi, "key_pressed", lambda k: False):
+            p = P.Panel(root)
+
+            def shown():                                                           # 日志是排队显示的：让界面转几圈再读
+                for _ in range(10):
+                    root.update()
+                    time.sleep(0.02)
+                return p.logbox.get("1.0", "end")
+            with mock.patch.object(simpledialog, "askstring", return_value=""):
+                self.assertIsNone(p.pack_logs())                                   # 还没跑过
+            self.assertIn("还没有运行日志", shown())
+            p.v_axis.set(str(DATA / "examples" / "mini.txt"))
+            p.v_mode.set("dry")
+            p.start()
+            with mock.patch.object(simpledialog, "askstring", side_effect=AssertionError("正在跑时不该弹框")):
+                self.assertIsNone(p.pack_logs())                                   # 正在跑：不打包
+            t0 = time.time()
+            while p.worker is not None and time.time() - t0 < 60:
+                root.update()
+                time.sleep(0.02)
+            root.update()
+            with mock.patch.object(simpledialog, "askstring", return_value=None):  # 点了取消
+                self.assertIsNone(p.pack_logs())
+            self.assertEqual(revealed, [])
+            with mock.patch.object(simpledialog, "askstring", return_value=" 第 2 组技能没开 "):
+                z = p.pack_logs()
+            self.assertEqual(revealed, [z])
+            with zipfile.ZipFile(z) as f:
+                names = f.namelist()
+                note = f.read("说明.txt").decode("utf-8")
+            self.assertTrue(any(n.startswith("logs/run-") and n.endswith("-dry.txt") for n in names), names)
+            self.assertIn("axis/mini.txt", names)
+            self.assertIn("说明：第 2 组技能没开", note)
+            self.assertIn("打好了", shown())
+            p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

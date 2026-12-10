@@ -24,6 +24,7 @@ MODES = (("watch", "跟看（不发输入）"), ("live", "实战（发键鼠）"
 # “暂停中直接点”（click）不再列：游戏目前不支持，暂停时点不中单位（用户 2026-12-09）。以前选过它的配置会回到默认的触摸注入；
 # 哪天游戏支持了，命令行的 --select click 还留着。
 SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"))
+PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
@@ -135,6 +136,7 @@ class Panel:
         ttk.Button(r, text="截图", command=self.shot).pack(side="left", padx=4)
         ttk.Button(r, text="标定侧视", command=self.calib).pack(side="left", padx=4)
         ttk.Button(r, text="格子图", command=self.grid_map).pack(side="left", padx=4)
+        ttk.Button(r, text="打包日志", command=self.pack_logs).pack(side="left", padx=4)
         ttk.Label(f, textvariable=self.v_hot, foreground="#a33").grid(row=7, column=0, columnspan=4, sticky="w")
 
         self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
@@ -453,6 +455,8 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
+        if rep.get("result") != "完成" and not closing:
+            self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
         self.b_start.state(["!disabled"])
         if not closing:
@@ -463,6 +467,40 @@ class Panel:
         self.log("停止")
 
     # —— 工具按钮 ——
+    def pack_logs(self):
+        """一键打包日志（用户 2026-12-09：没有电脑基础的队友不用敲命令）。和命令行 pack-logs --count 3 一样：
+        最近 PACK_RUNS 次运行的日志、截图、轴打成一个 zip（本机路径照样换掉），打完在资源管理器里指给人看。"""
+        from tkinter import simpledialog
+        from arkautoplay import feedback
+        if self.worker is not None:
+            self.log("正在跑，等这次结束（或者先停止）再打包")
+            return None
+        note = simpledialog.askstring("打包日志", "一句话说明，可以不填直接点确定：\n问题出在第几组、游戏里实际看到了什么", parent=self.root)
+        if note is None:                                      # 点了取消
+            return None
+        try:
+            res = feedback.pack(work_dir(), count=PACK_RUNS, label=note.strip())
+        except FileNotFoundError:
+            self.log("没打包：还没有运行日志。先跑一次（实战、跟看、离线演练都会写日志）")
+            return None
+        except OSError as e:
+            self.log(f"打包出错：{e}")
+            return None
+        mb = res["zip"].stat().st_size / 1_000_000
+        self.log(f"打好了：{res['zip']}（{mb:.1f} MB，最近 {len(res['runs'])} 次运行：{'、'.join(res['runs'])}）。"
+                 "把这个 zip 发回来就行；里面文本文件的本机路径已经换掉了")
+        self._reveal(res["zip"])
+        return res["zip"]
+
+    @staticmethod
+    def _reveal(path):
+        """在资源管理器里打开所在文件夹并选中这个文件。打不开不要紧，路径已经写在日志里。"""
+        try:
+            import subprocess
+            subprocess.Popen(["explorer", f"/select,{path}"])
+        except OSError:
+            pass
+
     def shot(self, tag="shot"):
         self.connect()
         if self.hwnd is None:
