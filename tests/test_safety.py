@@ -360,12 +360,25 @@ class SimpleModeGate(unittest.TestCase):
             ex.inp.key("space")
         self.assertEqual(fw.sent, [])
 
-    def test_resume_when_already_running_does_not_press(self):
-        ex, fw, logs = self.simple_ex(StubClock(Reading(100, False, True, "orange_seal", time.perf_counter())))
-        ex._cur = 100
-        ex._resume()
-        self.assertEqual(fw.sent, [])                                      # 按了反而会暂停，所以不按
-        self.assertTrue(any("已经在跑" in ln for ln in logs), logs)
+    def test_a_running_game_still_stops(self):
+        """第二次全量审计 C03：简易模式只放过“还停着、帧对不上”。该停着的时候游戏明确在跑，照样停、什么都不发——
+        这时发操作帧全是乱的，选中单位那一下还会把暂停按反。印章条、费用条两种来源都一样。"""
+        for src in ("orange_seal", "costbar_fallback"):
+            ex, fw, _ = self.simple_ex(StubClock(Reading(100, False, True, src, time.perf_counter())))
+            ex._cur = 100
+            with self.assertRaises(inputs.Abort, msg=src):
+                ex._resume()
+            with self.assertRaises(inputs.Abort, msg=src):
+                ex._step_to(102, 100)
+            self.assertEqual(fw.sent, [], src)
+
+    def test_running_guess_while_the_seal_is_covered_is_not_trusted(self):
+        """印章条被挡住时“在跑”是看暂停图标猜的（100% 界面缩放下会猜错）：简易模式不因为它停。"""
+        ex, _, logs = self.simple_ex(StubClock(Reading(9, False, True, "orange_frozen", time.perf_counter())))
+        ex._cur = 8
+        with mock.patch.object(ex, "_settle", lambda *a, **k: (9, "running")):
+            self.assertEqual(ex._gate("技能", paused_at=8).frame, 9)
+        self.assertTrue(any("简易模式" in ln for ln in logs), logs)
 
     def test_resume_not_confirmed_keeps_going(self):
         """按了继续，时钟一直读成停着：普通模式停下，简易模式记一笔、接着等下一组。"""
@@ -1337,9 +1350,25 @@ class AuditRound4(unittest.TestCase):
         bar.cw, bar.n_learned, bar.cw_full = 160.2, 7, True
         with mock.patch.object(V, "card_width", side_effect=AssertionError("不该现量")):
             self.assertEqual(bar.width(None, hud, 2), 160.2)
-        bar.cw_full = False
+        bar.cw_full = False                                              # 开局就被压窄的队伍
+        with mock.patch.object(V, "card_width", side_effect=AssertionError("卡这么少不该现量")):
+            self.assertEqual(bar.width(None, hud, 2), hud.card_width_bounds_px()[1])   # 两三张卡不会被压窄：上限宽（审计 C06）
         with mock.patch.object(V, "card_width", return_value=150.0):
-            self.assertEqual(bar.width(None, hud, 2), 150.0)
+            self.assertEqual(bar.width(None, hud, 13), 150.0)            # 卡多、可能压窄：现量
+
+    def test_card_width_follows_the_card_count(self):
+        """第二次全量审计 C06：卡数只用来判断卡栏有没有被压窄。摆得下就用开局量的上限宽；摆不下（压窄了）现量。"""
+        from arkautoplay.hud import Hud
+        hud = Hud(1920, 1080, 100)
+        hi = hud.card_width_bounds_px()[1]
+        self.assertAlmostEqual(hi, 178.0, places=1)                      # 真机 1920×1080、界面缩放 100% 量出来的就是它
+        bar = V.CardBar()
+        bar.cw, bar.n_learned, bar.cw_full = 178.0, 0, True              # 简易模式：不学模板，n_learned 是 0
+        with mock.patch.object(V, "card_width", side_effect=AssertionError("摆得下不该现量")):
+            self.assertEqual(bar.width(None, hud, 4), 178.0)
+            self.assertEqual(bar.width(None, hud, 10), 178.0)            # 10 × 178 = 1780 ≤ 1920
+        with mock.patch.object(V, "card_width", return_value=160.0):
+            self.assertEqual(bar.width(None, hud, 12), 160.0)            # 12 张摆不下：压窄了，现量
 
     def test_learn_new_refuses_when_bar_has_more_cards(self):
         """F02：记账最左那张再往左一格截图里是已知的卡：卡栏比记账多，新卡可能在更左边，不认、不学。"""
@@ -1486,6 +1515,109 @@ class AuditRound4(unittest.TestCase):
         step = rep["groups"][0]["steps"][0]
         self.assertTrue(step.get("maybe_committed"), step)
         self.assertTrue(any("半路" in s for s in logs), logs)
+
+
+class SealLateClock(FakeClock):
+    """真机上的开局：头两次读数按费用条（印章条还没显示出来），之后才是印章条，这时才认得出界面缩放（这里认出 100%）。
+    fall_at：从这一帧起又退回费用条。never=True：一直读不到印章条。"""
+
+    def __init__(self, fall_at=None, never=False, **kw):
+        super().__init__(**kw)
+        self.reads, self.fall_at, self.never, self.ui = 0, fall_at, never, None
+
+    def ui_scaler(self):
+        return self.ui
+
+    def latest(self):
+        r = super().latest()
+        self.reads += 1
+        if self.never or self.reads <= 2:
+            return Reading(r.frame, r.paused, r.in_battle, "costbar_fallback", r.t, "seal_not_seen_yet")
+        if self.fall_at is not None and (r.frame or 0) >= self.fall_at:
+            return Reading(r.frame, r.paused, r.in_battle, "costbar_fallback", r.t, "")
+        self.ui = 1.0
+        return Reading(r.frame, r.paused, r.in_battle, "orange_seal", r.t, "")
+
+
+class AuditFull2(unittest.TestCase):
+    """第二次全量审计（2026-12-09，审到 446b1c7）的回归测试。"""
+
+    def test_ui_scale_is_corrected_when_the_seal_shows_up_after_the_lock(self):
+        """C01：开局第 0 帧时钟先按费用条锁定（真机 32 次实战里 25 次），印章条随后才读到。界面缩放要在那时纠正，
+        以前只在锁定那一下看，填错了就一直错下去。"""
+        rep, _fw, _ck, logs = live_run(clock=SealLateClock(speed=6.0), ui_percent=90)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(rep["settings"]["ui_percent"], 100)
+        self.assertEqual(rep["info"]["clock_source"], "orange_seal")
+        self.assertEqual(sum("按 100% 算" in ln for ln in logs), 1, logs)
+        self.assertTrue(any("开局这一下印章条还没显示出来" in ln for ln in logs), logs)
+
+    def test_falling_back_to_the_cost_bar_stops_even_after_a_cost_bar_opening(self):
+        """C01：读到过印章条以后退回费用条就停——以前开局按费用条锁定的话，这一条整局不起作用。"""
+        rep, fw, _ck, _logs = live_run(clock=SealLateClock(speed=6.0, fall_at=42))
+        self.assertIn("退回了费用条", rep["result"])
+        self.assertFalse(any(e[1] == "touch" for e in fw.sent))                       # 第 45 帧的技能没发
+
+    def test_a_battle_that_never_shows_the_seal_is_reported_once(self):
+        """C01：一直读不到印章条（分辨率、界面缩放不对）：过了第 90 帧在日志里提醒一次，不停。"""
+        rep, _fw, _ck, logs = live_run(text="卡栏: 伊内丝\n150 部署 伊内丝 D5 右\n", clock=SealLateClock(speed=6.0, never=True))
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(sum("还没读到印章条" in ln for ln in logs), 1, logs)
+        _rep, _fw, _ck, logs = live_run(clock=SealLateClock(speed=6.0))               # 正常开局：不提醒
+        self.assertFalse(any("还没读到印章条" in ln for ln in logs), logs)
+
+    def test_a_tap_that_cannot_release_is_remembered(self):
+        """C02：暂停、继续、技能、撤退用的“按一下”，松开被系统拒绝时要记着这个键、清理时再松。以前这条路不记。"""
+        inp = inputs.PcInput(GAME, armed=True, stop_event=threading.Event())
+        fw = FakeW(FakeClock())
+        inp.w = fw
+
+        def tap_fails_on_release(name, hold_ms=30):
+            fw.down_keys.add(name)
+            raise OSError(5, "拒绝访问")
+        fw.key = tap_fails_on_release
+        with self.assertRaises(OSError):
+            inp.key("space")
+        self.assertEqual(inp.stuck(), ["space"])
+        self.assertEqual(inp._release(), [])                                           # 清理时松开成了
+        self.assertEqual(inp.stuck(), [])
+        self.assertIn((GAME, "up", "space"), fw.sent)
+
+    def test_a_refused_input_ends_the_run_with_a_report(self):
+        """C02：系统拒绝输入（OSError）以前直接从 run() 里冒出去，明细不落盘。现在停下、写结果、照常松键。"""
+        def refuse(self, name, hold_ms=30):
+            raise OSError(5, "拒绝访问")
+        with mock.patch.object(FakeW, "key", refuse):
+            rep, fw, _ck, logs = live_run()
+        self.assertIn("系统拒绝了输入", rep["result"])
+        self.assertIn((GAME, "up", "space"), fw.sent)                                 # 收尾时把记着的键松了
+        self.assertNotIn("stuck_inputs", rep.get("info", {}))
+
+    def test_save_result_keeps_what_was_already_written(self):
+        """C09：Ctrl+C、程序出错时只有一句结果：明细里已经写下的版本、轴、做过的组留着，只改结果。"""
+        from arkautoplay.executor import save_report, save_result
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "run.json"
+            save_report(p, {"build": "0.1.0（提交 abc）", "axis": "a.txt", "groups": [{"group": 1}], "result": None})
+            rep = save_result(p, "Ctrl+C 停止")
+            got = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(got, {"build": "0.1.0（提交 abc）", "axis": "a.txt", "groups": [{"group": 1}], "result": "Ctrl+C 停止"})
+            self.assertEqual(rep, got)
+            self.assertEqual(save_result(Path(d) / "none.json", "没开始"), {"result": "没开始"})
+
+    def test_several_servers_with_the_same_three_keys_are_merged(self):
+        """C11：电脑上有几个区服、暂停 / 技能 / 撤退键一样时按第一个读；别的区服绑的键也要算（急停键避开），帧率取最低。"""
+        def info(sid, label, fps, extra):
+            keys = {"pauseBattle": "space", "releaseSkill": "e", "retreatChar": "q"}
+            return {"id": sid, "server": label, "keys": dict(keys), "all_keys": {**keys, **extra}, "fps": fps, "notes": [], "source": {}}
+        found = {"cn": info("cn", "国服 / B服", 120, {}), "tc": info("tc", "繁中服", 60, {"speedChange": "p"})}
+        with mock.patch.object(G, "_server_info", lambda _w, sid, _l, _p, _h: found.get(sid)):
+            g = G.read(None, "auto")
+        self.assertEqual(g["id"], "cn")
+        self.assertEqual(g["fps"], 60)
+        self.assertIn("p", g["all_keys"].values())
+        self.assertTrue(any("最保守" in n for n in g["notes"]), g["notes"])
+
 
 if __name__ == "__main__":
     unittest.main()

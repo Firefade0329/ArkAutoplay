@@ -209,8 +209,12 @@ class PcInput(InputBackend):
         return (["鼠标左键"] if self.is_down else []) + sorted(self.held)
 
     def key(self, name, hold_ms=30, force=False):
+        """按一下（按下、等、松开）。暂停、继续、技能、撤退都走这里。松开被系统拒绝时这个键还记在 held 里，
+        清理时再试、试不成写进明细——以前这条路不记，键按着没人知道（第二次全量审计 C02）。"""
         self._guard(force)
-        self.w.key(name, hold_ms)
+        self.held.add(name)
+        self.w.key(name, hold_ms)                         # 里面按下、等、松开；任何一下被拒绝都抛 OSError，不走到下一行
+        self.held.discard(name)
 
     def key_down(self, name, tap=False, force=False):
         self._guard(force)

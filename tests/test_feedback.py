@@ -80,6 +80,40 @@ class PackLogs(unittest.TestCase):
         self.assertIn("第 6 组停下", text)
         self.assertEqual(res["zip"].parent, self.root)
 
+    def test_paths_outside_the_named_folders_do_not_leak(self):
+        """第二次全量审计 C04：面板设置里记着上次载入的轴（可以在任何文件夹）；轴可以是任何后缀；工作目录里
+        别人放的 .json 不该带走；相对路径的轴不该把正文里的普通词换掉。"""
+        elsewhere = Path(self.tmp.name) / "另一个私人文件夹"
+        elsewhere.mkdir()
+        third = Path(self.tmp.name) / "第三个文件夹"                                    # 面板上次载入的轴在别处，这次打包的运行没用它
+        (self.root / "panel.json").write_text(json.dumps({"axis": str(third / "别的轴.txt"), "stop_key": "p"},
+                                                         ensure_ascii=False), encoding="utf-8")
+        (self.root / "my_notes.json").write_text(json.dumps({"note": "X:\\不相干\\memo.txt"}, ensure_ascii=False), encoding="utf-8")
+        odd = elsewhere / "我的轴.axis"                                                # 不是 .txt / .csv 的轴
+        odd.write_text(f"# 原表在 {elsewhere}\\表.xlsx\n卡栏: 伊内丝\n6 部署 伊内丝 D5 右\n", encoding="utf-8")
+        now = time.time()
+        stem = f"run-{stamp(now - 60)}-live"
+        (self.root / "logs" / f"{stem}.txt").write_text("见 examples 文件夹里的说明；截图在 D:/Shots Folder/a.png\n", encoding="utf-8")
+        (self.root / "logs" / f"{stem}.json").write_text(json.dumps({"result": "完成", "axis": str(odd)}, ensure_ascii=False),
+                                                           encoding="utf-8")
+        rel = f"run-{stamp(now - 30)}-dry"
+        (self.root / "logs" / f"{rel}.json").write_text(json.dumps({"result": "完成", "axis": "examples\\mini.txt"}), encoding="utf-8")
+        res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "leak.zip")
+        names = self.names(res)
+        self.assertIn("work/panel.json", names)
+        self.assertNotIn("work/my_notes.json", names)                                # 不是这个程序写的文件不带
+        self.assertIn("axis/我的轴.axis", names)
+        with zipfile.ZipFile(res["zip"]) as z:
+            text = {n: z.read(n).decode("utf-8") for n in names if not n.endswith(".png")}
+        everything = "\n".join(text.values())
+        self.assertNotIn("另一个私人文件夹", everything)
+        self.assertNotIn("第三个文件夹", everything)
+        self.assertNotIn("某个文件夹", everything)
+        self.assertEqual(json.loads(text["work/panel.json"])["axis"], "<本机路径>别的轴.txt")   # 还是合法的 JSON，只留文件名
+        self.assertIn("<轴所在目录>", text["axis/我的轴.axis"])
+        self.assertIn("见 examples 文件夹里的说明", text[f"logs/{stem}.txt"])           # 普通词没被换掉
+        self.assertIn("<本机路径>Shots", text[f"logs/{stem}.txt"])                     # 没点到名的盘符路径：兜底，只留最后一段
+
     def test_count_run_filter_and_no_shots(self):
         res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "two.zip")
         self.assertEqual(res["runs"], [self.new, self.old])

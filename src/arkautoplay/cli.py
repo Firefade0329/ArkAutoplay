@@ -170,11 +170,12 @@ def cmd_check(a):
                                   for t, v in ax.tokens.items()))
     if a.list:
         from arkautoplay.draw import team_label
-        print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
-              "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
+        if not simple:
+            print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
+                  "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
         for s in ax.steps:
             print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")
-            if s.line in trace:
+            if s.line in trace and not simple:                # 简易模式不推算卡栏，就不列推算的那一行
                 slot, vis = trace[s.line]
                 seen = "卡栏上没有这张卡" if slot is None else f"右数第 {slot + 1} 张"
                 wrote = "" if s.slot is None else ("（和你写的卡位一样）" if s.slot == slot else f"（你写的是卡位 {s.slot + 1}，实战照你写的）")
@@ -717,7 +718,7 @@ def cmd_run(a):
 
 
 def _run_body(a, mode, log, logf, rp, stop):
-    from arkautoplay.executor import save_report
+    from arkautoplay.executor import save_result
     watcher = None
     rep = {"result": "没开始"}
     done = None
@@ -733,8 +734,7 @@ def _run_body(a, mode, log, logf, rp, stop):
         rep = ex.run(count=a.count)
     except KeyboardInterrupt:
         stop.set()
-        rep = {"result": "Ctrl+C 停止"}
-        save_report(rp, rep)
+        rep = save_result(rp, "Ctrl+C 停止")              # 明细里已经写下的留着，只改结果
     finally:
         if done:
             done()
@@ -806,14 +806,19 @@ def cmd_step_test(a):
     except inputs.Abort as e:
         print(f"停止：{e}")
     finally:
+        ex._final_release()                               # 还记着按着的键再松一次
         ck.stop()
         watcher.stop()
+    from arkautoplay import build_label
     p = work_dir("logs") / time.strftime("step-test-%Y%m%d-%H%M%S.json")
-    p.write_text(json.dumps({"rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
+    p.write_text(json.dumps({"build": build_label(), "rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
                             ensure_ascii=False, indent=1), encoding="utf-8")
     good = [g for g, v in rows if v and all(x == 1 for x in v)]
     print(f"记录 {p}")
-    print(f"每次正好走 1 帧的间隔：{good}" if good else "没有哪个间隔每次都正好走 1 帧（执行器会自动调间隔；把记录发回来看看）")
+    print(f"每次正好走 1 帧的间隔：{good}" if good else "没有哪个间隔每次都正好走 1 帧（短间隔有时走 0 帧是正常的；把记录发回来看看）")
+    twice = sorted({g for g, v in rows if g <= 30 and any(x > 1 for x in v)})
+    if twice:
+        print(f"注意：间隔 {twice} 毫秒时出现过一次走 2 帧以上——实战里固定用 25 毫秒，这样会超帧；把记录发回来")
     return 0
 
 
@@ -881,6 +886,7 @@ def cmd_select_test(a):
     except inputs.Abort as e:
         print(f"停止：{e}")
     finally:
+        ex._final_release()                               # 还记着按着的键 / 鼠标再松一次
         g.stop()
         ck.stop()
         watcher.stop()
@@ -1013,7 +1019,7 @@ def main(argv=None):
     p.add_argument("--dry", action="store_true", help="离线演练：模拟时钟，不连游戏")
     p.add_argument("--speed", type=float, default=10.0, help="离线演练时模拟时钟的倍速")
     p.add_argument("--ui", type=float, default=90)
-    p.add_argument("--lead", type=int, default=2, help="提前几帧暂停（默认 2；开头的值，之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
+    p.add_argument("--lead", type=int, default=3, help="提前几帧暂停（默认 3；开头的值，之后按实测的暂停延迟自动调，--fixed-lead 关掉）")
     p.add_argument("--fixed-lead", action="store_true", help="提前量固定用 --lead，不自动调")
     p.add_argument("--simple", action="store_true",
                    help="简易模式：照轴执行。每个部署步都要写卡位；不认卡、不比对推算的卡栏、选中后不截图核对、提前量不自动调；"

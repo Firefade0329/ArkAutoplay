@@ -58,7 +58,9 @@ class Panel:
         self.v_mode = tk.StringVar(value="watch")
         self.v_ui = tk.StringVar(value=str(cfg.get("ui", 90)))
         self.v_offset = tk.StringVar(value=str(cfg.get("offset", 0)))
-        self.v_lead = tk.StringVar(value=str(cfg.get("lead_start", 2)))   # 旧版存的 "lead"（默认 20）不再读
+        # 旧版存的 "lead"（默认 20）、"lead_start"（默认 6，中间一版 2）不再读：默认值按真机数据改成 3 以后，
+        # 以前自动存下的数不该接着用；换了名字，之后自己填的数照常记住
+        self.v_lead = tk.StringVar(value=str(cfg.get("lead_frames", 3)))
         self.v_simple = tk.BooleanVar(value=cfg.get("simple", False))
         self.v_auto_lead = tk.BooleanVar(value=cfg.get("auto_lead", True))
         self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
@@ -155,7 +157,7 @@ class Panel:
 
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
-             "lead_start": self._num(self.v_lead, 2), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
+             "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "fast_drag": bool(self.v_fast.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode()}
         try:
@@ -370,7 +372,7 @@ class Panel:
                 return
         from arkautoplay.cli import build_run
         from arkautoplay.executor import Settings
-        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 2), frame_offset=self._num(self.v_offset, 0),
+        s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 3), frame_offset=self._num(self.v_offset, 0),
                      auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
                      save_shots=bool(self.v_shots.get()), fast_drag=bool(self.v_fast.get()),
@@ -402,7 +404,7 @@ class Panel:
                                               clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
                                               report_path=self.report_path)
         except (SystemExit, Exception) as e:  # noqa: BLE001
-            self.log(f"开始不了：{e}")
+            runlog(f"开始不了：{e}")                           # 也写进日志文件：打包发回来时能看到为什么没开跑
             self.logfile.close()
             return
         runlog({"dry": "离线演练开始（模拟时钟）", "watch": "跟看开始：不发任何输入", "live": "实战开始"}[mode])
@@ -441,7 +443,11 @@ class Panel:
             except Exception:  # noqa: BLE001
                 pass
         try:
-            save_report(self.report_path, rep)
+            if set(rep) == {"result"}:                        # 没正常收尾，只有一句结果：明细里已经写下的留着（审计 C09）
+                from arkautoplay.executor import save_result
+                save_result(self.report_path, rep["result"])
+            else:
+                save_report(self.report_path, rep)
             self.logfile.write(f"结果：{rep.get('result')}\n")
             self.logfile.close()
         except (OSError, ValueError):
@@ -506,7 +512,7 @@ class Panel:
             self.log(f"侧视标定的结果和默认侧视模型差 {d:.2f} 格，太大，不存。看叠格线图 {out}；多半是截图时没按住卡")
         elif r["ok"]:
             CAM.save_pose(side_pose_file(), stage, w, h, r["pose"], how=f"面板标定 {p.name}", recall=r["recall"])
-            self.log(f"侧视标定成功（按{'近战' if pos == 'MELEE' else '远程'}位，绿格覆盖 {r['recall']:.0%}），存好了。叠格线图 {out}")
+            self.log(f"侧视标定成功（按{ {'MELEE': '近战', 'RANGED': '远程'}.get(pos, '近战远程都能放的') }位，绿格覆盖 {r['recall']:.0%}），存好了。叠格线图 {out}")
         else:
             self.log(f"侧视标定没过：{r.get('why')}。叠格线图 {out}")
 

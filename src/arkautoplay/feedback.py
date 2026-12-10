@@ -77,8 +77,15 @@ def _scrubber(work_root, axis_dirs=()):
     def scrub(text):
         for form, tag in pairs:
             text = re.sub(re.escape(form), lambda _m, t=tag: t, text, flags=re.IGNORECASE)
-        return text
+        return _ANY_PATH.sub(lambda m: "<本机路径>" + m.group(1), text)   # 兜底：上面没点到名的盘符路径，只留最后一段
     return scrub
+
+
+# 兜底用：C:\a\b\c.txt、C:\\a\\b\\c.txt（JSON 里）、C:/a/b/c.txt。前面不能紧挨字母（免得把 http:// 当成盘符）。
+# 用户目录下面的路径也收：只换掉用户名的话，后面“桌面\某某文件夹”这些文件夹名还留着。
+# 文件夹名里有空格时只吃到空格为止，剩下的那截可能还留着（已知局限：上面点了名的几个目录不受影响）。
+_ANY_PATH = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:|<用户目录>)(?:\\\\|\\|/)(?:[^\\/:*?\"<>|\r\n\s]+(?:\\\\|\\|/))*([^\\/:*?\"<>|\r\n\s]*)")
+ROOT_FILES = ("panel.json", "side_pose.json")             # 工作目录里只放这两个小文件进包，别的 .json 不是这个程序写的
 
 
 def _sha256(p):
@@ -170,7 +177,8 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
             ax = rep.get("axis")
             if isinstance(ax, str) and ax:
                 arc = add_axis(ax)
-                axis_dirs.add(str(Path(ax).parent))
+                if Path(ax).is_absolute():                # 相对路径的上一级只是“examples”这种普通词，拿去替换会把正文换坏
+                    axis_dirs.add(str(Path(ax).parent))
                 if arc is None:
                     notes.append(f"轴：{Path(ax).name}（文件已经找不到，没放进包）")
                 else:
@@ -193,9 +201,10 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
             for p in shots_dir.iterdir():
                 if p.is_file() and r["start"] - SHOT_BEFORE_S <= p.stat().st_mtime <= r["end"] + SHOT_AFTER_S:
                     add(p, f"shots/{p.name}")
-    for p in work_root.iterdir():                         # 侧视标定、面板设置这类小文件
-        if p.is_file() and p.suffix.lower() == ".json" and p.stat().st_size < 1_000_000:
-            add(p, f"work/{p.name}")
+    for name in ROOT_FILES:                               # 面板设置、侧视标定。以前工作目录里所有小 .json 都放，
+        p = work_root / name                              # 别人放在那里的文件也会被带走（第二次全量审计 C04）
+        if p.is_file() and p.stat().st_size < 1_000_000:
+            add(p, f"work/{name}")
 
     from arkautoplay import build_label
     scrub = _scrubber(work_root, axis_dirs)
@@ -206,7 +215,7 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for arc in sorted(items):
             src = items[arc]
-            if src.suffix.lower() in TEXT_SUFFIXES:
+            if src.suffix.lower() in TEXT_SUFFIXES or arc.startswith("axis/"):   # 轴不管什么后缀都当文本换路径
                 text = _read_text(src)
                 if text is not None:
                     data = scrub(text).encode("utf-8")
@@ -228,7 +237,8 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
         if missing:
             lines.append("明细里点名、但已经找不到的文件：")
             lines += [f"  {scrub(m)}" for m in missing]
-        lines.append("文本文件里的本机路径已换成 <工作目录> / <程序目录> / <轴所在目录> / <用户目录>；"
+        lines.append("文本文件里的本机路径已换成 <工作目录> / <程序目录> / <轴所在目录> / <用户目录>，别的盘符路径换成 <本机路径>文件名"
+                     "（文件夹名带空格的可能换不干净，发之前可以自己看一眼）；"
                      + ("截图原样。" if shots else "按要求没放截图（--no-shots）；时钟记录是文本，照放。"))
         z.writestr("说明.txt", "\n".join(lines) + "\n")
     return {"zip": out, "runs": [r["stem"] for r in picked], "matched": matched, "files": files, "missing": missing,

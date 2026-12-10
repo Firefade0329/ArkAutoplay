@@ -297,5 +297,45 @@ class CardSlot(unittest.TestCase):
         self.assertNotIn("卡位", AX.dump_text(plain, self.names))                          # 没写卡位的轴，转出来和以前一样
 
 
+class AuditFull2(unittest.TestCase):
+    """第二次全量审计（2026-12-09）C07、C15 里采纳的几处。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def load(self, name, text):
+        p = Path(self.tmp.name) / name
+        p.write_text(text, encoding="utf-8")
+        return AX.load(p, Names.default())
+
+    def test_alias_works_wherever_it_is_written(self):
+        """《轴格式说明》的设置表里“别名”排在“卡栏”后面，照着写以前外号不生效、check 直接报错。"""
+        want = Names.default().resolve("凯尔希·思衡托")
+        ax = self.load("a.txt", "卡栏: 老凯\n别名: 老凯=凯尔希·思衡托\n10 部署 老凯 4,3 右\n")
+        self.assertEqual(ax.bar, [want])
+        self.assertEqual(ax.steps[0].card, want)
+        ax = self.load("a.csv", "卡栏,老凯\n别名,老凯=凯尔希·思衡托\n时间,动作,干员,位置,朝向\n10,部署,老凯,\"4,3\",右\n")
+        self.assertEqual((ax.bar, ax.steps[0].card), ([want], want))
+
+    def test_alias_without_equals_is_an_error(self):
+        with self.assertRaises(AX.AxisError) as cm:
+            self.load("b.txt", "别名: 老凯\n卡栏: 伊内丝\n10 部署 伊内丝 4,3 右\n")
+        self.assertIn("外号=正式名字", str(cm.exception))
+
+    def test_split_time_columns_are_range_checked(self):
+        head = "卡栏,伊内丝\n分,秒,帧,动作,干员,位置,朝向\n"
+        ax = self.load("ok.csv", head + '0,14,18,部署,伊内丝,"4,3",右\n')
+        self.assertEqual(ax.steps[0].frame, AX.parse_time("14秒18帧", None))
+        for row in ('20,99,5,部署,伊内丝,"4,3",右\n', '-1,10,5,部署,伊内丝,"4,3",右\n', '99,10,5,部署,伊内丝,"4,3",右\n'):
+            with self.assertRaises(AX.AxisError, msg=row):
+                self.load("bad.csv", head + row)
+
+    def test_broken_json_is_an_axis_error(self):
+        with self.assertRaises(AX.AxisError) as cm:
+            self.load("broken.json", '{"ops": [')
+        self.assertIn("不是完整的 JSON", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

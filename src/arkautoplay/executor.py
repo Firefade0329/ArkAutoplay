@@ -1,9 +1,9 @@
 """执行器：照着轴，在游戏里“暂停 → 一帧一帧步进到目标帧 → 暂停中做完这一帧的所有操作 → 继续”。
 
 每一组（同一帧的几步）：
-1. 运行中等到 目标帧 − 提前量（默认从 6 帧开始，按量到的暂停延迟自动调），确保暂停（游戏已经暂停就不按暂停键；按了要看到时钟说暂停才算数）；
-2. 反复“ESC 按下取消暂停 → 隔几毫秒 → 暂停键按下再暂停”（step_mode=two_keys；same_key 是暂停键按两下），
-   每次走 0–1 帧，直到时钟读到目标帧（走了 0 帧就把间隔拉长，走多了就缩短）。每次步进后都要看到“暂停且帧不变”；
+1. 运行中等到 目标帧 − 提前量（默认从 3 帧开始，按量到的暂停延迟自动调），确保暂停（游戏已经暂停就不按暂停键；按了要看到时钟说暂停才算数）；
+2. 反复“ESC 按下取消暂停 → 隔 25 毫秒 → 暂停键按下再暂停”（step_mode=two_keys；same_key 是暂停键按两下），
+   每次走 0–1 帧，直到时钟读到目标帧（间隔比一帧短：宁可空一步，不一步走两帧）。每次步进后都要看到“暂停且帧不变”；
    两下只被认了一下（游戏在跑）就补按一下再确认；
 3. 超过目标帧多于 max_late（默认 2）帧就停，游戏留在暂停；
 4. 按文件顺序做这一帧的每一步：
@@ -12,7 +12,7 @@
      → 拖到目标格松手 → 朝朝向划一下；
    - 技能 / 撤退：一瞬间“取消暂停—点单位—再暂停”选中单位（select_mode：touch / mouse / click），按技能 / 撤退键；
      有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
-5. 下一组离得很近（不到 提前量 + lead_margin）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
+5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里只说“已发输入”：游戏有没有真的做成，程序核对不了。
 
@@ -33,6 +33,7 @@ import math
 import threading
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from arkautoplay import __version__
 from arkautoplay import camera as CAM
@@ -119,15 +120,17 @@ def mark_swipe(img, b, e):
 @dataclass
 class Settings:
     ui_percent: float = 90          # 游戏设置里的界面缩放（PC 默认 90%）
-    lead: int = 2                   # 提前多少帧暂停（auto_lead 开着时是开头的值，之后自动调）。真机两位队友 152 次暂停：
-    #                                 按下暂停后游戏又走 0 帧 34 次、1 帧 108 次、2 帧 9 次、3 帧 1 次，所以 2 帧够用；
-    #                                 提前得多只是多走几步，不会更准（2026-12-09 以前默认 6、下限 4、余量 2）
+    lead: int = 3                   # 提前多少帧暂停（auto_lead 开着时是开头的值，之后自动调）。真机两位队友 152 次暂停，
+    #                                 停住的帧比“目标帧 − 提前量”多走 0 帧 33 次、1 帧 106 次、2 帧 11 次、3 帧 2 次：
+    #                                 提前 2 帧时有 2 次一停下就已经过了目标帧，提前 3 帧 0 次（第二次全量审计按真正的触发点重算；
+    #                                 用户 2026-12-09 定 3。以前 6，中间一版 2）
     auto_lead: bool = True          # 按实测的暂停延迟调提前量：最近 lead_window 次暂停比触发点多走的帧数取最大，加 lead_margin
     lead_margin: int = 1
     lead_window: int = 5
-    lead_min: int = 2
+    lead_min: int = 3
     lead_max: int = 30
-    near_frames: int = 6            # 下一组离现在不到这么多帧（或不到 提前量 + lead_margin）：不取消暂停，直接步进过去
+    near_frames: int = 8            # 下一组离现在不超过这么多帧（或不超过 提前量 + lead_margin）：不取消暂停，直接步进过去。
+    #                                 真机上“按继续 → 确认在跑”要走掉 2–4 帧，离 7 帧时取消暂停再暂停来不及（审计模拟 3% 晚帧）
     simple: bool = False            # 简易模式（见 simple_mode）：照轴执行，不认卡、不比对、不截图核对；帧对不上只记日志
     paused_step_max: int = 20       # 游戏本来就停着、离目标不到这么多帧：直接步进过去（不等人取消暂停）
     frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
@@ -145,13 +148,13 @@ class Settings:
     #                                 mouse：ESC 按下 → 鼠标点单位 → 暂停键按下；
     #                                 click：暂停中直接用鼠标点——游戏目前不支持（暂停时点不中单位），面板里不再列，只留给命令行备用
     pause_touch_dx: float = 35.0    # touch 模式点暂停键时离中心左右各多少（参考单位；暂停键点击体宽 140，客户端数据）
-    step_gap_ms: float = 33.33      # 步进时“取消暂停→暂停”之间等多久（初值）。游戏一个逻辑帧是 33.33 毫秒（客户端固定步长
-    #                                 0.0333333 秒；真机长运行段量出每秒 30.03 帧），每跑满这么久走一帧、零头留到下一步：
-    #                                 间隔短了会空一步，长了会一步走两帧。以前初值 30、空一步加 3、走两帧减 3，调得太粗——
-    #                                 真机 174 组里间隔在 31–34 的 5% 超 1 帧，30 及以下 12%，35 以上 19%
-    step_gap_adjust_ms: float = 0.5  # 空一步加这么多、走了两帧减这么多（只在 step_gap_lo–step_gap_hi 之间调）
-    step_gap_lo: float = 30.0
-    step_gap_hi: float = 37.0
+    step_gap_ms: float = 25.0       # 步进时“取消暂停→暂停”之间等多久。游戏一个逻辑帧是 33.33 毫秒（客户端固定步长），每跑满
+    #                                 这么久走一帧、零头留到下一步；按键每个渲染帧才读一次，所以游戏实际跑的时间是渲染帧的整数倍。
+    #                                 间隔比一帧短：一步最多走 1 帧，有时空一步——宁可空，不超（超 1 帧补不回来：真机上一次技能
+    #                                 没放出来，就是前面一组超了 1 帧，到点时技力 34/35）。25 毫秒在 60 / 120 / 144 帧下都不会
+    #                                 一步两帧（模拟），每组多按不到半下。真机按“最后一步实际用的间隔”数：27 毫秒 13 组 0 超，
+    #                                 30 毫秒 60 组 3 超，33 毫秒 81 组 7 超，36 毫秒 6 组 4 超。不再按空步 / 两帧微调：
+    #                                 以前空一步就加长，正是越调越超的原因（第二次全量审计；用户 2026-12-09 定）
     min_gap_ms: float = 9.0         # 间隔下限：一个渲染帧（开跑前按游戏帧率改），太短两下会落进同一渲染帧
     key_hold_ms: int = 8            # same_key 模式每次按多久
     settle_ms: int = 700            # 按暂停键后最多等多久确认状态
@@ -193,15 +196,18 @@ class StepError(RuntimeError):
     pass
 
 
+NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
+
 SIMPLE_NOTE = ("简易模式：照轴执行。不认卡、不拿推算的卡栏比对、选中后不截图核对、提前量不自动调；"
-               "帧对不上、超过目标帧、按了继续没看到时钟在走，都只记日志、照做。"
-               "仍然会停的：急停、游戏窗口不在前台、时钟读不到（或从印章条退回费用条）、暂停键不起作用。")
+               "暂停中帧对不上、超过目标帧、按了继续没看到时钟在走，都只记日志、照做。"
+               "仍然会停的：急停、游戏窗口不在前台、时钟读不到（或从印章条退回费用条）、暂停键不起作用、该停着的时候游戏在跑。")
 
 
 def simple_mode(s):
     """简易模式（用户 2026-12-09 要的“完全听话”的内置简化版）：把 Settings 改成照轴执行的那一套。
     每个部署步必须写卡位（cli.check_axis(simple=True) 开跑前查，_deploy 里再兜一次）；Executor 里按 s.simple 走的分支：
-    不学卡栏模板只量卡宽、_written_slot 不比对、_gate 帧对不上只记日志、_resume 没看到时钟在走不停。"""
+    不学卡栏模板只量卡宽、_written_slot 不比对、_gate 暂停中帧对不上只记日志（游戏明确在跑照样停）、
+    _resume 没看到时钟在走不停。"""
     s.simple = True
     s.auto_lead = False              # 提前量就用填的那个数
     s.menu_check = "off"             # 选中单位后不截图核对
@@ -241,13 +247,15 @@ class Executor:
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
         self._armed = False
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
-        self.lead = self.s.lead                             # 现在用的提前量（auto_lead 时按实测调）
+        self.lead = max(1, int(self.s.lead))                # 现在用的提前量（auto_lead 时按实测调）；0 或负数等于到点才按暂停，一定晚
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
         self._pressed_pause = False
         self._fast_ready = False                            # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
         self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：只记日志
-        self._src0 = None                                   # 开始时的时钟来源：中途从印章条退回费用条就停
+        self._src0 = None                                   # 时钟来源（锁定时的；之后第一次读到印章条就改成印章条）：从印章条退回费用条就停
+        self._seal_seen = False                             # 读到过印章条没有（_note_seal）
+        self._no_seal_said = False
         self.t_start = time.time()
 
     # —— 小工具 ——
@@ -293,7 +301,32 @@ class Executor:
                     raise Abort(f"时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内）：时钟读数不可信，停下")
             if self._last is None or r.t > self._last[1]:
                 self._last = (r.frame, r.t)
+            if not self._seal_seen:
+                self._note_seal(r)
         return r
+
+    def _note_seal(self, r):
+        """第一次读到印章条时做一次：记下来（之后退回费用条要停，_gate），界面缩放以时钟认出来的为准。
+        不能只在锁定那一下看：开局第 0 帧印章条还没显示出来，时钟先按费用条读——真机 32 次实战里 25 次是这样开局的，
+        其中一次界面缩放填错了，一直没被纠正（第二次全量审计 C01）。"""
+        if r.source.startswith("orange"):
+            self._seal_seen = True
+            self._src0 = r.source
+            self.info["clock_source"] = r.source
+            get = getattr(self.clock, "ui_scaler", None)
+            v = get() if get else None
+            if v:
+                self.info["clock_ui_scaler"] = v
+                if abs(v * 100 - Hud(1, 1, self.s.ui_percent).e * 100) > 1:
+                    self.log(f"注意：时钟认出游戏界面缩放是 {v * 100:.0f}%，设置里填的是 {self.s.ui_percent:g}%；按 {v * 100:.0f}% 算"
+                             + ("（这之前的操作是按填的数算的，位置可能偏了；卡栏下一次部署前重新量）" if self.learned else ""))
+                    self.s.ui_percent = v * 100
+                    self.learned = False
+        elif (r.source == "costbar_fallback" and not self._no_seal_said and r.frame >= NO_SEAL_FRAMES
+              and "crisis" in (self.axis.level_id or "")):
+            self._no_seal_said = True
+            self.log(f"注意：已经第 {r.frame} 帧了还没读到印章条，一直在按费用条估帧——画面分辨率、界面缩放不对时会这样，"
+                     "帧可能不准，界面缩放也认不出来（照你填的算）")
 
     def target_of(self, frame):
         return frame + self.axis.offset + self.s.frame_offset
@@ -336,21 +369,15 @@ class Executor:
             time.sleep(0.05)
 
     def _preflight(self, r):
-        """时钟锁定后：记下来源；界面缩放以时钟认出来的为准。"""
+        """时钟锁定后：记下来源。界面缩放、“一直没读到印章条”的提醒在 _note_seal（第一次读到印章条时）。"""
         self.info["clock_source"] = r.source
         self.log(f"时钟锁定：第 {r.frame} 帧，来源 {r.source}")
         if r.source == "costbar_fallback" and "crisis" in (self.axis.level_id or ""):
-            if r.note == "seal_not_seen_yet":                 # 开局头一两帧印章条还没显示出来：正常，随后自己换成印章条
+            if r.note == "seal_not_seen_yet":                 # 开局头几帧印章条还没显示出来：正常，随后自己换成印章条
                 self.log("  开局这一下印章条还没显示出来，先按费用条读；印章条一出来时钟自己换过去（每段运行的来源记在明细的 run_segments 里）")
             else:
                 self.log("注意：涤墨这类关卡本该读印章条，现在退回了费用条——画面分辨率、界面缩放不对时会这样，帧可能不准")
-        get = getattr(self.clock, "ui_scaler", None)
-        v = get() if (get and r.source.startswith("orange")) else None   # 只有读到印章条时界面缩放才是认出来的
-        if v:
-            self.info["clock_ui_scaler"] = v
-            if abs(v * 100 - Hud(1, 1, self.s.ui_percent).e * 100) > 1:
-                self.log(f"注意：时钟认出游戏界面缩放是 {v * 100:.0f}%，设置里填的是 {self.s.ui_percent:g}%；按 {v * 100:.0f}% 算")
-                self.s.ui_percent = v * 100
+        self._note_seal(r)
 
     def _wait_until(self, frame):
         """运行中等到时钟读到 frame。到了就把这段运行的帧速记进日志（_end_segment）。"""
@@ -474,8 +501,9 @@ class Executor:
                    and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
         if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
             seen = f"时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，原来停在第 {paused_at} 帧"
-            if not self.s.simple:
-                raise Abort(f"{what}前游戏不在暂停（{seen}），不发输入，停下")
+            running = r.paused is False and r.source != "orange_frozen"   # 印章条被挡住时“在跑”是看暂停图标猜的，不算数
+            if not self.s.simple or running:                  # 简易模式只放过“还停着、帧对不上”；游戏明确在跑时照样停：
+                raise Abort(f"{what}前游戏不在暂停（{seen}），不发输入，停下")   # 这时发操作帧全是乱的，选中还会把暂停按反（审计 C03）
             self.log(f"  简易模式：{what}前{seen}；只记一笔，照做")
             if paused_at == self._cur:                        # 之后按时钟现在读到的帧算
                 self._cur = r.frame
@@ -524,13 +552,9 @@ class Executor:
         raise Abort(f"按了{self._pk()}，时钟没显示暂停（游戏可能没收到按键：游戏以管理员身份运行？中文输入法开着？），停下")
 
     def _resume(self):
-        """按暂停键继续，并看到时钟在走。按之前核对游戏还停在原来那帧（已经在跑就不按，免得反而暂停）。
+        """按暂停键继续，并看到时钟在走。按之前核对游戏还停在原来那帧（已经在跑就停下、不按，免得反而暂停）。
         之后这段运行的帧速只记进日志（info.run_segments），不据此停或按键。"""
-        r = self._gate("继续", paused_at=self._cur)
-        if self.s.simple and r.paused is False and r.source == "orange_seal":
-            self.log(f"  简易模式：要按{self._pk()}继续时游戏已经在跑，不按（按了反而会暂停）")
-            self._seg = (r.frame, r.t, r.source)
-            return
+        self._gate("继续", paused_at=self._cur)
         self.inp.key(self.s.pause_key)
         self._occl_still_at = None
         f, st = self._settle(time.perf_counter())
@@ -713,22 +737,22 @@ class Executor:
                 nxt, st = self._settle(time.perf_counter())
                 if st != "paused":
                     raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
-                self.gap = min(self.gap + 8, 100)
+                self.gap = min(self.gap + 8, 100)            # 两下挨得太近：放长；下面不再按“走了几帧”调（以前紧接着又减 3）
+                self._empty_run = 0
+                cur = nxt
+                continue
             elif st != "paused":
                 raise Abort(f"步进后时钟判断不了状态（第 {nxt} 帧）：时钟读不到或一直在变，停下")
             adv = nxt - cur
-            adj, hi = self.s.step_gap_adjust_ms, self.s.step_gap_hi
-            lo = max(self.s.step_gap_lo, self.s.min_gap_ms)
-            if adv <= 0:                                     # 空了一步：间隔略短，加一点点（见 Settings.step_gap_ms）
+            base = max(self.s.step_gap_ms, self.s.min_gap_ms)
+            if adv <= 0:                                     # 空了一步：正常（间隔比一帧短），不为它加长
                 self._empty_run += 1
-                if self._empty_run >= 4:                     # 连着空 4 步：不是差一点的事（游戏卡了、渲染帧很长），照老办法大步加
+                if self._empty_run >= 4:                     # 连着空 4 步：游戏卡了、渲染帧很长，放长一点
                     self.gap = min(self.gap + 3, 100)
-                elif self.gap < hi:
-                    self.gap = min(self.gap + adj, hi)
             else:
                 self._empty_run = 0
-                if adv > 1:                                  # 一步走了两帧：间隔略长，减一点点；之前被大步加过的就大步减回来
-                    self.gap = max(self.gap - (adj if self.gap <= hi else 3.0), min(lo, self.gap))   # 本来就比下限小的不往上拉
+                if self.gap > base:                          # 放长过、现在又走了：回到原来的间隔（走了两帧就一下回去）
+                    self.gap = base if adv > 1 else max(base, self.gap - 3)
             cur = nxt
         self.last_steps = n
         return cur
@@ -849,7 +873,7 @@ class Executor:
             return slot, None, how
         h, w = img.shape[:2]
         hud = self._hud(w, h)
-        cw = self.cards.width(img, hud, None if simple else max(self.bar.count, slot + 1))
+        cw = self.cards.width(img, hud, max(self.bar.count, slot + 1))   # 卡数只用来判断卡栏有没有被压窄（vision.CardBar.width）
         if hud.w - (slot + 1) * cw < 0:
             raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 在画面外（卡宽 {cw:.0f} 像素，画面宽 {hud.w}）：卡位是从右数第几张，最右边那张是 1")
         if simple:
@@ -1260,6 +1284,11 @@ class Executor:
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
+        except OSError as e:                                  # 系统拒绝了某个输入（以前这里不接，明细就不落盘了；审计 C02）
+            result = f"出错停下：系统拒绝了输入（{e}）。游戏停没停、键有没有按着看下面的日志"
+            self.state = "出错"
+            self.log(result)
+            evidence = self._evidence("error")
         finally:
             self._final_release()
             self._status()
@@ -1277,3 +1306,16 @@ def save_report(path, rep):
             return o.__dict__
         return str(o)
     path.write_text(json.dumps(rep, ensure_ascii=False, indent=1, default=conv), encoding="utf-8")
+
+
+def save_result(path, result):
+    """运行没正常收尾（Ctrl+C、程序出错）、手里只有一句结果时用：明细文件里已经写下的（版本、轴、做过的组、没松开的键）
+    留着，只改“result”。以前整份覆盖成一句话，出事时最需要的东西反而没了（第二次全量审计 C09）。返回写下去的那份。"""
+    try:
+        old = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = None
+    rep = dict(old) if isinstance(old, dict) else {}
+    rep["result"] = result
+    save_report(Path(path), rep)
+    return rep

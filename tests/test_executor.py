@@ -189,50 +189,63 @@ class SimpleMode(unittest.TestCase):
 
 
 class StepGap(unittest.TestCase):
-    """步进间隔（用户 2026-12-09：一帧是 33.33 毫秒，不是 33）。初值 33.33；空一步、走两帧都只微调 0.5 毫秒。"""
+    """步进间隔：25 毫秒，比一个逻辑帧（33.33）短，一步最多走 1 帧，宁可空一步也不超（第二次全量审计按真机日志
+    重算：间隔越短越不超；以前“空一步就加长”正是越调越超的原因）。不再按空步 / 两帧微调。"""
 
-    def stepper(self, frames, **kw):
-        """_step_to 用假的“按一下”和假的读数跑：frames = 每走一步以后时钟读到的帧。"""
+    def stepper(self, frames, states=None, **kw):
+        """_step_to 用假的“按一下”和假的读数跑：frames = 每走一步以后时钟读到的帧；states = 每次确认到的状态。"""
         from unittest import mock
         ax = make_axis("卡栏: 伊内丝\n900 部署 伊内丝 D5 右\n")
         ck = FakeClock()
-        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**kw), Names.default(), lambda *_: None,
+        inp = NullInput(ck)
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**kw), Names.default(), lambda *_: None,
                       size=(1920, 1080))
-        it = iter(frames)
+        it, st = iter(frames), iter(states or ["paused"] * len(frames))
         gaps = []
 
         def settle(_t, **_k):
             gaps.append(round(ex.gap, 2))                      # 这一步用的间隔
-            return next(it), "paused"
+            return next(it), next(st)
         with mock.patch.object(ex, "_gate", lambda what, paused_at=None: ck.latest()), \
-                mock.patch.object(ex, "_tap_step", lambda: None), mock.patch.object(ex, "_settle", settle):
+                mock.patch.object(ex, "_tap_step", lambda: None), mock.patch.object(ex, "_settle", settle), \
+                mock.patch.object(inp, "key", lambda *a, **k: None):
             end = ex._step_to(frames[-1], 100)
         return ex, end, gaps
 
-    def test_starts_at_one_logic_frame_and_adjusts_gently(self):
-        # 100 →(空) 100 → 101 →(两帧) 103 →(空×4) 103 →(两帧) 105
-        ex, end, gaps = self.stepper([100, 101, 103, 103, 103, 103, 103, 105])
-        self.assertEqual(end, 105)
-        self.assertEqual(gaps, [33.33, 33.83, 33.83, 33.33, 33.83, 34.33, 34.83, 37.83])
-        self.assertAlmostEqual(ex.gap, 34.83, places=2)                                # 大步加过的，走两帧时大步减回来
+    def test_an_empty_step_does_not_lengthen_the_gap(self):
+        # 100 →(空) 100 → 101 →(空) 101 →(空) 101 → 102 →(两帧) 104
+        ex, end, gaps = self.stepper([100, 101, 101, 101, 102, 104])
+        self.assertEqual(end, 104)
+        self.assertEqual(set(gaps), {25.0})
+        self.assertEqual(ex.gap, 25.0)
 
-    def test_gentle_adjust_stays_between_the_limits(self):
-        ex, _, gaps = self.stepper([100] * 3 + [101] + [100 + k for k in range(3, 40, 2)], step_gap_ms=36.5)
-        self.assertLessEqual(max(gaps[:5]), 37.0)                                      # 往上最多微调到 37
-        self.assertGreaterEqual(min(gaps), 30.0)                                       # 往下最多微调到 30
-        self.assertAlmostEqual(ex.gap, 30.0, places=2)
+    def test_four_empty_steps_in_a_row_lengthen_it_and_it_comes_back(self):
+        # 连着空 5 步（游戏卡了）：第 4、5 步各加 3；之后走了就回来，走两帧一下回到 25
+        ex, _, gaps = self.stepper([100, 100, 100, 100, 100, 101, 102, 104])
+        self.assertEqual(gaps, [25.0, 25.0, 25.0, 25.0, 28.0, 31.0, 28.0, 25.0])
+        self.assertEqual(ex.gap, 25.0)
+        ex, _, gaps = self.stepper([100, 100, 100, 100, 100, 102, 103])
+        self.assertEqual(gaps[-1], 25.0)                                               # 31 时走了两帧：下一步直接 25
+
+    def test_merged_taps_lengthen_by_eight_and_are_not_undone_at_once(self):
+        """两下只算了一下（游戏在跑）→ 补暂停 → 间隔加 8。以前紧接着又因为“走了两帧”减 3，实际只加了 5（审计 C14）。"""
+        ex, end, gaps = self.stepper([101, 104, 105], states=["running", "paused", "paused"])
+        self.assertEqual(end, 105)
+        self.assertEqual(gaps, [25.0, 25.0, 33.0])                                     # 第 3 次用的是 25 + 8
+        self.assertEqual(ex.gap, 30.0)                                                 # 正常走了一步：往回收 3
 
     def test_a_gap_already_below_the_floor_is_left_alone(self):
-        ex, _, gaps = self.stepper([102, 104], step_gap_ms=0)                           # 测试用的极短间隔：走两帧不往上拉
+        ex, _, gaps = self.stepper([102, 104], step_gap_ms=0)                           # 测试用的极短间隔：不往上拉
         self.assertEqual(set(gaps), {9.0})
         self.assertEqual(ex.gap, 9.0)
 
 
 class NearGroups(unittest.TestCase):
-    """提前量降到 2 以后，“下一组很近就不取消暂停、直接步进过去”的界限单独管（near_frames，默认 6）。"""
+    """“下一组很近就不取消暂停、直接步进过去”的界限单独管（near_frames，默认 8：真机上按继续到确认在跑要走掉
+    2–4 帧，离 7、8 帧时取消暂停再暂停来不及）。"""
 
-    def test_next_group_within_six_frames_is_stepped_to(self):
-        rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n46 技能 D5\n", lead=2)
+    def test_next_group_within_eight_frames_is_stepped_to(self):
+        rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n48 技能 D5\n", lead=2)
         self.assertEqual(rep["result"], "完成", rep["result"])
         g = rep["groups"]
         self.assertNotIn("paused_at", g[1])                                            # 没有取消暂停再暂停
@@ -302,9 +315,18 @@ class AutoLead(unittest.TestCase):
 
     def test_default_is_small_and_auto(self):
         s = Settings()
-        self.assertEqual((s.lead, s.lead_min, s.lead_margin), (2, 2, 1))   # 2026-12-09：默认 2 帧（真机 152 次暂停里 151 次够用）
+        self.assertEqual((s.lead, s.lead_min, s.lead_margin), (3, 3, 1))   # 真机 152 次暂停：提前 2 帧有 2 次一停就超，3 帧 0 次
         self.assertTrue(s.auto_lead)
-        self.assertEqual(s.step_gap_ms, 33.33)                             # 步进间隔初值 = 一个逻辑帧
+        self.assertEqual(s.step_gap_ms, 25.0)                              # 步进间隔比一个逻辑帧（33.33）短：宁可空一步，不超
+        self.assertEqual(s.near_frames, 8)
+
+    def test_lead_below_one_is_raised_to_one(self):
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
+        ck = FakeClock()
+        for lead in (0, -3):
+            ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(lead=lead), Names.default(),
+                          lambda *_: None, size=(1920, 1080))
+            self.assertEqual(ex.lead, 1)                                   # 0 或负数等于到点才按暂停，一定晚
 
     def test_grows_after_late_pause(self):
         # 暂停多走 10 帧：第一组按 6 帧提前量会超；量到延迟后提前量变成 延迟 + 1，后面两组不再超

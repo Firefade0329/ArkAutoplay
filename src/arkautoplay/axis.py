@@ -276,7 +276,9 @@ def _header(line, ax, names):
         ax.tmode = mods
     elif key == "别名":
         for item in val.split():
-            a, _, b = item.partition("=")
+            a, eq, b = item.partition("=")
+            if not (a and eq and b):
+                raise AxisError(f"别名要写成 外号=正式名字，这里是 {item!r}")
             names.add_alias(a, b)
     elif key == "格子写法":
         mods = [v for v in val.replace("，", " ").replace(",", " ").split() if v not in ("默认", "引擎", "攻略组")]
@@ -289,13 +291,23 @@ def _header(line, ax, names):
         raise AxisError(f"不认识的设置 {key!r}")
 
 
+_ALIAS_LINE = re.compile(r"^别名\s*[:：]")
+
+
 def load_text(path, names=None, grid=None):
     names = names or NM.Names.default()
     ax = Axis(steps=[], source=str(path), grid=list(grid or []), grid_lock=grid)
     prev = None
-    for i, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    for i, raw in enumerate(lines, 1):                        # 别名先读一遍：写在“卡栏:”后面也要管用（《轴格式说明》的表
+        if _ALIAS_LINE.match(raw.strip()):                    # 就是这个顺序，以前照着写外号不生效；第二次全量审计 C07）
+            try:
+                _header(raw.strip(), ax, names)
+            except AxisError as e:
+                raise AxisError(f"{path} 第 {i} 行：{e}\n  {raw}") from None
+    for i, raw in enumerate(lines, 1):
         line = raw.split("#")[0].strip() if not raw.strip().startswith(HEADER_KEYS) else raw.strip()
-        if not line:
+        if not line or _ALIAS_LINE.match(line):
             continue
         try:
             if re.match(r"^(" + "|".join(HEADER_KEYS) + r")\s*[:：]", line):
@@ -405,7 +417,10 @@ def load_engine_json(path, names=None):
       actual_frame 在最后失败的行上也有值，所以只认 ok。失败的、没执行的（pending）、客户端里没有对应操作的，
       不转进轴，列进 ax.diagnostics。
     卡栏要另外给（转换器会写一个按出场顺序的草稿）。"""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except ValueError as e:
+        raise AxisError(f"{path}：不是完整的 JSON（{e}）") from None
     if isinstance(raw, dict) and ("settled" in raw or "pending" in raw):
         return _load_engine_report(raw, path)
     if isinstance(raw, dict) and isinstance(raw.get("ops"), list):
@@ -536,12 +551,23 @@ def load_table(path, names=None, grid=None):
     ax = Axis(steps=[], source=str(path), grid=list(grid or []), grid_lock=grid)
     cols = None
     prev = None
+
+    def setting(i, cells):
+        try:
+            _header(f"{cells[0].strip().rstrip(':：')}: {' '.join(c.strip() for c in cells[1:] if c.strip())}", ax, names)
+        except AxisError as e:
+            raise AxisError(f"{path} 第 {i} 行：{e}") from None
+    for i, r in enumerate(rows, 1):                           # 别名先读一遍（同 load_text）
+        if r and r[0].strip().rstrip(":：") == "别名":
+            setting(i, r)
     for i, r in enumerate(rows, 1):
         cells = [c.strip() for c in r]
         if not any(cells):
             continue
         first = cells[0].rstrip(":：")
         if cols is None:
+            if first == "别名":
+                continue
             if first in HEADER_KEYS:
                 val = " ".join(c for c in cells[1:] if c)
                 try:
@@ -570,7 +596,12 @@ def load_table(path, names=None, grid=None):
                 frame = parse_time(g("time"), prev, ax.tmode)
                 ax.raw_times.append(g("time"))
             elif g("sec") or g("min") or g("fr"):                 # 分、秒、帧内只写了一部分：没写的当 0（审计 F11）
-                frame = sec_frame(int(g("min") or 0) * 60 + int(g("sec") or 0), int(g("fr") or 0), ax.tmode)
+                mm, ss = int(g("min") or 0), int(g("sec") or 0)
+                if mm < 0 or ss < 0 or (g("min") and ss >= 60):   # 和一列写法查的一样（只有秒一列时可以超过 59）
+                    raise AxisError(f"分 {mm}、秒 {ss} 不对（不能是负数；写了分，秒就不能超过 59）")
+                frame = sec_frame(mm * 60 + ss, int(g("fr") or 0), ax.tmode)
+                if frame > MAX_FRAME:
+                    raise AxisError(f"第 {frame} 帧，超过 15 分钟：分、秒、帧三列看看有没有填串")
             elif prev is not None:
                 frame = prev
             else:

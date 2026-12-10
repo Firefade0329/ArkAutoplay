@@ -237,7 +237,19 @@ def read(hwnd=None, server="auto"):
     if len(found) > 1:
         names = "、".join(i["server"] for i in found)
         if len({used_keys(i) for i in found}) == 1:
-            pick["notes"].append(f"注册表里有几个区服的设置（{names}），暂停 / 技能 / 撤退键都一样，按{pick['server']}的读")
+            # 三个键一样，别的可能不一样（真机：实际在玩繁中服 144 帧，读成了国服 120 帧）：别的区服绑的键也算进来
+            # （急停键要避开），帧率取最低的（间隔下限按它算，偏保守）。第二次全量审计 C11
+            differs = False
+            for i in found[1:]:
+                for func, key in (i.get("all_keys") or {}).items():
+                    if key and pick.setdefault("all_keys", {}).get(func) != key:
+                        pick["all_keys"][f"{func}（{i['server']}）"] = key
+                        differs = True
+            fps = [i["fps"] for i in found if i.get("fps")]
+            if fps and len(set(fps)) > 1:
+                pick["fps"], differs = min(fps), True
+            pick["notes"].append(f"注册表里有几个区服的设置（{names}），暂停 / 技能 / 撤退键都一样，按{pick['server']}的读"
+                                 + ("；别的键或帧率不一样，按最保守的算，要准就指定区服" if differs else ""))
         else:
             pick["ambiguous"] = [(i["id"], i["server"], used_keys(i)) for i in found]
     return pick

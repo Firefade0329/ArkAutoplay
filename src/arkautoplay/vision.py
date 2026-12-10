@@ -198,10 +198,16 @@ class CardBar:
         self.n_learned = 0
 
     def width(self, img, hud, n=None):
-        """这次用的卡宽。开局量出的是上限宽（卡没被压窄）、现在卡不比开局多时直接用开局的（卡越少越不会被压窄，推断；
-        七人录像开局 7 张就是上限宽）；别的情况现量。卡只剩一两张时自相关没有周期峰、会量成背景纹理的宽度（第四轮审计 F01）。"""
-        if self.cw and self.cw_full and (n is None or n <= self.n_learned):
+        """这次用的卡宽。n = 现在卡栏上有几张卡（不知道给 None）。开局量出的是上限宽（卡没被压窄）、现在的卡按上限宽
+        摆得下或不比开局多时，直接用开局的（没被压窄就是上限宽：真机 35 张截图里 30 张量出来正好是上限 178.0，
+        另外 5 张是量错的）；别的情况现量。卡只剩两三张时自相关没有周期峰、会量成背景纹理的宽度（第四轮审计 F01），
+        这时不量，直接用上限宽。"""
+        hi = hud.card_width_bounds_px()[1]
+        fits = n is not None and n * hi <= hud.w              # 这么多张卡按上限宽摆得下：没被压窄
+        if self.cw and self.cw_full and (n is None or fits or n <= self.n_learned):
             return self.cw
+        if n is not None and n <= 3:                          # 卡太少，自相关没有周期峰（真机截图上 3 张卡量成 123.7，实际 178）；
+            return hi                                         # 这么少的卡不会被压窄，就是上限宽。开局就压窄的队伍打到后面会走到这里（审计 C06）
         return card_width(img, hud)
 
     def learn(self, img, hud, cards_left_to_right):
