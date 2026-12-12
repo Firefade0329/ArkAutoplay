@@ -153,10 +153,11 @@ class Settings:
     #                                 间隔比一帧短：一步最多走 1 帧，有时空一步——宁可空，不超（超 1 帧补不回来：真机上一次技能
     #                                 没放出来，就是前面一组超了 1 帧，到点时技力 34/35）。25 毫秒在 60 / 120 / 144 帧下都不会
     #                                 一步两帧（模拟），每组多按不到半下。真机按“最后一步实际用的间隔”数：27 毫秒 13 组 0 超，
-    #                                 30 毫秒 60 组 3 超，33 毫秒 81 组 7 超，36 毫秒 6 组 4 超。不再按空步 / 两帧微调：
-    #                                 以前空一步就加长，正是越调越超的原因（第二次全量审计；用户 2026-12-09 定）
+    #                                 30 毫秒 60 组 3 超，33 毫秒 81 组 7 超，36 毫秒 6 组 4 超。空一步不加长：
+    #                                 以前空一步就加长，正是越调越超的原因（第二次全量审计；用户 2026-12-09 定）。
+    #                                 只往短调：连着两次一步走两帧就收短 8 毫秒（真机 2026-12-12 第三台机器，见 _step_to）
     min_gap_ms: float = 9.0         # 间隔下限：一个渲染帧（开跑前按游戏帧率改），太短两下会落进同一渲染帧
-    key_hold_ms: int = 8            # same_key 模式每次按多久
+    key_hold_ms: int = 8            # 步进时暂停键按下多久松开（same_key 模式两下都是）；越短，游戏实际跑的时间越接近步进间隔
     settle_ms: int = 700            # 按暂停键后最多等多久确认状态
     settle_guard_ms: int = 80       # 按暂停键后这么久之内的读数不算（时钟读数有延迟；真机 step-test 量了再调）
     settle_span_ms: int = 40        # “暂停且帧不变”要连续看到这么久
@@ -197,6 +198,9 @@ class StepError(RuntimeError):
 
 
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
+DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
+RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
+FAST_SEGMENT_FPS = 36.0             # 一段运行（至少 1 秒）比这个快就提醒可能开了二倍速（一倍速 30，短段的误差到过 34）
 
 SIMPLE_NOTE = ("简易模式：照轴执行。不认卡、不拿推算的卡栏比对、选中后不截图核对、提前量不自动调；"
                "暂停中帧对不上、超过目标帧、按了继续没看到时钟在走，都只记日志、照做。"
@@ -238,7 +242,10 @@ class Executor:
         self.occupied = set()
         self.gap = max(self.s.step_gap_ms, self.s.min_gap_ms)
         self._empty_run = 0                                 # 连着空了几步（步进间隔怎么调看它）
+        self._base_gap = self.gap                           # 平时用的间隔；连着两次“一步两帧”会把它收短
+        self._double_run = 0                                # 连着几次“一步走了两帧以上”
         self.last_steps = 0
+        self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
         self.watch = isinstance(inp, NullInput) and inp.fake is None
         self.report = []
         self.state = "准备"
@@ -560,7 +567,12 @@ class Executor:
         f, st = self._settle(time.perf_counter())
         why = None
         if st == "running" and self._occluded_only():
-            why = f"按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：判断不了游戏有没有跑起来"
+            # 印章条正好被挡住（真机 2026-12-12：继续那一下有爆炸特效盖在印章条上，0.09 秒后就读回来了，游戏一直在跑，
+            # 以前在这里直接停下）。多看一会儿：帧动了、或者印章条回来并且说在跑，就是跑起来了。
+            if not self._wait_occluded_resume(f):
+                # 还是看不出来：不停。这时没有输入要发；游戏要是真停着，等下一组那里每 10 秒会说一句。
+                self.log(f"  按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：没法确认游戏跑起来了；"
+                         f"不停，接着等下一组（游戏要是真停着，手动按一下{self._pk()}）")
         elif st != "running":
             why = f"按了{self._pk()}继续，时钟没在走（{st}，第 {f} 帧）：游戏可能还停着"
         if why and not self.s.simple:
@@ -571,6 +583,18 @@ class Executor:
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
 
+    def _wait_occluded_resume(self, f):
+        """按了继续以后印章条被挡住、帧没动：最多等 RESUME_OCCLUDED_WAIT_S，看到帧往前走（费用条推的或印章条读回来的），
+        或者印章条读回来并且说在跑，返回 True；一直看不出来返回 False。不发任何输入。"""
+        deadline = time.perf_counter() + RESUME_OCCLUDED_WAIT_S
+        while time.perf_counter() < deadline:
+            self._check_stop()
+            r = self._read()
+            if r.frame is not None and (r.frame > f or (r.source != "orange_frozen" and r.paused is False)):
+                return True
+            time.sleep(0.004)
+        return False
+
     def _end_segment(self, r):
         """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。不影响执行。"""
         if self._seg is None or r.frame is None:
@@ -579,13 +603,19 @@ class Executor:
         self._seg = None
         dt = r.t - t0
         if dt > 0:
+            fps = (r.frame - f0) / dt
             self.info.setdefault("run_segments", []).append(
-                {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round((r.frame - f0) / dt, 1),
+                {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round(fps, 1),
                  "source": s0 if s0 == r.source else f"{s0}→{r.source}"})
+            if dt >= 1.0 and fps >= FAST_SEGMENT_FPS and "fake" not in (s0, r.source):   # 只提醒（离线演练的假时钟不算）：真机上有一次中途变成二倍速，后面超了 3 帧停下，日志里看不出原因
+                self.log(f"  注意：第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：是不是开了二倍速？"
+                         f"本工具按一倍速做，二倍速下暂停会晚、容易超帧")
 
     def _tap_step(self):
         """取消暂停 → 跑 gap 毫秒 → 暂停。two_keys：ESC 按下取消暂停、暂停键按下再暂停，两个键最后一起松开，
-        第二下不用等第一下松开，跑多久只由 gap 决定（参考帧操小助手的过帧做法）。
+        第二下不用等第一下松开（参考帧操小助手的过帧做法）。
+        暂停键按下后只按 key_hold_ms（8 毫秒）就松开。以前按 30 毫秒：真机 2026-12-12 一台机器上屏幕显示游戏跑了
+        约 35–75 毫秒（间隔 25 + 这 30），一步走两帧；推断这台机器上暂停键是松开时才生效（没实测），按得越久跑得越久。
         第二下照样查前台、急停、甩角；被拦下（或系统报错）时交给 _pause_if_running：只在条件都满足时补按一次暂停。"""
         gap = max(self.gap, self.s.min_gap_ms)
         if self.s.step_mode == "two_keys":
@@ -593,7 +623,7 @@ class Executor:
                 self.inp.key_down(self.s.unpause_key, tap=True)
                 precise_sleep(gap)
                 self.inp.key_down(self.s.pause_key, tap=True)
-                precise_sleep(30)
+                precise_sleep(self.s.key_hold_ms)
             except (OSError, Abort, KeyboardInterrupt):
                 self._key_up_quiet(self.s.unpause_key)       # 先松开按着的键，再决定补不补暂停（审计 F07）
                 self._key_up_quiet(self.s.pause_key)
@@ -716,6 +746,7 @@ class Executor:
 
     def _step_to(self, target, cur):
         n = 0
+        self.last_advs = []
         while cur < target:
             n += 1
             if n > self.s.max_steps:
@@ -738,13 +769,15 @@ class Executor:
                 if st != "paused":
                     raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
                 self.gap = min(self.gap + 8, 100)            # 两下挨得太近：放长；下面不再按“走了几帧”调（以前紧接着又减 3）
-                self._empty_run = 0
+                self._empty_run = self._double_run = 0
+                self.last_advs.append(nxt - cur)
                 cur = nxt
                 continue
             elif st != "paused":
                 raise Abort(f"步进后时钟判断不了状态（第 {nxt} 帧）：时钟读不到或一直在变，停下")
             adv = nxt - cur
-            base = max(self.s.step_gap_ms, self.s.min_gap_ms)
+            self.last_advs.append(adv)
+            base = self._base_gap
             if adv <= 0:                                     # 空了一步：正常（间隔比一帧短），不为它加长
                 self._empty_run += 1
                 if self._empty_run >= 4:                     # 连着空 4 步：游戏卡了、渲染帧很长，放长一点
@@ -753,6 +786,16 @@ class Executor:
                 self._empty_run = 0
                 if self.gap > base:                          # 放长过、现在又走了：回到原来的间隔（走了两帧就一下回去）
                     self.gap = base if adv > 1 else max(base, self.gap - 3)
+                    self._double_run = 0
+                elif adv > 1:                                # 平时的间隔下一步走了两帧：这台机器上游戏实际跑得比间隔久
+                    self._double_run += 1                    # （真机 2026-12-12：57 次里 47 次一步两帧，一半的组因此超 1 帧）
+                    if self._double_run >= 2 and self.gap > self.s.min_gap_ms:   # 连着两次才收短，一次可能只是卡了一下
+                        new = max(self.s.min_gap_ms, self.gap - DOUBLE_STEP_CUT_MS)
+                        self.log(f"  步进连着两次一步走了两帧以上：间隔 {self.gap:.0f} → {new:.0f} 毫秒（宁可空一步，不超）")
+                        self.gap = self._base_gap = new
+                        self._double_run = 0
+                else:
+                    self._double_run = 0
             cur = nxt
         self.last_steps = n
         return cur
@@ -1250,7 +1293,8 @@ class Executor:
                         self._note_lag(cur - base, tag)
                 cur = self._step_to(target, cur)
                 self.bar.at(cur)
-                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1))
+                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1),
+                           step_adv=list(self.last_advs), hold_ms=self.s.key_hold_ms)
                 late = cur - target
                 if late > 0:
                     self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")

@@ -190,7 +190,7 @@ class SimpleMode(unittest.TestCase):
 
 class StepGap(unittest.TestCase):
     """步进间隔：25 毫秒，比一个逻辑帧（33.33）短，一步最多走 1 帧，宁可空一步也不超（第二次全量审计按真机日志
-    重算：间隔越短越不超；以前“空一步就加长”正是越调越超的原因）。不再按空步 / 两帧微调。"""
+    重算：间隔越短越不超；以前“空一步就加长”正是越调越超的原因）。空一步不加长；只往短调（连着两次一步两帧）。"""
 
     def stepper(self, frames, states=None, **kw):
         """_step_to 用假的“按一下”和假的读数跑：frames = 每走一步以后时钟读到的帧；states = 每次确认到的状态。"""
@@ -233,6 +233,25 @@ class StepGap(unittest.TestCase):
         self.assertEqual(end, 105)
         self.assertEqual(gaps, [25.0, 25.0, 33.0])                                     # 第 3 次用的是 25 + 8
         self.assertEqual(ex.gap, 30.0)                                                 # 正常走了一步：往回收 3
+
+    def test_two_double_steps_in_a_row_shorten_the_gap(self):
+        """真机 2026-12-12（第三台机器，144 帧垂直同步）：平时的间隔下一步走两帧（57 次里 47 次），一半的组超 1 帧。
+        连着两次才收短 8 毫秒；只有一次不动（可能只是卡了一下）。"""
+        ex, end, gaps = self.stepper([102, 104, 105, 107, 108])                         # +2、+2 → 收短；+1；+2（只一次）；+1
+        self.assertEqual(end, 108)
+        self.assertEqual(gaps, [25.0, 25.0, 17.0, 17.0, 17.0])
+        self.assertEqual(ex.gap, 17.0)
+
+    def test_shortening_stops_at_the_floor(self):
+        ex, _, gaps = self.stepper([102, 104, 106, 108, 110, 112])                      # 一直一步两帧：25 → 17 → 9，到下限不再减
+        self.assertEqual(gaps, [25.0, 25.0, 17.0, 17.0, 9.0, 9.0])
+        self.assertEqual(ex.gap, 9.0)
+
+    def test_after_shortening_a_lengthened_gap_comes_back_to_the_short_one(self):
+        # 收短到 17 以后连着空 5 步（第 4、5 步各加 3），再走起来：回到 17，不回 25
+        ex, _, gaps = self.stepper([102, 104, 104, 104, 104, 104, 104, 105, 106])
+        self.assertEqual(gaps, [25.0, 25.0, 17.0, 17.0, 17.0, 17.0, 20.0, 23.0, 20.0])
+        self.assertEqual(ex.gap, 17.0)
 
     def test_a_gap_already_below_the_floor_is_left_alone(self):
         ex, _, gaps = self.stepper([102, 104], step_gap_ms=0)                           # 测试用的极短间隔：不往上拉

@@ -472,19 +472,55 @@ class SelectOccluded(unittest.TestCase):
             ex._gate("按 E", paused_at=842)
         self.assertEqual(self.pause_keys(fw), [], fw.sent)
 
-    def test_step_and_resume_do_not_trust_the_icon_alone(self):
-        """被挡住、帧不动、只有图标说在跑：步进不补按暂停、继续不当成已经在跑，都停下（第四轮审计 F04）。"""
+    def test_step_does_not_trust_the_icon_alone(self):
+        """被挡住、帧不动、只有图标说在跑：步进不补按暂停，停下（第四轮审计 F04）。"""
         ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
         ex._occl_still_at = 842
         with self.assertRaises(inputs.Abort) as cm:
             ex._step_to(843, 842)
         self.assertIn("只有暂停图标说在跑", str(cm.exception))
         self.assertEqual([e for e in self.pause_keys(fw) if e[1] == "key"], [], fw.sent)   # 没有补按
+
+    def test_resume_while_occluded_waits_and_does_not_stop(self):
+        """继续也不把图标当证据，但不再因此停下。真机 2026-12-12：按继续那一下爆炸特效盖在印章条上，程序停了，
+        时钟记录里 0.09 秒后印章条就读回来、帧一直在走。现在最多等 1 秒；还是看不出来只记一笔，接着等下一组，
+        除了那一下继续不再按任何键。"""
         ex, fw = self.ex_with(LiveStub(842, False, "orange_frozen"))
-        ex._cur = 842
-        with self.assertRaises(inputs.Abort) as cm:
-            ex._resume()
-        self.assertIn("判断不了游戏有没有跑起来", str(cm.exception))
+        ex._cur = ex._occl_still_at = 842
+        logs = []
+        ex.log = logs.append
+        t = time.perf_counter()
+        ex._resume()                                                                     # 不抛 Abort
+        self.assertGreaterEqual(time.perf_counter() - t, 0.9)                            # 等满了才放弃
+        self.assertTrue(any("没法确认游戏跑起来了" in s for s in logs), logs)
+        self.assertEqual(len(self.pause_keys(fw)), 1, fw.sent)                           # 只有继续那一下
+
+    def test_resume_while_occluded_sees_the_seal_come_back(self):
+        class CoveredThenBack(LiveStub):
+            """按继续前：印章条看得见、停着；之后 0.3 秒：被挡住、帧不动、图标说在跑；再之后：印章条回来，帧在走。"""
+            def __init__(self, frame):
+                super().__init__(frame, True, "orange_seal")
+                self.t0 = None
+
+            def latest(self):
+                now = time.perf_counter()
+                if self.t0 is None:
+                    return Reading(self.frame, True, True, "orange_seal", now)
+                if now - self.t0 < 0.3:
+                    return Reading(self.frame, False, True, "orange_frozen", now)
+                return Reading(self.frame + 1 + int((now - self.t0 - 0.3) * 30), False, True, "orange_seal", now)
+
+        ck = CoveredThenBack(3712)
+        ex, fw = self.ex_with(ck)
+        ex._cur = 3712
+        fw.trigger = lambda ev: setattr(ck, "t0", time.perf_counter()) if ev[-1] == "space" and ck.t0 is None else None
+        logs = []
+        ex.log = logs.append
+        t = time.perf_counter()
+        ex._resume()
+        self.assertLess(time.perf_counter() - t, 0.8)                                    # 印章条一回来就放行，不用等满
+        self.assertFalse(any("没法确认" in s for s in logs), logs)
+        self.assertEqual(len(self.pause_keys(fw)), 1, fw.sent)
 
     def test_seal_visible_at_first_then_covered_by_the_unit_panel(self):
         """队友真机 2026-12-09（他自己改的版本，门槛还是第四轮审计之前的写法）：触摸选中凯尔希，头一百多毫秒印章条还看得见、
@@ -1617,6 +1653,43 @@ class AuditFull2(unittest.TestCase):
         self.assertEqual(g["fps"], 60)
         self.assertIn("p", g["all_keys"].values())
         self.assertTrue(any("最保守" in n for n in g["notes"]), g["notes"])
+
+
+class Feedback1212(unittest.TestCase):
+    """队友 2026-12-12 发回的三次真机运行（b07be07，第三台机器，繁中服，144 帧垂直同步）。"""
+
+    ex_with = Gate.ex_with
+
+    def test_step_releases_the_pause_key_after_a_short_hold(self):
+        """步进：ESC 按下 → 等间隔 → 暂停键按下 → 只按 key_hold_ms 就松开。以前暂停键按 30 毫秒，那台机器上屏幕显示
+        游戏跑了约 35–75 毫秒，一步走两帧（推断：暂停键松开时才生效）。"""
+        import arkautoplay.executor as EX
+        ex, fw = self.ex_with(FakeClock(paused=True))
+        slept = []
+        with mock.patch.object(EX, "precise_sleep", slept.append):
+            ex._tap_step()
+        self.assertEqual(slept, [ex.gap, ex.s.key_hold_ms])
+        self.assertLessEqual(ex.s.key_hold_ms, 10)
+        self.assertEqual([e[1:] for e in fw.sent], [("down", "esc"), ("down", "space"), ("up", "esc"), ("up", "space")])
+
+    def test_fast_segment_gets_a_note_and_nothing_else(self):
+        """第一次运行中途变成二倍速（时钟记录里每秒 60 帧），后面一组超了 3 帧停下，日志里看不出原因。
+        现在这样的一段结束时提醒一句；只提醒，不停、不按键。短的一段（误差大）和一倍速不提醒。"""
+        def seg_log(f0, f1, seconds, source="orange_seal"):
+            ex, fw = self.ex_with(StubClock(Reading(f1, True, True, source, 0.0)))
+            logs = []
+            ex.log = logs.append
+            ex._seg = (f0, 100.0, source)
+            ex._end_segment(Reading(f1, True, True, source, 100.0 + seconds))
+            self.assertEqual(fw.sent, [])
+            return logs, ex.info["run_segments"][-1]["fps"]
+
+        logs, fps = seg_log(891, 1195, 6.2)                                             # 真机那一段：49 帧/秒
+        self.assertEqual(fps, 49.0)
+        self.assertTrue(any("二倍速" in s for s in logs), logs)
+        self.assertEqual(seg_log(891, 1194, 10.09)[0], [])                              # 一倍速
+        self.assertEqual(seg_log(3671, 3678, 0.20)[0], [])                              # 0.2 秒的短段算出 34：不提醒
+        self.assertEqual(seg_log(100, 400, 3.0, source="fake")[0], [])                  # 离线演练的假时钟可以加速：不提醒
 
 
 if __name__ == "__main__":
