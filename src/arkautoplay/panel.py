@@ -146,7 +146,7 @@ class Panel:
 
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._start_hotkey()
-        self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“跟看”对时，再用“实战”。说明见 README。")
+        self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“跟看”对时，再用“实战”。说明见 README（一页）和 docs 文件夹。")
         root.after(300, self.connect)
         root.after(50, self.poll)
 

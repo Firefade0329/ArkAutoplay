@@ -337,7 +337,7 @@ class StopWatcher:
       所以急停键不能和程序要按的键、游戏绑的键相同（cli.stop_key_problem 查）。
     - armed：返回 False 时什么都不管（面板空闲时不响应，也不刷日志）。
     - focus：返回一组窗口句柄；急停键只在这些窗口在前台时算数（切到别的窗口打字不会误停）。鼠标甩到左上角不看前台。
-    按键在真游戏前台时能不能读到没实测，README 真机测试里有一步专门试。"""
+    按键在真游戏前台时能不能读到没实测，docs/真机测试步骤.md 里有一步专门试。"""
 
     def __init__(self, event, key="p", log=None, armed=None, focus=None):
         self.event = event

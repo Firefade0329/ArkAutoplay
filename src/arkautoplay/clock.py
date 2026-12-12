@@ -220,7 +220,7 @@ class FakeClock:
 
     ideal_step=True 时模拟“理想的步进”：用快速按法（tap=True，执行器步进 / 选中时的按法）取消暂停、0.2 秒内又暂停，
     正好走 1 帧（不管 speed）；5 毫秒内又暂停（选中单位那一瞬间）不走帧。
-    这只是为了检查执行器的流程；真游戏一次步进走几帧要真机测（README“真机测试”第 6 步）。"""
+    这只是为了检查执行器的流程；真游戏一次步进走几帧要真机测（docs/真机测试步骤.md 第 6 步）。"""
 
     def __init__(self, speed=1.0, start_frame=0, ideal_step=True, paused=False):
         self.speed = speed
