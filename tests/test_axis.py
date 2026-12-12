@@ -337,5 +337,36 @@ class AuditFull2(unittest.TestCase):
         self.assertIn("不是完整的 JSON", str(cm.exception))
 
 
+class Dot1211(unittest.TestCase):
+    def test_the_axis_file_is_read_once_and_hashed_from_those_bytes(self):
+        """以前解析完又读一遍文件算哈希：中间文件被另存的话，明细里的哈希说的就不是解析的那份。现在只读一次。"""
+        import hashlib
+        from unittest import mock
+        names = Names.default()
+        cases = {"a.txt": "卡栏: 伊内丝\n6 部署 伊内丝 D5 右\n",
+                 "a.csv": "卡栏,伊内丝\n时间,动作,干员,位置,朝向\n6,部署,伊内丝,D5,右\n"}
+        for name, text in cases.items():
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / name
+                p.write_text(text, encoding="utf-8")
+                want = hashlib.sha256(p.read_bytes()).hexdigest()
+                reads = []
+                rb, rt = Path.read_bytes, Path.read_text
+
+                def read_bytes(self):
+                    reads.append(self.name)
+                    return rb(self)
+
+                def read_text(self, *a, **k):
+                    reads.append(self.name)
+                    return rt(self, *a, **k)
+                with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch.object(Path, "read_text", read_text):
+                    ax = AX.load(p, names)
+                self.assertEqual(reads.count(name), 1, (name, reads))
+                self.assertEqual(ax.sha256, want)
+                self.assertEqual(len(ax.steps), 1)
+                self.assertEqual(len(AX.load_text(p, names).steps) if name.endswith(".txt") else 1, 1)   # 直接调各自的读法照旧能用
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -811,14 +811,15 @@ def cmd_step_test(a):
         watcher.stop()
     from arkautoplay import build_label
     p = work_dir("logs") / time.strftime("step-test-%Y%m%d-%H%M%S.json")
-    p.write_text(json.dumps({"build": build_label(), "rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
+    p.write_text(json.dumps({"build": build_label(), "step_mode": s.step_mode, "hold_ms": s.key_hold_ms,
+                             "rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
                             ensure_ascii=False, indent=1), encoding="utf-8")
     good = [g for g, v in rows if v and all(x == 1 for x in v)]
     print(f"记录 {p}")
     print(f"每次正好走 1 帧的间隔：{good}" if good else "没有哪个间隔每次都正好走 1 帧（短间隔有时走 0 帧是正常的；把记录发回来看看）")
     twice = sorted({g for g, v in rows if g <= 30 and any(x > 1 for x in v)})
     if twice:
-        print(f"注意：间隔 {twice} 毫秒时出现过一次走 2 帧以上——实战里固定用 25 毫秒，这样会超帧；把记录发回来")
+        print(f"注意：间隔 {twice} 毫秒时出现过一次走 2 帧以上——实战从 25 毫秒起（连着两次一步走两帧才会自己收短），这样会超帧；把记录发回来")
     return 0
 
 

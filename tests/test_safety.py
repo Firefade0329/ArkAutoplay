@@ -1655,6 +1655,84 @@ class AuditFull2(unittest.TestCase):
         self.assertTrue(any("最保守" in n for n in g["notes"]), g["notes"])
 
 
+class Dot1211(unittest.TestCase):
+    """Dot 2026-12-11 的几条（裁定在 audits/2026-12-11-dot.md）。"""
+
+    ex_with = Gate.ex_with
+
+    def gate_after_reread(self, second, simple=False):
+        """门槛第一次读到“印章条被挡住、帧没动、图标说在跑”，当场确认以后重读到 second(现在的时间)。
+        返回 (执行器, 假 winapi, 调门槛的函数)。"""
+        ck = StubClock(Reading(842, False, True, "orange_frozen", time.perf_counter()))
+        ex, fw = self.ex_with(ck)
+        ex.s.simple = simple
+        ex._src0 = "orange_seal"
+        ex._cur = 842
+
+        def settle(_t, **_k):
+            ex._settle_info = {"sources": {"orange_frozen"}, "moved": False, "occluded_still": True}
+            ck.reading = second(time.perf_counter())
+            return 842, "paused"
+
+        def call():
+            with mock.patch.object(ex, "_settle", settle):
+                return ex._gate("按 E", paused_at=842)
+        return ex, fw, call
+
+    def test_gate_rechecks_the_reading_it_took_after_waiting(self):
+        """B1：被挡住时门槛等一会儿再读一次，放行用的是第二份读数，它以前没再过硬条件。帧号没变、可读数已经过期、
+        离开了战斗、退回了费用条估算，以前都放行。"""
+        bad = {"离开战斗": lambda t: Reading(842, True, False, "orange_seal", t),
+               "过期": lambda t: Reading(842, True, True, "orange_seal", t - 0.8),
+               "退回费用条": lambda t: Reading(842, True, True, "costbar_fallback", t)}
+        for name, second in bad.items():
+            ex, fw, call = self.gate_after_reread(second)
+            with self.assertRaises(inputs.Abort, msg=name):
+                call()
+            self.assertEqual(fw.sent, [], name)
+
+    def test_simple_mode_does_not_pass_a_reading_without_a_frame(self):
+        """B1：简易模式只放过“还停着、帧对不上”。重读时读不到帧，以前记一笔照做，还把当前帧记成了空。"""
+        ex, fw, call = self.gate_after_reread(lambda t: Reading(None, None, True, "orange_frozen", t), simple=True)
+        with self.assertRaises(inputs.Abort):
+            call()
+        self.assertEqual(ex._cur, 842)
+        self.assertEqual(fw.sent, [])
+
+    def test_a_good_occluded_reading_still_passes(self):
+        ex, fw, call = self.gate_after_reread(lambda t: Reading(842, False, True, "orange_frozen", t))
+        self.assertEqual(call().frame, 842)
+        self.assertEqual(ex._occl_still_at, 842)
+
+    def test_ctrl_c_still_writes_the_details(self):
+        """B4：Ctrl+C（或没料到的错）时收尾查到的“键没松开”、被打断那一组，以前只进了文本日志；明细停在上一组存的样子。"""
+        from arkautoplay.executor import save_result
+        with tempfile.TemporaryDirectory() as d:
+            rp = Path(d) / "run.json"
+            ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
+            ck = FakeClock(speed=6.0)
+            inp = inputs.NullInput(ck)
+            inp.stuck = lambda: ["esc"]
+            ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**FAST), Names.default(), lambda *_: None,
+                          size=(1920, 1080), report_path=rp)
+            ex.learned = True
+
+            def interrupted(self, st, rec):
+                raise KeyboardInterrupt
+            with mock.patch.object(Executor, "_deploy", interrupted), \
+                    mock.patch.object(ex, "_release_inputs", lambda: ["esc"]):
+                with self.assertRaises(KeyboardInterrupt):
+                    ex.run()
+            got = json.loads(rp.read_text(encoding="utf-8"))
+            self.assertTrue(got["result"].startswith("中断"), got["result"])
+            self.assertEqual(got["info"].get("stuck_inputs"), ["esc"])
+            self.assertEqual([g["target"] for g in got["groups"]], [40])
+            self.assertIn("at", got["groups"][0])                                       # 被打断那一组走到了哪一帧
+            kept = save_result(rp, "Ctrl+C 停止")                                       # 命令行接着只改结果那一句
+            self.assertEqual(kept["info"].get("stuck_inputs"), ["esc"])
+            self.assertEqual(kept["result"], "Ctrl+C 停止")
+
+
 class Feedback1212(unittest.TestCase):
     """队友 2026-12-12 发回的三次真机运行（b07be07，第三台机器，繁中服，144 帧垂直同步）。"""
 

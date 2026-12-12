@@ -242,6 +242,12 @@ class StepGap(unittest.TestCase):
         self.assertEqual(gaps, [25.0, 25.0, 17.0, 17.0, 17.0])
         self.assertEqual(ex.gap, 17.0)
 
+    def test_an_empty_step_between_two_doubles_breaks_the_run(self):
+        """Dot 2026-12-11 B2：+2、空、+2 不算连着两次。间隔真偏长时一步只会走 1 或 2 帧、不会空；空步和两帧混着出是卡顿。"""
+        ex, _, gaps = self.stepper([102, 102, 104, 105])
+        self.assertEqual(gaps, [25.0, 25.0, 25.0, 25.0])
+        self.assertEqual(ex.gap, 25.0)
+
     def test_shortening_stops_at_the_floor(self):
         ex, _, gaps = self.stepper([102, 104, 106, 108, 110, 112])                      # 一直一步两帧：25 → 17 → 9，到下限不再减
         self.assertEqual(gaps, [25.0, 25.0, 17.0, 17.0, 9.0, 9.0])

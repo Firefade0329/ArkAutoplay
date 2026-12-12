@@ -227,7 +227,7 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
         lines = [f"打包用的程序：ArkAutoplay {build_label()}（只表示是哪一版程序打的包；每次运行用的是哪一版，看下面那次运行自己的“程序版本”）",
                  f"打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}"]
         if label:
-            lines.append(f"说明：{label}")
+            lines.append(f"说明：{scrub(label)}")               # 人填的那句话里也可能贴了路径（Dot 2026-12-11 B3）
         lines.append("选中的运行（新的在前）：")
         for r in picked:
             lines.append(f"  {r['stem']}（{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['start']))} 开始）")

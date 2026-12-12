@@ -80,6 +80,16 @@ class PackLogs(unittest.TestCase):
         self.assertIn("第 6 组停下", text)
         self.assertEqual(res["zip"].parent, self.root)
 
+    def test_note_typed_by_the_user_is_scrubbed_too(self):
+        """Dot 2026-12-11 B3：面板“打包日志”里人填的那句说明以前原样写进包，贴了路径就带出去了。"""
+        res = feedback.pack(self.root, label="第 6 组停下，截图另存在 E:\\私人\\攻略组\\截图.png 了")
+        with zipfile.ZipFile(res["zip"]) as z:
+            text = z.read("说明.txt").decode("utf-8")
+        self.assertIn("第 6 组停下", text)
+        self.assertNotIn("私人", text)
+        self.assertNotIn("攻略组", text)
+        self.assertNotIn("E:\\", text)
+
     def test_paths_outside_the_named_folders_do_not_leak(self):
         """第二次全量审计 C04：面板设置里记着上次载入的轴（可以在任何文件夹）；轴可以是任何后缀；工作目录里
         别人放的 .json 不该带走；相对路径的轴不该把正文里的普通词换掉。"""

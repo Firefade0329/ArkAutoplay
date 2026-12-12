@@ -486,24 +486,29 @@ class Executor:
         """暂停键给人看的名字。"""
         return {"space": "空格", "esc": "ESC"}.get(self.s.pause_key, self.s.pause_key.upper())
 
-    def _gate(self, what, paused_at=None):
-        """发下一个新输入前核对状态（第三轮审计）：时钟读数有效、新鲜（fresh_s 内）、在战斗中；开始时读的是印章条、
-        现在却退回了费用条估算也不行；给了 paused_at 还要求游戏停在这一帧（时钟没说在跑、帧没动）。
-        不满足就停，不发这个输入。返回这次读数。"""
-        self._check_stop()
-        r = self._read()
+    def _usable(self, r, what):
+        """一份读数能不能拿来放行新输入的硬条件：读得到帧、在战斗中、够新（fresh_s 内）；开始时读的是印章条、
+        现在没退回费用条估算。不满足就停。简易模式也不放过这几条。返回这份读数。"""
         age = time.perf_counter() - r.t
         if r.frame is None or not r.in_battle or age > self.s.fresh_s:
             why = r.note or ("不在战斗" if not r.in_battle else ("读不到帧" if r.frame is None else f"读数 {age:.1f} 秒前的"))
             raise Abort(f"{what}前时钟读数不可用（来源 {r.source}：{why}），不发输入，停下")
         if (self._src0 or "").startswith("orange") and r.source == "costbar_fallback":
             raise Abort(f"{what}前时钟从印章条退回了费用条估算（帧不可信），不发输入，停下")
+        return r
+
+    def _gate(self, what, paused_at=None):
+        """发下一个新输入前核对状态（第三轮审计）：时钟读数有效、新鲜（fresh_s 内）、在战斗中；开始时读的是印章条、
+        现在却退回了费用条估算也不行；给了 paused_at 还要求游戏停在这一帧（时钟没说在跑、帧没动）。
+        不满足就停，不发这个输入。返回这次读数。"""
+        self._check_stop()
+        r = self._usable(self._read(), what)
         if (paused_at is not None and r.source == "orange_frozen" and r.frame == paused_at and r.paused is False
                 and getattr(self, "_occl_still_at", None) != paused_at):
             f, st = self._settle(time.perf_counter(), occluded_ok=True)       # 印章条被挡住：当场按费用条确认帧没动（审计 F04）
             if st == "paused" and f == paused_at and self._settle_info.get("occluded_still"):
                 self._occl_still_at = f
-            r = self._read()
+            r = self._usable(self._read(), what)              # 等了这一会儿以后重读的才是放行用的读数：同样要过硬条件（Dot 2026-12-11 B1）
         occl_ok = (r.source == "orange_frozen" and r.frame == paused_at
                    and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
         if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
@@ -780,6 +785,7 @@ class Executor:
             base = self._base_gap
             if adv <= 0:                                     # 空了一步：正常（间隔比一帧短），不为它加长
                 self._empty_run += 1
+                self._double_run = 0                         # 空步打断“连着两帧”：间隔真偏长时不会空步，空步和两帧混着出是卡顿在抖，收短没用（Dot B2）
                 if self._empty_run >= 4:                     # 连着空 4 步：游戏卡了、渲染帧很长，放长一点
                     self.gap = min(self.gap + 3, 100)
             else:
@@ -1333,9 +1339,13 @@ class Executor:
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
+        except BaseException:                                 # Ctrl+C、没料到的错：照原样往外抛，下面收尾时把明细存下来
+            result = "中断：Ctrl+C 或程序出错，没正常收尾"
+            raise
         finally:
             self._final_release()
-            self._status()
+            self._save_report(result)                         # 不管怎么结束都存一次：收尾查到的没松开的键、被打断那一组已经做过的操作
+            self._status()                                    # 以前只在正常返回时存，Ctrl+C 时这些只进了文本日志（Dot 2026-12-11 B4）
         rep = self._report(result)
         rep["evidence"] = evidence
         self._save_report(result)

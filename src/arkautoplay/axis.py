@@ -294,11 +294,16 @@ def _header(line, ax, names):
 _ALIAS_LINE = re.compile(r"^别名\s*[:：]")
 
 
-def load_text(path, names=None, grid=None):
+def _decoded(path, data, encoding):
+    """data（load 读好的整份字节）给了就用它，没给自己读文件。"""
+    return data.decode(encoding) if data is not None else Path(path).read_text(encoding=encoding)
+
+
+def load_text(path, names=None, grid=None, data=None):
     names = names or NM.Names.default()
     ax = Axis(steps=[], source=str(path), grid=list(grid or []), grid_lock=grid)
     prev = None
-    lines = Path(path).read_text(encoding="utf-8-sig").splitlines()
+    lines = _decoded(path, data, "utf-8-sig").splitlines()
     for i, raw in enumerate(lines, 1):                        # 别名先读一遍：写在“卡栏:”后面也要管用（《轴格式说明》的表
         if _ALIAS_LINE.match(raw.strip()):                    # 就是这个顺序，以前照着写外号不生效；第二次全量审计 C07）
             try:
@@ -406,7 +411,7 @@ def _plain_same_frame(before, o):
     return True
 
 
-def load_engine_json(path, names=None):
+def load_engine_json(path, names=None, data=None):
     """本项目 C++ 引擎的 JSON，两种：
     - 计划表（操作列表或 {"ops": [...]}）：按计划帧转。带 when / after / delay / retry /
       after_prev 的步，引擎里会等或顺延，实际执行帧可能晚于计划帧，标“【待改】”；同行带了 actual_frame 且和计划帧不同的也标。
@@ -418,7 +423,7 @@ def load_engine_json(path, names=None):
       不转进轴，列进 ax.diagnostics。
     卡栏要另外给（转换器会写一个按出场顺序的草稿）。"""
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(_decoded(path, data, "utf-8"))
     except ValueError as e:
         raise AxisError(f"{path}：不是完整的 JSON（{e}）") from None
     if isinstance(raw, dict) and ("settled" in raw or "pending" in raw):
@@ -530,13 +535,13 @@ def _col_kind(h):
     return None
 
 
-def load_table(path, names=None, grid=None):
+def load_table(path, names=None, grid=None, data=None):
     """Excel 另存的 CSV（UTF-8 或 GBK）/ TSV。第一行含“动作”一类列名的行是表头；表头之前第一格是
     关卡/卡栏/召唤/偏移 的行当设置。时间可以是一列（写法同文本格式），也可以拆成 分/秒/帧 三列；格子可以是一列，也可以拆成 列/行。"""
     import csv
     import io
 
-    raw = Path(path).read_bytes()
+    raw = data if data is not None else Path(path).read_bytes()
     for enc in ("utf-8-sig", "gbk"):
         try:
             text = raw.decode(enc)
@@ -643,17 +648,19 @@ def load_table(path, names=None, grid=None):
 def load(path, names=None, grid=None):
     p = Path(path)
     suf = p.suffix.lower()
+    try:
+        data = p.read_bytes()                             # 文件只读这一次：解析的和算哈希的是同一份字节。以前解析完又读一遍
+    except OSError:                                       # 算哈希，中间文件被另存的话哈希说的就不是解析的那份（Dot 2026-12-11）
+        data = None                                       # 读不了：交给下面各自的读法，报它原来的错
     if suf == ".json":
-        ax = load_engine_json(p, names)
+        ax = load_engine_json(p, names, data=data)
     elif suf in (".csv", ".tsv"):
-        ax = load_table(p, names, grid)
+        ax = load_table(p, names, grid, data=data)
     else:
-        ax = load_text(p, names, grid)
-    try:                                                  # 读入时文件的哈希：写进运行明细，事后能看出包里的轴是不是当时那份
+        ax = load_text(p, names, grid, data=data)
+    if data is not None:                                  # 读入时文件的哈希：写进运行明细，事后能看出包里的轴是不是当时那份
         import hashlib
-        ax.sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
-    except OSError:
-        pass
+        ax.sha256 = hashlib.sha256(data).hexdigest()
     return ax
 
 
