@@ -350,7 +350,8 @@ class Panel:
         if self.worker is not None:
             self.log("已经在跑了")
             return
-        if self.check_axis() is None:
+        checked = self.check_axis()                           # 这一下读到、检查过的轴就是要跑的那份：下面不再重读文件
+        if checked is None:
             messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看日志")
             return
         if not self.apply_stop_key():
@@ -404,7 +405,7 @@ class Panel:
         try:
             self.ex, self.cleanup = build_run(self.v_axis.get().strip(), mode, s, runlog, self._on_status, self.stop_event,
                                               clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
-                                              report_path=self.report_path)
+                                              report_path=self.report_path, axis=checked)
         except (SystemExit, Exception) as e:  # noqa: BLE001
             runlog(f"开始不了：{e}")                           # 也写进日志文件：打包发回来时能看到为什么没开跑
             self.logfile.close()

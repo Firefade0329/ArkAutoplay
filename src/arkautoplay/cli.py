@@ -600,13 +600,15 @@ def start_stop_watcher(stop, settings, hwnd, log):
 
 
 def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
-              clock=None, hwnd=None, report_path=None):
+              clock=None, hwnd=None, report_path=None, axis=None):
     """mode：dry（离线演练）/ watch（跟看：真时钟、不发输入）/ live（实战）。clock/hwnd：面板已经开着的时钟和窗口（不会被清理）。
+    axis：已经读好、给人看过的那份轴（面板用）；给了就执行它，不再从 axis_path 重读——面板是先检查、等人点“是”、再开跑，
+    中间文件被另存的话，重读到的就不是人确认的那份了（Dot 2026-12-12）。
     返回 (Executor, 清理函数)。"""
     from arkautoplay import inputs
     from arkautoplay.executor import Executor
     names = Names.default()
-    ax = _load_axis(axis_path, names)
+    ax = axis if axis is not None else _load_axis(axis_path, names)
     stage = load_stage(ax.level_id)
     errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
     for w in warns:
@@ -762,6 +764,7 @@ def cmd_step_test(a):
     ck.start()
     inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
     ex = Executor(AX.Axis(steps=[]), None, ck, inp, None, s, None, print, stop_event=stop)
+    print(f"步进时暂停键按住 {ex.hold:g} 毫秒")
     rows = []
     late_read = None
     try:
@@ -811,7 +814,7 @@ def cmd_step_test(a):
         watcher.stop()
     from arkautoplay import build_label
     p = work_dir("logs") / time.strftime("step-test-%Y%m%d-%H%M%S.json")
-    p.write_text(json.dumps({"build": build_label(), "step_mode": s.step_mode, "hold_ms": s.key_hold_ms,
+    p.write_text(json.dumps({"build": build_label(), "step_mode": s.step_mode, "hold_ms": round(ex.hold, 1),
                              "rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
                             ensure_ascii=False, indent=1), encoding="utf-8")
     good = [g for g, v in rows if v and all(x == 1 for x in v)]

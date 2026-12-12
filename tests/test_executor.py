@@ -227,12 +227,34 @@ class StepGap(unittest.TestCase):
         ex, _, gaps = self.stepper([100, 100, 100, 100, 100, 102, 103])
         self.assertEqual(gaps[-1], 25.0)                                               # 31 时走了两帧：下一步直接 25
 
-    def test_merged_taps_lengthen_by_eight_and_are_not_undone_at_once(self):
-        """两下只算了一下（游戏在跑）→ 补暂停 → 间隔加 8。以前紧接着又因为“走了两帧”减 3，实际只加了 5（审计 C14）。"""
+    def test_a_missed_pause_tap_lengthens_the_hold_not_the_gap(self):
+        """步进后游戏在跑 = 暂停那一下游戏没认到。真机 2026-12-12（120 帧的电脑，暂停键只按 8 毫秒）452 次步进里 8 次，
+        每次多跑三四帧。补按暂停以后把按住的时间加长一个渲染帧；间隔不动——以前一律加 8 毫秒，对两个键的按法没用，
+        还更容易一步两帧。"""
         ex, end, gaps = self.stepper([101, 104, 105], states=["running", "paused", "paused"])
         self.assertEqual(end, 105)
-        self.assertEqual(gaps, [25.0, 25.0, 33.0])                                     # 第 3 次用的是 25 + 8
-        self.assertEqual(ex.gap, 30.0)                                                 # 正常走了一步：往回收 3
+        self.assertEqual(gaps, [25.0, 25.0, 25.0])
+        self.assertEqual(ex.gap, 25.0)
+        self.assertEqual(ex.hold, 15.5 + 9.0)
+        ex, _, _ = self.stepper([101, 104, 106, 109, 110, 113, 114], states=["running", "paused"] * 3 + ["paused"])
+        self.assertEqual(ex.hold, 30.0)                                                # 加到 30 毫秒为止（以前一直按这么久）
+
+    def test_same_key_mode_still_lengthens_the_gap_too(self):
+        """同一个键按两下：两下还可能挨得太近被并成一下，间隔照旧加 8，之后每正常走一步收回 3（审计 C14）。"""
+        ex, end, gaps = self.stepper([101, 104, 105], states=["running", "paused", "paused"], step_mode="same_key")
+        self.assertEqual(gaps, [25.0, 25.0, 33.0])
+        self.assertEqual(ex.gap, 30.0)
+        self.assertEqual(ex.hold, 15.5 + 9.0)
+
+    def test_hold_is_a_frame_and_a_half_plus_two(self):
+        """暂停键按住多久跟着渲染帧走（min_gap_ms 是一个渲染帧）：比一帧短游戏可能看不到，所以一个半帧再加 2 毫秒；
+        最多 30 毫秒；key_hold_ms 是下限。"""
+        def hold(**kw):
+            return self.stepper([101], **kw)[0].hold
+        self.assertEqual(hold(), 15.5)                                                 # 120 / 144 帧：一帧按 9 毫秒算
+        self.assertEqual(hold(min_gap_ms=17.0), 27.5)                                  # 60 帧，或读不到帧率
+        self.assertEqual(hold(min_gap_ms=34.0), 30.0)                                  # 30 帧：封顶
+        self.assertEqual(hold(key_hold_ms=20), 20.0)
 
     def test_two_double_steps_in_a_row_shorten_the_gap(self):
         """真机 2026-12-12（第三台机器，144 帧垂直同步）：平时的间隔下一步走两帧（57 次里 47 次），一半的组超 1 帧。

@@ -40,6 +40,45 @@ class PanelDry(unittest.TestCase):
         self.assertIn("结果：完成", text)
         self.assertIn("部署 可露希尔 (3,3) 上", text)
 
+    def test_runs_the_axis_it_checked_even_if_the_file_changes_before_the_run(self):
+        """Dot 2026-12-12：点“开始”时先读轴、检查、等人确认，以前真正开跑时又按路径重读一遍；这中间（确认框开着的时候）
+        文件被另存成另一条合法的轴，跑的就是没检查、没确认过的那条。现在跑检查过的那一份。"""
+        import tempfile
+        from unittest import mock
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"没有图形界面：{e}")
+        root.withdraw()
+        from arkautoplay import panel as P
+        from arkautoplay import winapi
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", lambda *_a: Path(d)), \
+                mock.patch.object(P.Panel, "connect", lambda self: None), \
+                mock.patch.object(winapi, "cursor_in_corner", lambda px=5: False), \
+                mock.patch.object(winapi, "key_pressed", lambda k: False):
+            axis = Path(d) / "轴.txt"
+            axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n", encoding="utf-8")
+
+            def resaved(self):                                   # 检查之后、开跑之前：同一路径存成了另一条轴
+                axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 上\n", encoding="utf-8")
+                return True
+            with mock.patch.object(P.Panel, "apply_stop_key", resaved):
+                p = P.Panel(root)
+                p.v_axis.set(str(axis))
+                p.v_mode.set("dry")
+                p.start()
+            t0 = time.time()
+            while p.worker is not None and time.time() - t0 < 60:
+                root.update()
+                time.sleep(0.02)
+            root.update()
+            text = p.logbox.get("1.0", "end")
+            p.close()
+        self.assertIn("结果：完成", text)
+        self.assertIn("部署 伊内丝 (4,3) 右", text)
+        self.assertNotIn("部署 伊内丝 (4,3) 上", text)
+
     def test_stop_key_field(self):
         """面板改急停键：游戏的键（E）不收、退回原来的；K 能用，看门线程换上并记进配置。配置写到临时目录。"""
         import json

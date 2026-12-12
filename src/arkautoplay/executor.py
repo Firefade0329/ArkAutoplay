@@ -157,7 +157,7 @@ class Settings:
     #                                 以前空一步就加长，正是越调越超的原因（第二次全量审计；用户 2026-12-09 定）。
     #                                 只往短调：连着两次一步走两帧就收短 8 毫秒（真机 2026-12-12 第三台机器，见 _step_to）
     min_gap_ms: float = 9.0         # 间隔下限：一个渲染帧（开跑前按游戏帧率改），太短两下会落进同一渲染帧
-    key_hold_ms: int = 8            # 步进时暂停键按下多久松开（same_key 模式两下都是）；越短，游戏实际跑的时间越接近步进间隔
+    key_hold_ms: int = 8            # 步进时暂停键按住时间的下限。实际按多久由执行器按渲染帧算（Executor.hold：一个半渲染帧 + 2 毫秒）
     settle_ms: int = 700            # 按暂停键后最多等多久确认状态
     settle_guard_ms: int = 80       # 按暂停键后这么久之内的读数不算（时钟读数有延迟；真机 step-test 量了再调）
     settle_span_ms: int = 40        # “暂停且帧不变”要连续看到这么久
@@ -199,6 +199,7 @@ class StepError(RuntimeError):
 
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
 DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
+HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
 RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行（至少 1 秒）比这个快就提醒可能开了二倍速（一倍速 30，短段的误差到过 34）
 
@@ -241,6 +242,10 @@ class Executor:
         self.learned = False
         self.occupied = set()
         self.gap = max(self.s.step_gap_ms, self.s.min_gap_ms)
+        # 步进时暂停键按住多久：一个半渲染帧再加 2 毫秒（min_gap_ms 就是一个渲染帧，开跑前按游戏帧率设），不超过 HOLD_MAX_MS。
+        # 120 / 144 帧是 15.5 毫秒，60 帧或读不到帧率是 27.5 毫秒。比一个渲染帧短游戏可能看不到这一下；太长有的电脑上一步走两帧
+        # （那时靠 _step_to 收短间隔补回来）。key_hold_ms 是下限。
+        self.hold = min(HOLD_MAX_MS, max(float(self.s.key_hold_ms), 1.5 * self.s.min_gap_ms + 2.0))
         self._empty_run = 0                                 # 连着空了几步（步进间隔怎么调看它）
         self._base_gap = self.gap                           # 平时用的间隔；连着两次“一步两帧”会把它收短
         self._double_run = 0                                # 连着几次“一步走了两帧以上”
@@ -619,8 +624,11 @@ class Executor:
     def _tap_step(self):
         """取消暂停 → 跑 gap 毫秒 → 暂停。two_keys：ESC 按下取消暂停、暂停键按下再暂停，两个键最后一起松开，
         第二下不用等第一下松开（参考帧操小助手的过帧做法）。
-        暂停键按下后只按 key_hold_ms（8 毫秒）就松开。以前按 30 毫秒：真机 2026-12-12 一台机器上屏幕显示游戏跑了
-        约 35–75 毫秒（间隔 25 + 这 30），一步走两帧；推断这台机器上暂停键是松开时才生效（没实测），按得越久跑得越久。
+        暂停键按下后按住 self.hold 毫秒再松开（一个半渲染帧多一点，见 __init__）。按多久两头都吃过亏：
+        - 30 毫秒：真机 2026-12-12 第三台电脑（144 帧垂直同步）屏幕显示游戏跑了约 35–75 毫秒（间隔 25 + 这 30），一步走两帧；
+          推断那台电脑上暂停键是松开时才生效（没实测），按得越久跑得越久。
+        - 8 毫秒：另一台电脑（120 帧，一个渲染帧 8.33 毫秒）452 次步进里有 8 次这一下游戏没认到，游戏接着跑了三四帧，
+          6 次长运行每次都因此“超了 3 帧”停下。推断游戏每个渲染帧看一次键盘，按下和松开落在同一帧里就看不到（没实测）。
         第二下照样查前台、急停、甩角；被拦下（或系统报错）时交给 _pause_if_running：只在条件都满足时补按一次暂停。"""
         gap = max(self.gap, self.s.min_gap_ms)
         if self.s.step_mode == "two_keys":
@@ -628,7 +636,7 @@ class Executor:
                 self.inp.key_down(self.s.unpause_key, tap=True)
                 precise_sleep(gap)
                 self.inp.key_down(self.s.pause_key, tap=True)
-                precise_sleep(self.s.key_hold_ms)
+                precise_sleep(self.hold)
             except (OSError, Abort, KeyboardInterrupt):
                 self._key_up_quiet(self.s.unpause_key)       # 先松开按着的键，再决定补不补暂停（审计 F07）
                 self._key_up_quiet(self.s.pause_key)
@@ -639,10 +647,10 @@ class Executor:
                 self._key_up_quiet(self.s.unpause_key)
                 self._key_up_quiet(self.s.pause_key)
         else:
-            self.inp.key(self.s.pause_key, hold_ms=self.s.key_hold_ms)
+            self.inp.key(self.s.pause_key, hold_ms=self.hold)
             try:
                 precise_sleep(gap)
-                self.inp.key(self.s.pause_key, hold_ms=self.s.key_hold_ms)
+                self.inp.key(self.s.pause_key, hold_ms=self.hold)
             except (OSError, Abort, KeyboardInterrupt):
                 self._release_inputs()
                 self._pause_if_running()
@@ -773,7 +781,12 @@ class Executor:
                 nxt, st = self._settle(time.perf_counter())
                 if st != "paused":
                     raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
-                self.gap = min(self.gap + 8, 100)            # 两下挨得太近：放长；下面不再按“走了几帧”调（以前紧接着又减 3）
+                if self.hold < HOLD_MAX_MS:                  # 暂停那一下没被认到：按得不够久（真机 8 次都是这样），多按一个渲染帧
+                    new = min(self.hold + self.s.min_gap_ms, HOLD_MAX_MS)
+                    self.log(f"  步进时暂停键这一下游戏没认到：按住的时间 {self.hold:g} → {new:g} 毫秒")
+                    self.hold = new
+                if self.s.step_mode != "two_keys":           # 同一个键按两下：还可能是两下挨得太近被并成一下，间隔也放长
+                    self.gap = min(self.gap + 8, 100)        # （two_keys 的两下是两个键，不会并；以前一律加 8，对它没用还更容易一步两帧）
                 self._empty_run = self._double_run = 0
                 self.last_advs.append(nxt - cur)
                 cur = nxt
@@ -1300,7 +1313,7 @@ class Executor:
                 cur = self._step_to(target, cur)
                 self.bar.at(cur)
                 rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1),
-                           step_adv=list(self.last_advs), hold_ms=self.s.key_hold_ms)
+                           step_adv=list(self.last_advs), hold_ms=round(self.hold, 1))
                 late = cur - target
                 if late > 0:
                     self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")

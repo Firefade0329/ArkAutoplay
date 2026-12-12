@@ -102,7 +102,7 @@ class NullInput(InputBackend):
             self.records.append(("key", name))
         else:
             self._rec("key", name)
-        self._toggle(name, hold_ms <= 15)
+        self._toggle(name, hold_ms < 30)                    # 比平常那一下（30 毫秒）短的都算步进的快按
 
     def key_down(self, name, tap=False, force=False):
         if name in self.held:                             # 没松开又按：游戏不会再认一次（自动重复不算）

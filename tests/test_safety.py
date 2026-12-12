@@ -87,7 +87,7 @@ class FakeW:
 
     def key(self, name, hold_ms=30):
         if name in ("space", "esc"):
-            self._toggle(tap=hold_ms <= 15)
+            self._toggle(tap=hold_ms < 30)
         self._after("key", name)
 
     def touch_tap_client(self, hwnd, x, y):
@@ -1738,16 +1738,16 @@ class Feedback1212(unittest.TestCase):
 
     ex_with = Gate.ex_with
 
-    def test_step_releases_the_pause_key_after_a_short_hold(self):
-        """步进：ESC 按下 → 等间隔 → 暂停键按下 → 只按 key_hold_ms 就松开。以前暂停键按 30 毫秒，那台机器上屏幕显示
-        游戏跑了约 35–75 毫秒，一步走两帧（推断：暂停键松开时才生效）。"""
+    def test_step_holds_the_pause_key_for_ex_hold(self):
+        """步进：ESC 按下 → 等间隔 → 暂停键按下 → 按住 ex.hold 毫秒再松开。按 30 毫秒时第三台电脑一步走两帧；
+        改成 8 毫秒后另一台 120 帧的电脑偶尔按不上（比一个渲染帧短）。现在是一个半渲染帧加 2 毫秒。"""
         import arkautoplay.executor as EX
         ex, fw = self.ex_with(FakeClock(paused=True))
         slept = []
         with mock.patch.object(EX, "precise_sleep", slept.append):
             ex._tap_step()
-        self.assertEqual(slept, [ex.gap, ex.s.key_hold_ms])
-        self.assertLessEqual(ex.s.key_hold_ms, 10)
+        self.assertEqual(slept, [ex.gap, ex.hold])
+        self.assertTrue(ex.s.min_gap_ms < ex.hold < 30, ex.hold)                         # 比一个渲染帧长，比以前的 30 短
         self.assertEqual([e[1:] for e in fw.sent], [("down", "esc"), ("down", "space"), ("up", "esc"), ("up", "space")])
 
     def test_fast_segment_gets_a_note_and_nothing_else(self):
