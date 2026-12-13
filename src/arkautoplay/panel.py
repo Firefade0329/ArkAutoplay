@@ -4,14 +4,16 @@
 - 报轴（默认）：人自己打，程序读游戏时钟，在游戏上面开一个小窗，提前列出后面几步做什么、还有多久（caller.py、callwin.py）。
   不发任何输入，所以急停键和鼠标甩角这时不管用，点“停止”就行。重开、开关暂停菜单都自己接上。
 - 实战：会发键鼠。开始后面板变成鼠标穿透（免得拖卡划过面板被面板截走），这时只能用急停键或鼠标甩到左上角停。
-  一局结束（打完、失败、重开、中途停下）以后自动等下一局，开局就从第 1 组打（self.next_live；用户 2026-12-13 要的）。
-  按急停、点“停止”、换模式就不等了。等的时候面板和平时一样能点，不发任何输入。
+  一局结束（打完、失败、重开、超帧）以后自动等下一局，开局就从第 1 组打（用户 2026-12-13 要的）。
+  这时没有人点确认，所以许可管得严（Grant）：只有人点“开始”并确认才有；绑着那扇游戏窗口、那个时钟、那份轴、那套设置和
+  键位，哪样变了都作废；急停、点“停止”、出错停下、进打包或选轴、等太久也作废。作废以后要打就再点“开始”。
 - 离线演练：不连游戏，用模拟时钟把整条轴走一遍，看流程和每步的坐标。
 """
 from __future__ import annotations
 
 import json
 import queue
+from dataclasses import dataclass, replace
 import sys
 import threading
 import time
@@ -23,16 +25,30 @@ from tkinter.scrolledtext import ScrolledText
 from arkautoplay import axis as AX
 from arkautoplay.caller import left_text, time_text
 from arkautoplay.paths import DATA, work_dir
-from arkautoplay.rounds import RoundWatch
+from arkautoplay.rounds import FrameTrack
 
 MODES = (("watch", "报轴（只提示，不发输入）"), ("live", "实战（发键鼠）"), ("dry", "离线演练（不连游戏）"))
 # “暂停中直接点”（click）不再列：游戏目前不支持，暂停时点不中单位（用户 2026-12-09）。以前选过它的配置会回到默认的触摸注入；
 # 哪天游戏支持了，命令行的 --select click 还留着。
 SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"))
+WAIT_MAX_S = 600              # 实战结束后最多等这么久的下一局；再久多半是去干别的了
 PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
+
+
+@dataclass
+class Grant:
+    """人点“实战 → 确认”给的许可：照着同样的东西，下一局可以自动开始。哪样对不上都不算数。"""
+    hwnd: int
+    pid: int | None
+    clock: object
+    axis_path: str
+    sha: str
+    settings: object              # 点开始时的 Settings（没被开跑时的核对改过）
+    keys: dict                    # 游戏里的键位和区服（读到的）
+    waiting_since: float | None = None      # 从什么时候起在等下一局；这一局还在打是 None
 
 
 class Panel:
@@ -55,8 +71,10 @@ class Panel:
         self.axis = None
         self.panel_hwnd = None
         self.mode = ""                                        # 正在跑（或上一次跑）的是哪种模式
-        self.next_live = False                                # 实战结束了，在等下一局
-        self.rounds = RoundWatch()                            # 一直看着时钟，认新的一局
+        self.grant = None                                     # 自动接下一局的许可（Grant）；None 是没有
+        self.starting = False                                 # 正在启动实战：这一会儿急停也要管用
+        self.track = FrameTrack()                             # 一直看着时钟，认新的一局
+        self._poll_said = ""
         self.callwin = None
         self.call_pos = cfg.get("call_pos")
 
@@ -88,6 +106,7 @@ class Panel:
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
+        self.v_auto = tk.StringVar(value="")
 
         ttk.Label(f, textvariable=self.v_clock, font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Label(f, textvariable=self.v_next, font=("Microsoft YaHei UI", 11), wraplength=460).grid(row=1, column=0, columnspan=4, sticky="w")
@@ -149,18 +168,25 @@ class Panel:
         ttk.Button(r, text="标定侧视", command=self.calib).pack(side="left", padx=4)
         ttk.Button(r, text="格子图", command=self.grid_map).pack(side="left", padx=4)
         ttk.Button(r, text="打包日志", command=self.pack_logs).pack(side="left", padx=4)
-        ttk.Label(f, textvariable=self.v_hot, foreground="#a33").grid(row=7, column=0, columnspan=4, sticky="w")
+        r = ttk.Frame(f)
+        r.grid(row=7, column=0, columnspan=4, sticky="w")
+        ttk.Label(r, textvariable=self.v_hot, foreground="#a33").pack(anchor="w")
+        ttk.Label(r, textvariable=self.v_auto, foreground="#06c", wraplength=460).pack(anchor="w")
 
         self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
         self.logbox.grid(row=8, column=0, columnspan=4, sticky="nsew")
         f.rowconfigure(8, weight=1)
         f.columnconfigure(0, weight=1)
 
+        # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
+        for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
+                  self.v_shots, self.v_fast, self.v_select, self.v_server, self.v_menu_check):
+            v.trace_add("write", lambda *_a: self._revoke("改了设置"))
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._start_hotkey()
         self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“报轴”对时，再用“实战”。说明见 README（一页）和 docs 文件夹。")
-        root.after(300, self.connect)
-        root.after(50, self.poll)
+        self._show_auto()
+        self._after = [root.after(300, self.connect), root.after(50, self.poll)]
 
     # —— 杂项 ——
     def _load_cfg(self):
@@ -211,8 +237,9 @@ class Panel:
             self.hotkey = None
 
     def _armed(self):
-        """急停什么时候管用：实战、离线演练在跑，或者在等下一局。报轴不发输入，不管（人自己打的时候鼠标会到处跑）。"""
-        return (self.worker is not None and self.mode != "watch") or self.next_live
+        """急停什么时候管用：实战、离线演练在跑，正在启动实战，或者手里有自动接下一局的许可（从点“开始”到作废一直算，
+        一局收尾、等下一局、下一局启动，中间没有空当）。报轴不发输入，不管（人自己打的时候鼠标会到处跑）。"""
+        return (self.worker is not None and self.mode != "watch") or self.starting or self.grant is not None
 
     def _show_hot(self):
         self.v_hot.set(f"急停（实战用）：游戏在前台时按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角。点“开始”以后才管用")
@@ -233,6 +260,7 @@ class Panel:
             self.log(problem)
             self.v_stop.set(self.stop_key.upper())
             return False
+        self._revoke("改了急停键")
         self.stop_key = k
         self.v_stop.set(k.upper())
         if self.hotkey is not None:
@@ -262,6 +290,7 @@ class Panel:
             if self.worker is None and self.hwnd is not None:   # 游戏关了：旧窗口和时钟作废（审计 F10）
                 if self.clock is not None:
                     self.clock.stop()
+                self._changed_game()
                 self.hwnd, self.clock = None, None
             return
         alive = self.clock is not None and self.clock.error is None and self.clock._thread is not None and self.clock._thread.is_alive()
@@ -274,6 +303,7 @@ class Panel:
             if self.clock.error:
                 self.log(f"时钟坏了（{self.clock.error}），重新连接")
             self.clock.stop()
+        self._changed_game()
         try:
             _, _, w, h = winapi.client_rect(hwnd)
         except OSError as e:
@@ -285,7 +315,25 @@ class Panel:
         self.clock = SealClock(hwnd=hwnd, log=self.log)
         self.clock.start()
 
+    def _changed_game(self):
+        """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
+        self.track = FrameTrack()
+        self._revoke("换了游戏窗口或者时钟重新连过")
+
     def poll(self):
+        """每 0.05 秒刷新一次。出了没料到的错：许可作废、说一句，接着刷新（停了刷新，面板就不动了；外部审计 2026-12-13 A12）。"""
+        try:
+            self._poll()
+        except Exception as e:  # noqa: BLE001
+            self._revoke("面板刷新出错")
+            said = f"{type(e).__name__}: {e}"
+            if said != self._poll_said:
+                self._poll_said = said
+                self.log(f"面板刷新出错：{said}")
+        finally:
+            self._after[1] = self.root.after(50, self.poll)
+
+    def _poll(self):
         if self.panel_hwnd is None:                    # 在主线程里取面板窗口句柄，给急停看门线程用
             self.panel_hwnd = self._panel_hwnd()
         try:
@@ -311,10 +359,11 @@ class Panel:
             else:
                 self.v_clock.set(f"时钟：{'不在战斗' if not r.in_battle else '读不到'}  [{r.source}] {r.note[:40]}")
             self._show_next(r.frame)
-        if self.stop_event.is_set() and self.worker is None:
-            self._stop_waiting("停了")
-            self.stop_event.clear()
-        self.root.after(50, self.poll)
+        if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
+            self._revoke("停了")
+        g = self.grant
+        if g is not None and g.waiting_since is not None and time.monotonic() - g.waiting_since > WAIT_MAX_S:
+            self._revoke(f"等了 {WAIT_MAX_S // 60} 分钟没等到下一局")
 
     def _show_next(self, frame):
         s = self.status
@@ -330,33 +379,87 @@ class Panel:
             self.v_prog.set(f"进度 {s.get('idx', 0) + 1}/{s.get('total', 0)} 组" + (f"   步进间隔 {s['gap']} 毫秒" if "gap" in s else ""))
 
     # —— 实战：一局结束后等下一局 ——
-    def _watch_rounds(self, r):
-        """每次刷新都喂时钟读数；等下一局时认到新的一局就自动开始（认法和依据见 rounds.py）。"""
-        new = self.rounds.feed(r)
-        if not self.next_live:
+    def _show_auto(self, why=""):
+        """“重开自动接上”那一行：现在会不会自动打、照什么打、怎么停。一直显示着，不会被别的提示盖掉。"""
+        g, key = self.grant, self.stop_key.upper()
+        if g is None:
+            self.v_auto.set("实战重开自动接上：没开" + (f"（{why}）。要打就点“开始”" if why else ""))
             return
-        if self.v_mode.get() != "live":
-            self._stop_waiting("换了模式")
-        elif new and self.worker is None and not self.stop_event.is_set():
-            self.log("新的一局开始了，自动从第 1 组打")
-            self.start(again=True)
-            self.next_live = False                            # 启动完才清：启动的那一会儿急停也要管用（_armed）
+        doing = "在等下一局，开局就从第 1 组打" if g.waiting_since is not None else "开着，这一局结束后等下一局"
+        self.v_auto.set(f"实战重开自动接上：{doing}。轴 {Path(g.axis_path).name}，偏移 {g.settings.frame_offset}。"
+                        f"不打了：游戏或面板在前台时按 {key}，或点“停止”；去打别的关之前一定要停")
 
-    def _wait_next(self, rep):
-        """实战这一局结束了：能接着等下一局就等。急停、点了停止、系统拒绝输入、键没松开、程序出错的，不等。"""
-        result = str(rep.get("result") or "")
-        if (self.mode != "live" or self.stop_event.is_set() or (rep.get("info") or {}).get("stuck_inputs")
-                or not result.startswith(("完成", "停止", "出错停下（"))):
+    def _revoke(self, why):
+        """许可作废：不再自动开始。要打就人再点“开始”。"""
+        if self.grant is None:
             return
-        self.next_live = True
-        self.v_next.set(f"在等下一局：重开以后自动从第 1 组打。不想打了按 {self.stop_key.upper()} 或点“停止”")
-        self.log(f"在等下一局：开局就自动从第 1 组打，轴文件改了也会重新读。不想打了按 {self.stop_key.upper()} 或点“停止”")
-
-    def _stop_waiting(self, why):
-        if self.next_live:
-            self.next_live = False
+        waiting = self.grant.waiting_since is not None
+        self.grant = None
+        self._show_auto(why)
+        if waiting:
             self.v_next.set("下一步：—")
-            self.log(f"{why}，不再自动接下一局。要打就再点“开始”")
+        self.log(f"{why}：不再自动接下一局。要打就再点“开始”")
+
+    def _watch_rounds(self, r):
+        """每次刷新都喂时钟读数；在等下一局时认到新的一局就自动开始（认法和依据见 rounds.py）。"""
+        _, event = self.track.feed(r)
+        g = self.grant
+        if event != "new" or g is None or g.waiting_since is None or self.worker is not None:
+            return
+        if not self.track.sure:
+            self._revoke("像是新的一局，可上一局停在 40 秒的整数倍附近，分不清是不是关了暂停菜单")
+            return
+        why = self._not_same(g)
+        if why:
+            self._revoke(why)
+            return
+        self.log("新的一局开始了，自动从第 1 组打")
+        self._next_round(g)
+
+    def _not_same(self, g):
+        """和人确认的时候比，有没有哪样变了；没有给空串。"""
+        from arkautoplay import winapi
+        if self.stop_event.is_set():
+            return "停了"
+        if self.hotkey is None or not self.hotkey.thread.is_alive():
+            return "急停看门没在运行"
+        if g.clock is not self.clock or g.hwnd != self.hwnd or winapi.window_pid(g.hwnd) != g.pid:
+            return "游戏窗口变了"
+        if winapi.foreground() != g.hwnd:
+            return "开局的时候游戏不在前台"
+        return ""
+
+    def _next_round(self, g):
+        try:
+            ax = AX.load(g.axis_path)
+        except (AX.AxisError, OSError) as e:
+            self._revoke(f"轴读不了（{e}）")
+            return
+        if ax.sha256 != g.sha:
+            self._revoke("轴文件改过了，点“开始”用新的")
+            return
+        self.v_from.set("1")
+        why = self._launch("live", replace(g.settings, start_group=0, again=True), ax, g.axis_path, keys=g.keys)
+        if why:
+            self._revoke("没能自动接上：" + why)
+        elif self.grant is not None:
+            self.grant.waiting_since = None
+            self._show_auto()
+
+    def _after_round(self, rep):
+        """实战这一局结束了：只有“打完了、这一局没了、超帧、晚了”（executor.GO_ON）才接着等下一局，别的都要人看一眼再开始。"""
+        from arkautoplay.executor import GO_ON
+        if self.grant is None:
+            return
+        if self.stop_event.is_set():
+            self._revoke("停了")
+        elif rep.get("end") not in GO_ON or (rep.get("info") or {}).get("stuck_inputs"):
+            self._revoke("这一局是出错停下的")
+        else:
+            self.grant.waiting_since = time.monotonic()
+            self._show_auto()
+            self.v_next.set("在等下一局")
+            self.log(f"在等下一局：开局就自动从第 1 组打。不想打了按 {self.stop_key.upper()} 或点“停止”")
 
     # —— 轴 ——
     def pick_axis(self):
@@ -365,6 +468,7 @@ class Panel:
         cur = self.v_axis.get().strip()
         if cur and Path(cur).parent.is_dir():
             start_dir = Path(cur).parent
+        self._revoke("去选轴了")
         p = filedialog.askopenfilename(title="选轴文件", initialdir=str(start_dir),
                                        filetypes=(("轴", "*.txt *.csv *.tsv *.json"), ("全部", "*.*")))
         if p:
@@ -399,100 +503,135 @@ class Panel:
         return self.axis
 
     # —— 运行 ——
-    def _refuse(self, msg, again):
-        """开始不了。自动接上时不弹框（人在打游戏，弹框会抢走键盘），写进日志。"""
-        if again:
-            self.log("没能自动接上：" + msg)
-        else:
-            messagebox.showwarning("ArkAutoplay", msg)
-
-    def start(self, again=False):
-        """again：面板认到新的一局自动开始的（_watch_rounds）：不问、不切窗口、从第 1 组开始。"""
-        if self.worker is not None:
-            self.log("已经在跑了")
-            return
-        if not again:
-            self.next_live = False
-        checked = self.check_axis()                           # 这一下读到、检查过的轴就是要跑的那份：下面不再重读文件
-        if checked is None:
-            self._refuse("轴没载入或有问题，看日志", again)
-            return
-        if not self.apply_stop_key():
-            self._refuse("急停键不能用，看日志", again)
-            return
-        mode = self.v_mode.get()
-        if mode != "dry":
-            self.connect()                               # 每次都核对：游戏重开、时钟坏了会重新连（审计 F10）
-            if self.hwnd is None or self.clock is None:
-                self._refuse("没找到游戏窗口", again)
-                return
-        if mode == "live" and (self.hotkey is None or not self.hotkey.thread.is_alive()):
-            self._refuse("急停看门没在运行（看面板上的红字），不能用实战：实战开始后面板点不动，"
-                         "没有急停就停不下来。重开面板再试", again)
-            return
-        if mode == "live" and not again:
-            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n"
-                                       f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到屏幕左上角；\n"
-                                       "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
-                                       "· 可以在编队界面或战斗开始前点开始，它会等战斗开始；\n"
-                                       f"· 这一局结束以后会自动等下一局，重开就从第 1 组打。不想再打了按 {self.stop_key.upper()} 或点“停止”"
-                                       "（去打别的关之前一定要停）。\n\n继续？"):
-                return
-        if again:
-            self.v_from.set("1")
-        from arkautoplay.cli import build_run
-        from arkautoplay.executor import Settings
+    def _settings(self):
+        """面板上填的 → Settings。"""
+        from arkautoplay.executor import Settings, simple_mode
         s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 3), frame_offset=self._num(self.v_offset, 0),
                      auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
                      save_shots=bool(self.v_shots.get()), fast_drag=bool(self.v_fast.get()),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
                      stop_key=self.stop_key, server=self._server(),
-                     menu_check=self._menu_mode(), again=again, beep=bool(self.v_beep.get()))
+                     menu_check=self._menu_mode(), beep=bool(self.v_beep.get()))
         if self.v_simple.get():                               # 简易模式：提前量不自动调、不截图核对、超帧照做（executor.simple_mode）
-            from arkautoplay.executor import simple_mode
             simple_mode(s)
+        return s
+
+    def start(self):
+        if self.worker is not None:
+            self.log("已经在跑了")
+            return
+        self._revoke("重新点了“开始”")
+        checked = self.check_axis()                           # 这一下读到、检查过的轴就是要跑的那份：下面不再重读文件
+        if checked is None:
+            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看日志")
+            return
+        if not self.apply_stop_key():
+            messagebox.showwarning("ArkAutoplay", "急停键不能用，看日志")
+            return
+        mode = self.v_mode.get()
+        if mode != "dry":
+            self.connect()                               # 每次都核对：游戏重开、时钟坏了会重新连（审计 F10）
+            if self.hwnd is None or self.clock is None:
+                messagebox.showwarning("ArkAutoplay", "没找到游戏窗口")
+                return
+        if mode == "live" and (self.hotkey is None or not self.hotkey.thread.is_alive()):
+            messagebox.showwarning("ArkAutoplay", "急停看门没在运行（看面板上的红字），不能用实战：实战开始后面板点不动，"
+                                   "没有急停就停不下来。重开面板再试")
+            return
+        s = self._settings()
+        if mode == "watch" and s.start_group:
+            self.log("报轴每一局都从头报，不看“从第几组”")
+            s.start_group = 0
+        path = self.v_axis.get().strip()
+        if mode == "live":
+            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n"
+                                       f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角；\n"
+                                       "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
+                                       "· 可以在编队界面或战斗开始前点开始，它会等战斗开始；\n"
+                                       f"· 这一局打完、失败、重开或者超帧停下以后，它会等下一局，认出开局就从第 1 组打。程序认不出你进的是哪一关，"
+                                       f"去打别的关之前一定要停：按 {self.stop_key.upper()}（游戏或面板在前台时）或点“停止”。\n\n继续？"):
+                return
+        self.stop_event.clear()                               # 急停信号只在这里清：人刚刚点了“开始”
+        self.starting = mode == "live"
+        try:
+            why = self._launch(mode, replace(s), checked, path)
+            if why:
+                self.log("没开始：" + why)
+                return
+            if mode == "live":
+                self._give_grant(path, checked, s)
+        finally:
+            self.starting = False
+
+    def _give_grant(self, path, ax, s):
+        """实战开始了：给自动接下一局的许可。键位没读到（用的默认键）、认不出窗口是谁的，就不给。"""
+        from arkautoplay import winapi
+        keys = self._keys_of(self.ex)
+        pid = winapi.window_pid(self.hwnd)
+        if keys is None or pid is None or not ax.sha256:
+            self._show_auto("没读到游戏自己的键位设置" if keys is None else "认不出游戏窗口")
+            return
+        self.grant = Grant(self.hwnd, pid, self.clock, path, ax.sha256, s, keys)
+        self._show_auto()
+
+    @staticmethod
+    def _keys_of(ex):
+        g = (getattr(ex, "info", None) or {}).get("game_settings")
+        return {"server": g.get("server"), "keys": g.get("keys")} if g else None
+
+    def _launch(self, mode, s, ax, path, keys=None):
+        """开始跑（人点的和自动接上的都走这里）。成了给空串，没成给原因。keys：自动接上时游戏键位要和人确认那时候一样。"""
+        from arkautoplay import build_label
+        from arkautoplay.cli import build_run
         self._save_cfg()
-        if not again:                                         # 自动接上时不清：这时按下的急停要算数，跑起来第一件事就是停
-            self.stop_event.clear()
-        logs = work_dir("logs")
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.logfile = (logs / f"run-{stamp}-{mode}.txt").open("w", encoding="utf-8")
-        self.report_path = logs / f"run-{stamp}-{mode}.json"
+        try:
+            logs = work_dir("logs")
+            logfile = (logs / f"run-{stamp}-{mode}.txt").open("w", encoding="utf-8")
+        except OSError as e:
+            return f"日志文件建不了（{e}）"
+        report_path = logs / f"run-{stamp}-{mode}.json"
 
         def runlog(msg):
             self.log(msg)
             try:
-                self.logfile.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-                self.logfile.flush()
+                logfile.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+                logfile.flush()
             except (OSError, ValueError):
                 pass
 
-        from arkautoplay import build_label
         runlog(f"ArkAutoplay {build_label()}")                # 每次运行的日志开头都写是哪一版（命令行那边也写）
+        cleanup = None
         try:
-            self.ex, self.cleanup = build_run(self.v_axis.get().strip(), mode, s, runlog, self._on_status, self.stop_event,
-                                              clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
-                                              report_path=self.report_path, axis=checked)
+            ex, cleanup = build_run(path, mode, s, runlog, self._on_status, self.stop_event,
+                                    clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
+                                    report_path=report_path, axis=ax)
+            if keys is not None and self._keys_of(ex) != keys:
+                raise SystemExit("游戏里的键位和确认的时候不一样了")
         except (SystemExit, Exception) as e:  # noqa: BLE001
+            if cleanup is not None:
+                cleanup()
             runlog(f"开始不了：{e}")                           # 也写进日志文件：打包发回来时能看到为什么没开跑
-            self.logfile.close()
-            return
+            logfile.close()
+            return str(e) or type(e).__name__
+        self.ex, self.cleanup, self.logfile, self.report_path = ex, cleanup, logfile, report_path
         runlog({"dry": "离线演练开始（模拟时钟）", "watch": "报轴开始：不发任何输入，重开会自己接上，点“停止”结束",
-                "live": "实战开始"}[mode])
+                "live": "实战开始" + ("（重开自动接上）" if s.again else "")}[mode])
         self.mode, self.status = mode, {}
         if mode == "watch":
             self._open_callwin()
         if mode == "live":
             from arkautoplay import winapi
             ph = self._panel_hwnd()
-            if ph:
-                winapi.set_click_through(ph, True)
-            if not again:
+            if ph and not winapi.set_click_through(ph, True):
+                self.log("注意：面板没能变成鼠标穿透，别让它挡在战场或卡栏上面")
+            if not s.again:
                 winapi.bring_to_front(self.hwnd)
         self.b_start.state(["disabled"])
         self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
         self.worker.start()
+        return ""
 
     def _open_callwin(self):
         from arkautoplay import winapi
@@ -501,8 +640,12 @@ class Panel:
             rect = winapi.client_rect(self.hwnd)
         except OSError:
             rect = (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-        self.callwin = CallWindow(self.root, [x for _, texts in self.ex.groups for x in texts], rect, self.call_pos)
-        self.log("报轴小窗开了：不在战斗时可以用鼠标拖到顺眼的地方（会记住），战斗里鼠标能穿过去")
+        try:
+            self.callwin = CallWindow(self.root, [x for _, texts in self.ex.groups for x in texts], rect, self.call_pos, rows=self.ex.rows)
+        except Exception as e:  # noqa: BLE001                 # 小窗开不了也照样报（面板上和日志里都有）
+            self.log(f"报轴小窗开不了（{type(e).__name__}: {e}），看面板上的“下一步”")
+            return
+        self.log("报轴小窗开了：第一局开始以前可以用鼠标拖到顺眼的地方（会记住），之后鼠标能穿过去")
 
     def _close_callwin(self):
         if self.callwin is not None:
@@ -516,7 +659,7 @@ class Panel:
     def _work(self):
         try:
             rep = self.ex.run()
-        except Exception as e:  # noqa: BLE001
+        except BaseException as e:  # noqa: BLE001              # 什么错都要报给面板，不然它一直以为还在跑
             rep = {"result": f"程序出错：{type(e).__name__}: {e}"}
         self.q.put(("done", rep))
 
@@ -551,12 +694,12 @@ class Panel:
         self.worker = None
         self.b_start.state(["!disabled"])
         if not closing:
-            self._wait_next(rep)
-            self.stop_event.clear()
+            self._after_round(rep)
 
     def stop(self):
         self.stop_event.set()
         self.log("停止")
+        self._revoke("停了")
 
     # —— 工具按钮 ——
     def pack_logs(self):
@@ -567,6 +710,7 @@ class Panel:
         if self.worker is not None:
             self.log("正在跑，等这次结束（或者先停止）再打包")
             return None
+        self._revoke("去打包日志了")                          # 弹框开着的时候面板还在刷新，不能这时候自己开打
         note = simpledialog.askstring("打包日志", "一句话说明，可以不填直接点确定：\n问题出在第几组、游戏里实际看到了什么", parent=self.root)
         if note is None:                                      # 点了取消
             return None
@@ -661,6 +805,12 @@ class Panel:
 
     def close(self):
         self.stop_event.set()
+        self.grant = None
+        for a in self._after:
+            try:
+                self.root.after_cancel(a)
+            except (tk.TclError, ValueError):
+                pass
         if self.worker is not None:
             self.worker.join(timeout=5)
             try:                                                  # 运行中关窗口：结果写进明细和日志

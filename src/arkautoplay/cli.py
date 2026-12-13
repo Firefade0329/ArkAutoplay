@@ -530,6 +530,8 @@ def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     try:
         g = gamesettings.read(hwnd, settings.server)
     except Exception as e:  # noqa: BLE001
+        if settings.again:                                    # 没有人在旁边确认：不拿默认键位去试（外部审计 2026-12-13 A07）
+            raise SystemExit(f"读游戏设置出错（{e}），自动接上时不用默认键位") from e
         log(f"读游戏设置出错（{e}），用默认键位")
         g = None
     if g is not None:
@@ -615,6 +617,10 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         log("提示：" + w)
     if errs:
         raise SystemExit("轴有问题，先改：\n" + "\n".join(errs))
+    first = ax.groups()[0][0] + ax.offset + settings.frame_offset if ax.steps else 0
+    if first < 0:
+        raise SystemExit(f"偏移太大：第 1 组在第 {ax.groups()[0][0]} 帧，加上偏移（轴里 {ax.offset}，面板或命令行 {settings.frame_offset}）"
+                         f"成了第 {first} 帧，开局之前没法做")
     stop_event = stop_event or threading.Event()
     cleanup = []
     info = {"mode": mode, "clock": clock_kind}
@@ -744,7 +750,7 @@ def _run_body(a, mode, log, logf, rp, stop):
             watcher.stop()
     log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
     logf.close()
-    return 0 if rep.get("result") == "完成" else 1
+    return 0 if rep.get("result") in ("完成", "停止报轴") else 1
 
 
 def cmd_step_test(a):
@@ -1038,7 +1044,7 @@ def main(argv=None):
     p.add_argument("--fpd", type=int)
     p.add_argument("--save-shots", action="store_true")
     p.add_argument("--no-auto-side", action="store_true")
-    p.add_argument("--count", type=int, help="只做几组（同一帧算一组）")
+    p.add_argument("--count", type=int, help="只做几组（同一帧算一组）；报轴时报完这几组就结束")
     p.add_argument("--from", dest="from_group", type=int, help="从第几组开始（从 1 数，日志里“[组 N/总数]”的 N）；战斗中途接着跑必须给")
     p.add_argument("--max-late", type=int, default=2, help="停下时超过目标帧多于这么多帧就停（默认 2，负数 = 不管）")
     p.add_argument("--select", choices=SELECT_CHOICES, default="touch", help=SELECT_HELP)

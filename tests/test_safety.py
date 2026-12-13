@@ -1797,7 +1797,51 @@ class Feedback1212(unittest.TestCase):
         self.assertEqual(after(300, 5.0), 9.0)
         self.assertEqual(after(150, 5.0), 17.0)           # 切回一倍速
         self.assertEqual(len(logs), 2, logs)
-        self.assertIn("回到一倍速", logs[-1])
+        self.assertIn("按一倍速算", logs[-1])
+
+    def test_panel_and_report_show_the_gap_that_was_really_used(self):
+        """外部审计 2026-12-13 A11：二倍速下实际等 12.5 毫秒，面板写 25，明细写的是收短以后下一步要用的 9。"""
+        import arkautoplay.executor as EX
+        ex, fw = self.ex_with(FakeClock(paused=True))
+        ex.s.min_gap_ms = 9.0
+        ex.gap = ex._base_gap = 25.0
+        ex._fast = True
+        shown, slept, at = [], [], [2, 4]
+        ex.status_cb = lambda d: shown.append(d["gap"])
+        ex._gate = lambda *a, **k: Reading(0, True, True, "orange_seal", 0.0)
+        ex._settle = lambda *a, **k: (at.pop(0), "paused")
+        with mock.patch.object(EX, "precise_sleep", slept.append):
+            ex._step_to(4, 0)
+        self.assertEqual((slept[::2], shown, ex.last_gaps, ex.last_advs), ([12.5, 12.5], [12.5, 12.5], [12.5, 12.5], [2, 2]))
+        self.assertEqual(ex._gap_now(), 9.0)                  # 连着两次一步两帧：下一步才收短
+
+
+
+class Audit1213(unittest.TestCase):
+    """外部增量审计（2026-12-13，审到 60dafc6）里和开跑前检查有关的两条。面板、报轴、时钟、步进的在各自的测试文件里。"""
+
+    def test_default_keys_are_never_used_without_a_person_confirming(self):
+        """A07：读游戏设置出错时用默认键位照跑；自动接上的那一局没有人确认，不拿默认键位去试。"""
+        from arkautoplay import cli, gamesettings
+        from arkautoplay.executor import Settings
+        with mock.patch.object(gamesettings, "read", side_effect=OSError("注册表读不了")):
+            logs = []
+            cli.apply_game_settings(Settings(), 1, logs.append)
+            self.assertTrue(any("用默认键位" in x for x in logs))
+            with self.assertRaises(SystemExit):
+                cli.apply_game_settings(Settings(again=True), 1, logs.append)
+
+    def test_an_offset_that_puts_the_first_group_before_the_start_is_refused(self):
+        """A17：偏移太大，第 1 组成了负的帧：以前照样开跑，那一组没有提示就没了。"""
+        from arkautoplay import cli
+        from arkautoplay.executor import Settings
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "轴.txt"
+            p.write_text("卡栏: 伊内丝\n偏移: -2\n60 部署 伊内丝 D5 右\n90 技能 D5\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as e:
+                cli.build_run(p, "dry", Settings(frame_offset=-60), lambda _s: None)
+            self.assertIn("偏移太大", str(e.exception))
+            cli.build_run(p, "dry", Settings(frame_offset=-58), lambda _s: None)[1]()
 
 
 if __name__ == "__main__":

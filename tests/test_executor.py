@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -13,7 +14,7 @@ from arkautoplay import axis as AX  # noqa: E402
 from arkautoplay import vision as V  # noqa: E402
 from arkautoplay.bar import BarTracker  # noqa: E402
 from arkautoplay.cli import check_axis, load_stage  # noqa: E402
-from arkautoplay.clock import FakeClock  # noqa: E402
+from arkautoplay.clock import FakeClock, Reading  # noqa: E402
 from arkautoplay.executor import Executor, Settings  # noqa: E402
 from arkautoplay.hud import Hud  # noqa: E402
 from arkautoplay.inputs import NullInput  # noqa: E402
@@ -606,17 +607,95 @@ class Cards(unittest.TestCase):
         self.assertIn("t", cb.templates)
 
 
-class NextRoundLate(unittest.TestCase):
+class Opening(FakeClock):
+    """假的开局：前 bar 帧只有费用条可读，然后印章条露出来。seal=None：印章条一直不露。"""
+    bar, seal = 1, 1
+
+    def latest(self):
+        r = super().latest()
+        seen = self.seal is not None and r.frame >= self.seal
+        return Reading(r.frame, r.paused, True, "orange_seal" if seen else "costbar_fallback", r.t, "" if seen else "seal_not_seen_yet")
+
+
+class NoSeal(Opening):
+    seal = None
+
+
+class LateSeal(Opening):
+    seal = 9
+
+
+class NextRound(unittest.TestCase):
+    AXIS = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n90 技能 D5\n"
+
+    def test_nothing_is_sent_before_the_seal_bar_is_seen_from_the_start(self):
+        """外部审计 2026-12-13 A04：自动接上的那一局，只有费用条可读（原来那一局看不清时也是第 0 帧）就不发输入。"""
+        for make in (NoSeal, LateSeal):
+            rep, inp, _, _ = run(self.AXIS, clock=make(speed=1.0), again=True)
+            self.assertIn("自动接上以后", rep["result"], make.__name__)
+            self.assertEqual((inp.records, rep["groups"][0]["steps"], rep["end"]), ([], [], ""), make.__name__)
+        rep, inp, _, _ = run(self.AXIS, clock=Opening(speed=1.0), again=True)
+        self.assertEqual((rep["result"], rep["end"]), ("完成", "done"))
+        rep, inp, _, _ = run(self.AXIS, clock=NoSeal(speed=1.0))                # 人点的“开始”不受影响
+        self.assertTrue(inp.records)
+
     def test_automatic_start_never_skips_the_first_group(self):
         """面板“重开自动接上”开始的那次（Settings.again）：错过了第 1 组就停，不像手动开始那样跳过去接着打。"""
-        axis = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n90 技能 D5\n"
+        axis = self.AXIS
         rep, inp, logs, _ = run(axis, start_frame=60, again=True)
         self.assertIn("自动接上晚了", rep["result"])
-        self.assertEqual(rep["groups"], [])
-        rep, _, _, _ = run(axis, start_frame=0, again=True)
-        self.assertEqual(rep["result"], "完成")
+        self.assertEqual((rep["groups"], rep["end"]), ([], "missed"))
         rep, _, _, _ = run(axis, start_frame=60)
         self.assertEqual((rep["result"], [g["group"] for g in rep["groups"]]), ("完成", [2]))
+
+
+class WhyItEnded(unittest.TestCase):
+    """每种结束方式的内部代码（外部审计 2026-12-13 A02）：面板只认 GO_ON 里的几种，别的一律不自动接下一局。"""
+    AXIS = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n45 技能 D5\n"
+
+    def end(self, inp_cls=NullInput, clock=None, **kw):
+        rep, _, _, _ = run(self.AXIS, inp_cls=inp_cls, clock=clock, **kw)
+        return rep["end"]
+
+    def test_input_trouble_and_people_stopping_it_are_told_apart(self):
+        from arkautoplay.executor import GO_ON
+        from arkautoplay.inputs import NOT_FRONT, PcInput
+
+        class NoTouch(NullInput):
+            def prepare_touch(self):
+                raise OSError("拒绝")
+
+        class KeyDenied(NullInput):
+            def key_down(self, *a, **k):
+                raise OSError("拒绝")
+
+        class Guarded(NullInput):                             # 真的 PcInput 的检查：执行线程自己先看到甩角、失焦
+            why = None
+
+            def key_down(self, *a, **k):
+                if self.why:
+                    PcInput._guard(SimpleNamespace(blocked=lambda force=False: self.why, _release=lambda: None))
+                super().key_down(*a, **k)
+
+        class Corner(Guarded):
+            why = "鼠标甩到了屏幕左上角"
+
+        class Lost(Guarded):
+            why = NOT_FRONT
+        got = {"完成": self.end(), "触摸初始化": self.end(NoTouch), "按键被拒": self.end(KeyDenied), "甩角": self.end(Corner),
+               "失焦": self.end(Lost), "急停": self.end(stop_after=0.05, speed=1.0), "触摸中途": self.end(TouchFailsMidway),
+               "帧倒退": self.end(clock=JumpBack(speed=6.0))}
+        self.assertEqual(got, {"完成": "done", "触摸初始化": "input", "按键被拒": "input", "甩角": "user", "失焦": "focus", "急停": "user",
+                               "触摸中途": "input", "帧倒退": "battle_over"})
+        self.assertEqual({k for k, v in got.items() if v in GO_ON}, {"完成", "帧倒退"})
+
+
+class JumpBack(FakeClock):
+    """第 20 帧以后读数变成第 3 帧：这一局没了。"""
+
+    def latest(self):
+        r = super().latest()
+        return Reading(3, r.paused, True, r.source, r.t) if r.frame > 20 else r
 
 
 class StepTestCommand(unittest.TestCase):

@@ -173,7 +173,10 @@ class PanelDry(unittest.TestCase):
 
 
 class NextRound(unittest.TestCase):
-    """实战一局结束后自动等下一局（用户 2026-12-13），和报轴小窗。时钟、游戏窗口、输入全是假的。"""
+    """实战一局结束后自动等下一局（用户 2026-12-13），和报轴小窗。时钟、游戏窗口、输入全是假的。
+    许可管得严不严（外部审计 2026-12-13 A01–A05、A07、A12）：凡是拿不准的都不能自己开始。"""
+
+    KEYS = {"pauseBattle": "space", "skill": "e", "retreat": "q"}
 
     def setUp(self):
         import tempfile
@@ -191,17 +194,24 @@ class NextRound(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.dir = Path(d.name)
+        self.P, self.Reading, self.mock = P, Reading, mock
         self.started, self.asked, self.front = [], [], []
-        self.result = {"result": "停止：时钟帧倒退了（3928 → 840）"}
-        self.now = 100.0
+        self.rep = {"result": "停止：时钟帧倒退了（3928 → 840）", "end": "battle_over"}
+        self.info = {"game_settings": {"server": "测试", "keys": dict(self.KEYS)}}
+        self.pid, self.fg, self.now = 500, 1, 100.0
+        self.build = lambda settings, stop: None
         self.reading = lambda: Reading(None, True, False, "idle", self.now, "out_of_battle")
 
         def build_run(path, mode, settings, log, status, stop, **kw):
-            self.started.append((mode, settings.again, settings.start_group, kw["axis"].source))
-            return SimpleNamespace(run=lambda: dict(self.result), clock=self.p.clock, groups=[]), lambda: None
+            self.build(settings, stop)
+            self.started.append((mode, settings.again, settings.start_group, settings.frame_offset))
+            info = dict(self.info)
+            return SimpleNamespace(run=lambda: {"result": "停止：急停", "end": "user"} if stop.is_set() else dict(self.rep),
+                                   clock=self.p.clock, groups=[], info=info), lambda: None
         for target, name, new in ((P, "work_dir", lambda *_a: self.dir), (P.Panel, "connect", lambda _s: None),
                                   (winapi, "cursor_in_corner", lambda px=5: False), (winapi, "key_pressed", lambda k: False),
-                                  (winapi, "set_click_through", lambda *_a, **_k: None), (winapi, "bring_to_front", self.front.append),
+                                  (winapi, "set_click_through", lambda *_a, **_k: True), (winapi, "bring_to_front", self.front.append),
+                                  (winapi, "window_pid", lambda h: self.pid), (winapi, "foreground", lambda: self.fg),
                                   (P.messagebox, "askyesno", lambda *a, **_k: self.asked.append(a) or True),
                                   (P.messagebox, "showwarning", lambda *a, **_k: self.fail(f"不该弹框：{a}")),
                                   (cli, "build_run", build_run), (cli, "stop_key_check", lambda *_a: "")):
@@ -209,22 +219,22 @@ class NextRound(unittest.TestCase):
             m.start()
             self.addCleanup(m.stop)
         self.p = P.Panel(self.root)
-        self.addCleanup(self.close)
+        self.addCleanup(lambda: self.p.close())
+        self.axis = self.dir / "轴.txt"
+        self.axis.write_text((P.DATA / "examples" / "mini.txt").read_text(encoding="utf-8"), encoding="utf-8")
         self.p.hwnd = 1
         self.p.clock = SimpleNamespace(latest=lambda: self.reading(), error=None, stop=lambda: None)
-        self.p.v_axis.set(str(P.DATA / "examples" / "mini.txt"))
+        self.p.v_axis.set(str(self.axis))
         self.p.v_mode.set("live")
-        self.Reading = Reading
 
-    def close(self):
-        self.p.close()
-
-    def pump(self, sec, frame=None, run=False, note=""):
-        """假时钟走 sec 秒，每 0.05 秒面板刷新一次。frame=None 是不在战斗。"""
+    # —— 假时钟
+    def pump(self, sec, frame=None, run=False, source=None):
+        """假时钟走 sec 秒，每 0.05 秒面板看一次。frame=None 是不在战斗。"""
         t0 = self.now
         while self.now - t0 < sec:
             f = None if frame is None else frame + int((self.now - t0) * 30 * run)
-            self.reading = lambda f=f, t=self.now: self.Reading(f, not run, f is not None, "idle" if f is None else "orange_seal", t, note)
+            src = source or ("idle" if f is None else "orange_seal")
+            self.reading = lambda f=f, t=self.now, src=src: self.Reading(f, not run, src != "idle", src, t)
             self.p._watch_rounds(self.p.clock.latest())
             self.now += 0.05
         self.settle()
@@ -236,103 +246,234 @@ class NextRound(unittest.TestCase):
             time.sleep(0.01)
         self.root.update()
 
+    def play(self, last=3928):
+        """点“开始”，打一局，停在第 last 帧那里结束。"""
+        self.p.track = self.P.FrameTrack()                    # 每次都当刚打开的面板，前面几局看到的不带过来
+        self.pump(0.8, last)
+        self.p.start()
+        self.settle()
+        self.pump(0.8, last)
+
+    def restart(self):
+        """真的重开：不在战斗 6 秒，第 0 帧 1.4 秒。"""
+        self.pump(6)
+        self.pump(1.4, 0)
+
     def log(self):
         return self.p.logbox.get("1.0", "end")
 
+    # —— 正常用
     def test_restart_starts_the_next_round_by_itself(self):
         self.p.v_from.set("5")
-        self.p.start()
-        self.settle()
-        self.assertTrue(self.p.next_live)
+        self.play()
+        self.assertIn("在等下一局", self.p.v_auto.get())
         self.assertEqual((len(self.asked), len(self.front)), (1, 1))
         self.pump(6)
         self.assertEqual(len(self.started), 1)                # 加载时不开始
         self.pump(1.4, 0)
         self.assertEqual([x[:3] for x in self.started], [("live", False, 4), ("live", True, 0)])   # 从第 1 组，不再问、不切窗口
         self.assertEqual((len(self.asked), len(self.front), self.p.v_from.get()), (1, 1, "1"))
-        self.result = {"result": "完成"}                       # 打完了也接着等
-        for _ in range(2):
-            self.pump(6)
-            self.pump(1.4, 0)
-        self.assertEqual(len(self.started), 4)
+        for end in ("done", "late", "missed"):                # 打完了、超帧停下、这一局没赶上：接着等
+            self.rep = {"result": "x", "end": end}
+            n = len(self.started)
+            for _ in range(2):
+                self.pump(0.8, 3000)
+                self.restart()
+            self.assertEqual(len(self.started), n + 2, end)
 
     def test_closing_the_pause_menu_does_not_start(self):
-        self.p.start()
-        self.settle()
+        self.play()
         self.pump(76)
         self.pump(0.17, 0)
         self.pump(5, 328, run=True)                           # 3928 除以 1200 的余数
         self.assertEqual(len(self.started), 1)
-        self.assertTrue(self.p.next_live)                     # 还在等真的下一局
+        self.assertIsNotNone(self.p.grant)                    # 还在等真的下一局
+        self.restart()
+        self.assertEqual(len(self.started), 2)
 
-    def test_stop_key_button_and_mode_switch_cancel_waiting(self):
-        for how in ("stop", "mode"):
-            self.p.v_mode.set("live")
+    # —— A01：急停不会在交接的时候丢掉
+    def test_a_stop_at_any_moment_of_the_handover_sticks(self):
+        hooks = {"收尾前": lambda hit: hit(), "换按钮时": lambda hit: self.mock.patch.object(self.p.b_start, "state", lambda *_a: hit()),
+                 "写提示时": lambda hit: self.mock.patch.object(self.p.v_next, "set", lambda *_a: hit()),
+                 "写许可那行时": lambda hit: self.mock.patch.object(self.p.v_auto, "set", lambda *_a: hit()), "收尾后": None}
+        for name, hook in hooks.items():
             self.p.start()
-            self.settle()
-            n = len(self.started)
-            self.assertTrue(self.p._armed())                  # 等的时候急停键也管用
-            if how == "stop":
-                self.p.stop()                                 # 急停键、鼠标甩角走的也是 stop_event
-                self.p.poll()
+            armed = []
+
+            def hit():
+                if self.p.worker is None or name == "收尾前":   # 这一局的线程已经交出去了
+                    armed.append(self.p._armed())
+                    self.p.hotkey.event.set()                 # 急停看门做的就是这一下
+            cm = hook(hit) if hook is not None else None
+            if cm is None:
+                self.settle()
+                if hook is None:
+                    hit()
             else:
-                self.p.v_mode.set("watch")
-            self.pump(6)
-            self.pump(1.4, 0)
-            self.assertFalse(self.p.next_live, how)
-            self.assertEqual(len(self.started), n, how)
-            self.assertFalse(self.p._armed())
-
-    def test_stop_key_pressed_while_the_next_round_is_starting_is_not_lost(self):
-        from unittest import mock
-        from arkautoplay import cli
-        stops = []
-
-        def build_run(path, mode, settings, log, status, stop, **kw):
-            stops.append(self.p._armed())
-            if settings.again:
-                self.p.stop_event.set()                       # 正在启动时按下急停
-            from types import SimpleNamespace
-            return SimpleNamespace(run=lambda: {"result": "停止：急停" if stop.is_set() else "完成"}, clock=self.p.clock, groups=[]), lambda: None
-        with mock.patch.object(cli, "build_run", build_run):
-            self.p.start()
-            self.settle()
-            self.pump(6)
-            self.pump(1.4, 0)
-        self.assertEqual(stops, [False, True])                # 自动接上时，启动的过程里急停一直开着
-        self.assertFalse(self.p.next_live)
-        self.assertIn("结果：停止：急停", self.log())
-        self.p.start()                                        # 认到新的一局的那一刻急停已经按下：不开始
-        self.settle()
-        n = len(self.started)
-        self.pump(6)
-        self.p.stop_event.set()
-        self.p.rounds._ready, self.p.rounds._zero = True, self.now - 1
-        self.p._watch_rounds(self.Reading(0, True, True, "orange_seal", self.now))
-        self.assertEqual(len(self.started), n)
-
-    def test_no_next_round_after_an_emergency_stop_or_input_trouble(self):
-        for rep in ({"result": "出错停下：系统拒绝了输入（x）。游戏停没停"}, {"result": "程序出错：KeyError"},
-                    {"result": "停止：时钟帧倒退了", "info": {"stuck_inputs": ["space"]}}):
-            self.result = rep
-            self.p.start()
-            self.settle()
-            self.assertFalse(self.p.next_live, rep)
-        self.p.mode, self.p.next_live = "live", False
-        self.p.stop_event.set()
-        self.p._wait_next({"result": "停止：急停（P 键 / 鼠标甩到左上角 / 停止按钮）"})
-        self.assertFalse(self.p.next_live)
-
-    def test_broken_axis_between_rounds_is_logged_not_a_dialog(self):
+                with cm:
+                    self.settle()
+            self.assertTrue(armed and all(armed[:1]), (name, armed))   # 交接的时候急停一直开着，没有空当
+            self.restart()
+            self.assertIsNone(self.p.grant, name)
+            self.assertEqual(len(self.started), 1, name)
+            self.assertTrue(self.p.stop_event.is_set(), name)  # 信号留着，人再点“开始”才清
+            self.started.clear()
+            self.assertFalse(self.p._armed(), name)
         self.p.start()
+        self.assertFalse(self.p.stop_event.is_set())
         self.settle()
-        bad = self.dir / "坏轴.txt"
-        bad.write_text("关卡: level_crisis_v2_05-01\n5 跳舞 D5\n", encoding="utf-8")
-        self.p.v_axis.set(str(bad))
-        self.pump(6)
-        self.pump(1.4, 0)
+
+    def test_a_stop_while_the_next_round_is_starting_is_not_lost(self):
+        armed = []
+
+        def build(settings, stop):
+            if settings.again:
+                armed.append(self.p._armed())
+                stop.set()
+        self.build = build
+        self.play()
+        self.restart()
+        self.assertEqual(armed, [True])
+        self.assertIn("结果：停止：急停", self.log())
+        self.assertIsNone(self.p.grant)
+
+    # —— A02：不该续的结束方式
+    def test_only_known_endings_wait_for_the_next_round(self):
+        for end in ("user", "focus", "input", "step", "crash", "", None):
+            self.rep = {"result": "停止：x", "end": end}
+            self.play()
+            self.assertIsNone(self.p.grant, end)
+            self.restart()
+            self.assertEqual(len(self.started), 1, end)
+            self.assertIn("没开", self.p.v_auto.get())
+            self.started.clear()
+        self.rep = {"result": "停止：时钟帧倒退了", "end": "battle_over", "info": {"stuck_inputs": ["space"]}}
+        self.play()
+        self.assertIsNone(self.p.grant)
+
+    # —— A03：换了窗口、时钟
+    def test_another_window_or_clock_needs_a_new_start(self):
+        def swap_clock():
+            from types import SimpleNamespace
+            self.p._changed_game()
+            self.p.clock = SimpleNamespace(latest=lambda: self.reading(), error=None, stop=lambda: None)
+        for name, change in (("进程换了", lambda: setattr(self, "pid", 501)), ("重新连过时钟", swap_clock),
+                             ("开局时不在前台", lambda: setattr(self, "fg", 99))):
+            self.pid, self.fg = 500, 1
+            self.play()
+            change()
+            self.restart()
+            self.assertEqual(len(self.started), 1, name)
+            self.assertIsNone(self.p.grant, name)
+            self.started.clear()
+
+    # —— A04：拿不准是不是新的一局
+    def test_unsure_openings_do_not_start(self):
+        for last in (1200, 1202, 2395):                       # 停在整圈附近：关掉暂停菜单读到的也是第 0 帧
+            self.play(last)
+            self.restart()
+            self.assertEqual(len(self.started), 1, last)
+            self.assertIn("分不清", self.log())
+            self.started.clear()
+        for name, src in (("截图出错", "error"), ("读数过期", "stale")):
+            self.play()
+            self.pump(6, None, source=src)
+            self.pump(1.4, 0)
+            self.assertEqual(len(self.started), 1, name)
+            self.started.clear()
+
+    def test_false_frames_on_the_result_screen_do_not_cancel(self):
+        self.play(3000)
+        self.pump(5, 1260)                                    # 结算画面上假的帧停得久：不是开局，也不拿它取消
+        self.assertIsNotNone(self.p.grant)
+        self.restart()
+        self.assertEqual(len(self.started), 2)
+
+    # —— A05：照着什么打变了，或者人去干别的了
+    def test_changing_anything_cancels(self):
+        from tkinter import filedialog, simpledialog
+        p = self.p
+
+        def key():
+            p.v_stop.set("K")
+            p.apply_stop_key()
+            p.v_stop.set("P")
+            p.apply_stop_key()
+
+        def flip():
+            p.v_mode.set("watch")
+            p.v_mode.set("live")
+        for name, change in (("偏移", lambda: p.v_offset.set("1")), ("轴", lambda: p.v_axis.set(str(self.axis))), ("模式来回切", flip),
+                             ("急停键", key), ("简易模式", lambda: p.v_simple.set(False)), ("停止", p.stop), ("打包", p.pack_logs),
+                             ("选轴", p.pick_axis)):
+            p.v_offset.set("0")
+            self.play()
+            self.assertIsNotNone(p.grant, name)
+            with self.mock.patch.object(simpledialog, "askstring", return_value=None), \
+                    self.mock.patch.object(filedialog, "askopenfilename", return_value=""):
+                change()
+            self.assertIsNone(p.grant, name)
+            self.restart()
+            self.assertEqual(len(self.started), 1, name)
+            self.started.clear()
+
+    def test_edited_axis_needs_a_new_start(self):
+        self.play()
+        self.axis.write_text(self.axis.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        self.restart()
         self.assertEqual(len(self.started), 1)
-        self.assertIn("没能自动接上", self.log())
+        self.assertIn("轴文件改过了", self.log())
+
+    def test_waiting_has_a_limit_and_the_line_says_what_will_happen(self):
+        self.p.v_offset.set("-2")
+        self.play()
+        line = self.p.v_auto.get()
+        for x in ("在等下一局", "轴.txt", "偏移 -2", "按 P", "去打别的关之前一定要停"):
+            self.assertIn(x, line)
+        self.p.check_axis()                                   # 点“检查”会改“下一步”那行，许可那行不动
+        self.assertEqual(self.p.v_auto.get(), line)
+        self.p.grant.waiting_since -= self.P.WAIT_MAX_S + 1
+        self.p._poll()
+        self.assertIsNone(self.p.grant)
+
+    # —— A07：键位
+    def test_keys_must_be_the_ones_the_player_confirmed(self):
+        self.info = {}                                        # 没读到游戏设置、用的默认键：这一局照打，不自动接下一局
+        self.play()
+        self.assertIsNone(self.p.grant)
+        self.info = {"game_settings": {"server": "测试", "keys": dict(self.KEYS)}}
+        self.started.clear()
+        self.play()
+        self.info = {"game_settings": {"server": "测试", "keys": {**self.KEYS, "pauseBattle": "x"}}}
+        self.restart()
+        self.assertIsNone(self.p.grant)
+        self.assertIsNone(self.p.worker)
+        self.assertIn("键位和确认的时候不一样", self.log())
+
+    # —— A12：启动失败
+    def test_a_failed_start_cancels_and_the_panel_keeps_refreshing(self):
+        self.play()
+        with self.mock.patch.object(self.P, "work_dir", side_effect=OSError("只读")):
+            self.restart()
+        self.assertIsNone(self.p.grant)
+        self.assertIn("日志文件建不了", self.log())
+        self.play()
+        with self.mock.patch.object(self.p, "_poll", side_effect=RuntimeError("坏了")), \
+                self.mock.patch.object(self.p.root, "after", return_value="x") as after:
+            self.p.poll()
+            self.p.poll()
+        self.assertEqual(after.call_count, 2)
+        self.assertIsNone(self.p.grant)
+        self.p._after[1] = self.root.after(50, self.p.poll)
+        self.settle()
+        self.assertEqual(self.log().count("面板刷新出错：RuntimeError"), 1)
+
+    def test_broken_axis_is_logged_not_a_dialog(self):
+        self.play()
+        self.axis.write_text("关卡: level_crisis_v2_05-01\n5 跳舞 D5\n", encoding="utf-8")
+        self.restart()
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("轴读不了", self.log())
 
     def test_call_window_follows_the_run(self):
         from arkautoplay import caller, cli, winapi
@@ -361,17 +502,37 @@ class NextRound(unittest.TestCase):
                     time.sleep(0.02)
                 self.assertTrue(cond())
             until(lambda: win.head.cget("text") == "等开局")
-            self.assertFalse(win.locked)                      # 不在战斗：能拖
+            self.assertFalse(win.locked)                      # 第一局还没开始：能拖
             self.reading = lambda: self.Reading(200, True, True, "orange_seal", self.now)
             until(lambda: win.head.cget("text") == "6:20")
-            self.assertTrue(win.locked)                       # 在战斗：鼠标穿透
+            self.assertTrue(win.locked)                       # 开始报了：鼠标穿透
+            self.reading = lambda: self.Reading(None, True, True, "orange_seal", self.now)
+            until(lambda: "读不准" in win.head.cget("text"))
+            self.assertTrue(win.locked)                       # 战斗里一时读不到也不把鼠标截走（A10）
             win.win.geometry("+60+70")
             self.root.update()
             self.p.stop()
             self.settle()
         self.assertIsNone(self.p.callwin)
         self.assertEqual(self.p.call_pos, [60, 70])
-        self.assertFalse(self.p.next_live)
+        self.assertIsNone(self.p.grant)
+
+    def test_click_through_that_fails_is_tried_again(self):
+        from arkautoplay import winapi
+        from arkautoplay.callwin import CallWindow
+        answers, calls = [True, False, True], []
+        with self.mock.patch.object(winapi, "set_click_through", lambda h, on, **_k: calls.append(on) or answers.pop(0)):
+            w = CallWindow(self.root, ["部署 伊内丝 D5 右"], (0, 0, 1920, 1080), [-5000, 99999], rows=9)
+            self.assertEqual(len(w.rows), 9)
+            x, y = w.pos()
+            self.assertTrue(x > -5000 and y < 99999)          # 上次的位置在屏幕外：夹回来
+            w.lock(True)
+            self.assertTrue(w.failed)
+            w.lock(True)
+            w.lock(True)
+            self.assertFalse(w.failed)
+            w.close()
+        self.assertEqual(calls, [False, True, True])
 
 
 if __name__ == "__main__":

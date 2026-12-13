@@ -199,6 +199,8 @@ class StepError(RuntimeError):
     pass
 
 
+GO_ON = ("done", "battle_over", "late", "missed")   # 这样结束的，面板可以接着等下一局（Abort.code；done 是轴做完了）。别的都要人再点一次“开始”
+OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚要在第几帧露出来（真机 8 次开局都是第 0～2 帧）
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
 DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
@@ -255,7 +257,9 @@ class Executor:
         self._fast = False                                  # 上一段运行量出来是二倍速（_end_segment）
         self.last_steps = 0
         self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
+        self.last_gaps = []                                 # 每次步进实际等了多少毫秒（和 last_advs 一一对应）
         self.report = []
+        self.end = ""                                       # 为什么结束（done / Abort.code / step / input / crash），给面板看
         self.state = "准备"
         self.idx = 0
         self.groups = axis.groups()
@@ -267,9 +271,10 @@ class Executor:
         self._pressed_pause = False
         self._fast_ready = False                            # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
-        self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：只记日志
+        self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：记日志、估倍速（_end_segment）
         self._src0 = None                                   # 时钟来源（锁定时的；之后第一次读到印章条就改成印章条）：从印章条退回费用条就停
         self._seal_seen = False                             # 读到过印章条没有（_note_seal）
+        self._seal_first = None                             # 第一次读到印章条是第几帧
         self._no_seal_said = False
         self.t_start = time.time()
 
@@ -283,13 +288,13 @@ class Executor:
     def _status(self, **kw):
         if self.status_cb:
             try:
-                self.status_cb(dict(state=self.state, idx=self.idx, total=len(self.groups), gap=round(self.gap, 1), **kw))
+                self.status_cb(dict(state=self.state, idx=self.idx, total=len(self.groups), gap=round(self._gap_now(), 1), **kw))
             except Exception:  # noqa: BLE001
                 pass
 
     def _check_stop(self):
         if self.stop_event.is_set():
-            raise Abort(f"急停（{self.s.stop_key.upper()} 键 / 鼠标甩到左上角 / 停止按钮）")
+            raise Abort(f"急停（{self.s.stop_key.upper()} 键 / 鼠标甩到左上角 / 停止按钮）", "user")
 
     def _sleep(self, ms):
         end = time.perf_counter() + ms / 1000.0
@@ -312,7 +317,7 @@ class Executor:
                 lf, lt = self._last
                 if r.frame < lf - 1:
                     raise Abort(f"时钟帧倒退了（{lf} → {r.frame}）：这一局结束了、打开了暂停菜单或者重开了都会这样"
-                                f"（看停下截图）；都不是的话是时钟重新锁定了，停下")
+                                f"（看停下截图）；都不是的话是时钟重新锁定了，停下", "battle_over")
                 if r.frame - lf > (r.t - lt) * 30.0 * self.s.max_clock_speed + 15:
                     raise Abort(f"时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内）：时钟读数不可信，停下")
             if self._last is None or r.t > self._last[1]:
@@ -327,6 +332,7 @@ class Executor:
         其中一次界面缩放填错了，一直没被纠正（第二次全量审计 C01）。"""
         if r.source.startswith("orange"):
             self._seal_seen = True
+            self._seal_first = r.frame
             self._src0 = r.source
             self.info["clock_source"] = r.source
             get = getattr(self.clock, "ui_scaler", None)
@@ -418,8 +424,21 @@ class Executor:
             else:
                 last_none = last_none or time.perf_counter()
                 if time.perf_counter() - last_none > 5:
-                    raise Abort(f"5 秒读不到时钟（来源 {r.source}：{r.note}）")
+                    raise Abort(f"5 秒读不到时钟（来源 {r.source}：{r.note}）", "battle_over" if r.source == "idle" else "")
             time.sleep(0.002)
+
+    def _wait_opening(self):
+        """自动接上的那一局（Settings.again），发第一个输入之前：要亲眼看到印章条从第 0～OPENING_FRAMES 帧露出来。
+        开局动画里印章条还没显示，帧是费用条估的，原来那一局看不清时估出来也是 0（外部审计 2026-12-13 A04）。等的时候不发输入。"""
+        t0 = time.perf_counter()
+        while not self._seal_seen:
+            self._check_stop()
+            r = self._read()
+            if r.frame is not None and r.frame > OPENING_FRAMES or time.perf_counter() - t0 > 5:
+                raise Abort("自动接上以后没看到印章条从头涨起来，拿不准是不是新的一局：不打。是的话手动点“开始”")
+            time.sleep(0.004)
+        if self._seal_first is None or self._seal_first > OPENING_FRAMES:
+            raise Abort(f"自动接上以后印章条一露出来就是第 {self._seal_first} 帧，不是刚开局：不打")
 
     def _wait_foreground(self, frame):
         """第一次发输入前：游戏不在前台就等用户点一下游戏窗口（之后再失去前台就停）。"""
@@ -432,7 +451,7 @@ class Executor:
             self._check_stop()
             r = self._read()
             if r.frame is not None and r.frame >= frame:
-                raise Abort("到第一步的时间了，游戏窗口还不在前台")
+                raise Abort("到第一步的时间了，游戏窗口还不在前台", "focus")
             if not said:
                 self.log("请点一下游戏窗口（游戏要在前台才发输入；之后切走就会自动停）")
                 said = True
@@ -610,7 +629,8 @@ class Executor:
         return False
 
     def _end_segment(self, r):
-        """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。不影响执行。"""
+        """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。
+        只有一处用它影响执行：按这一段的平均速度估计是不是二倍速（_fast），决定下面步进等多久。量的是刚结束的这一段，不是读游戏的倍速开关。"""
         if self._seg is None or r.frame is None:
             return
         f0, t0, s0 = self._seg
@@ -624,10 +644,10 @@ class Executor:
             if dt >= FAST_SEGMENT_S and "fake" not in (s0, r.source) and self._fast != (fps >= FAST_SEGMENT_FPS):   # 离线演练的假时钟可以加速，不算
                 self._fast = not self._fast
                 if self._fast:
-                    self.log(f"  第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：当成二倍速，步进间隔减半。"
+                    self.log(f"  第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：按二倍速算，步进间隔减半。"
                              f"二倍速比一倍速容易超 1 帧，要紧的地方切回 1X 更稳")
                 else:
-                    self.log(f"  游戏回到一倍速（第 {f0}–{r.frame} 帧每秒 {fps:.0f} 帧）：步进间隔照旧")
+                    self.log(f"  第 {f0}–{r.frame} 帧这一段每秒 {fps:.0f} 帧：按一倍速算，步进间隔照旧")
 
     def _gap_now(self):
         """这一次步进实际等多久。二倍速下同样的时间游戏走两倍的帧，25 毫秒就是一帧半，所以减半（真机 2026-12-13：
@@ -644,6 +664,7 @@ class Executor:
           6 次长运行每次都因此“超了 3 帧”停下。游戏每个渲染帧看一次键盘，按下和松开落在同一帧里就看不到（客户端机器码）。
         第二下照样查前台、急停、甩角；被拦下（或系统报错）时交给 _pause_if_running：只在条件都满足时补按一次暂停。"""
         gap = self._gap_now()
+        self.last_gaps.append(round(gap, 1))
         if self.s.step_mode == "two_keys":
             try:
                 self.inp.key_down(self.s.unpause_key, tap=True)
@@ -735,8 +756,8 @@ class Executor:
             self._release_inputs()                           # 鼠标可能还按着：先松开再决定补不补暂停（审计 F07）
             self._pause_if_running()
             if mode == "touch":
-                raise Abort(f"触摸注入失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）") from e
-            raise Abort(f"发键鼠失败（{e}），停下") from e
+                raise Abort(f"触摸注入失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）", "input") from e
+            raise Abort(f"发键鼠失败（{e}），停下", "input") from e
         except (Abort, KeyboardInterrupt):
             self._release_inputs()
             self._pause_if_running()
@@ -772,7 +793,7 @@ class Executor:
 
     def _step_to(self, target, cur):
         n = 0
-        self.last_advs = []
+        self.last_advs, self.last_gaps = [], []
         while cur < target:
             n += 1
             if n > self.s.max_steps:
@@ -1128,7 +1149,7 @@ class Executor:
                 self.log(f"  选中单位时游戏走了 {f - self._cur} 帧（{self._cur} → {f}）")
                 self._cur = f
                 if 0 <= self.s.max_late < f - self._target:
-                    raise Abort(f"选中单位后已经超过目标帧 {f - self._target} 帧，这步不做，停下")
+                    raise Abort(f"选中单位后已经超过目标帧 {f - self._target} 帧，这步不做，停下", "late")
         self._sleep(self.s.select_wait_ms)
         lim = self.s.menu_diff_limit
         kname = key.upper()
@@ -1232,7 +1253,7 @@ class Executor:
         while start < n and self.target_of(self.groups[start][0]) < cur:
             start += 1
         if start and self.s.again:
-            raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行")
+            raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行", "missed")
         if start:
             self._replay(start)
             self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
@@ -1265,7 +1286,7 @@ class Executor:
     def _report(self, result):
         from arkautoplay import build_label
         return {"version": __version__, "build": build_label(),          # build：这次运行用的是哪一版程序（提交号、打包时间）
-                "result": result or "进行中", "seconds": round(time.time() - self.t_start, 1),
+                "result": result or "进行中", "end": self.end, "seconds": round(time.time() - self.t_start, 1),
                 "axis": self.axis.source, "axis_sha256": getattr(self.axis, "sha256", "") or None,   # 读入那一刻轴文件的哈希
                 "size": list(self.size) if self.size else None,
                 "info": self.info, "settings": asdict(self.s), "groups": self.report}
@@ -1273,7 +1294,7 @@ class Executor:
     def run(self, count=None):
         """count：只做几组（从开始那组数），做完按暂停键继续、结束。"""
         self.t_start = time.time()
-        result = "完成"
+        result, self.end = "完成", "done"
         evidence = {}
         if self.s.simple:
             self.info["simple"] = True
@@ -1290,7 +1311,7 @@ class Executor:
                 try:                                          # 开跑前先初始化触摸注入，别拖到第一次选中那一瞬间
                     prep()
                 except OSError as e:
-                    raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）") from e
+                    raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）", "input") from e
             paused = False
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
@@ -1305,6 +1326,8 @@ class Executor:
                 self.report.append(rec)
                 if not paused:
                     trigger = target - self.lead
+                    if gi == start and self.s.again:
+                        self._wait_opening()
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
@@ -1322,17 +1345,19 @@ class Executor:
                         self._note_lag(cur - base, tag)
                 cur = self._step_to(target, cur)
                 self.bar.at(cur)
-                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self._gap_now(), 1), fast=self._fast,
-                           step_adv=list(self.last_advs), hold_ms=round(self.hold, 1))
+                # gap_ms：这一组最后一步实际等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
+                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast,
+                           step_adv=list(self.last_advs), step_gap=list(self.last_gaps), hold_ms=round(self.hold, 1))
                 late = cur - target
                 if late > 0:
                     self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")
                     if 0 <= self.s.max_late < late:
-                        raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）")
+                        raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
                 if not self.learned and any(s.op == "deploy" for s in steps):
                     self._learn_cards()
                 self.log(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
-                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self._gap_now():.1f} 毫秒）")
+                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次"
+                         + (f"，间隔 {self.last_gaps[-1]:.1f} 毫秒）" if self.last_gaps else "）"))
                 self._cur, self._target = cur, target
                 for st in steps:
                     self._do(st)
@@ -1347,22 +1372,23 @@ class Executor:
             self._status()
             self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else ""))
         except Abort as e:
-            result = f"停止：{e}"
+            result, self.end = f"停止：{e}", e.code
             self.state = "停止"
             self.log(result)
             evidence = self._evidence("stop")
         except StepError as e:
             result = f"出错停下（游戏留在暂停，可以手动接着打；从下一组接着跑用“从第几组”）：{e}"
+            self.end = "step"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
         except OSError as e:                                  # 系统拒绝了某个输入（以前这里不接，明细就不落盘了；审计 C02）
-            result = f"出错停下：系统拒绝了输入（{e}）。游戏停没停、键有没有按着看下面的日志"
+            result, self.end = f"出错停下：系统拒绝了输入（{e}）。游戏停没停、键有没有按着看下面的日志", "input"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
         except BaseException:                                 # Ctrl+C、没料到的错：照原样往外抛，下面收尾时把明细存下来
-            result = "中断：Ctrl+C 或程序出错，没正常收尾"
+            result, self.end = "中断：Ctrl+C 或程序出错，没正常收尾", "crash"
             raise
         finally:
             self._final_release()

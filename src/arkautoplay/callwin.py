@@ -1,14 +1,13 @@
 """报轴小窗：没有边框、半透明、一直在最上面的一块字，列出现在和后面几步（内容来自 caller.Caller 的 status）。
 
-在战斗里时鼠标穿透，挡不住点格子、拖卡；不在战斗时可以用鼠标拖动换位置，位置由面板记住。
+开始报第一局以前可以用鼠标拖动换位置，位置由面板记住。之后鼠标一直穿透（暂停菜单、结算画面上也是，挡不住点按钮）：
+战斗里时钟偶尔会读不到，不能一读不到就把鼠标截走（外部审计 2026-12-13 A10）。要再挪就停止、重新开始报轴。
 游戏截图用的是 PrintWindow（只截游戏自己的窗口），这块字盖在印章条上也不影响时钟。
 """
 from __future__ import annotations
 
 import tkinter as tk
 from tkinter import font as tkfont
-
-from arkautoplay.caller import ROWS
 
 BG = "#10151c"
 COLORS = {"now": "#ffd84a", "soon": "#ff9a3c", "next": "#e8edf2", "far": "#8c98a5"}
@@ -17,9 +16,9 @@ FAMILY = "Microsoft YaHei UI"
 
 
 class CallWindow:
-    def __init__(self, root, texts, rect, pos=None):
+    def __init__(self, root, texts, rect, pos=None, rows=7):
         """texts：轴里所有要显示的话（量最宽的一句，窗口定宽，跑的时候不会一跳一跳）。
-        rect：游戏画面在屏幕上的 (x, y, 宽, 高)，定字号和默认位置；pos：上次放的位置。"""
+        rect：游戏画面在屏幕上的 (x, y, 宽, 高)，定字号和默认位置；pos：上次放的位置；rows：列几行。"""
         x, y, _, h = rect
         px = max(14, round(h / 72))                           # 1080p 是 15，1440p 是 20
         self.win = w = tk.Toplevel(root)
@@ -32,10 +31,10 @@ class CallWindow:
         self.fonts = (row, bold, big)
         self.head = tk.Label(w, bg=BG, fg=COLORS["next"], font=big, anchor="w")
         self.side = tk.Label(w, bg=BG, fg=COLORS["far"], font=row, anchor="e")
-        self.head.grid(row=0, column=0, columnspan=2, sticky="w", padx=(8, 4), pady=(4, 2))
-        self.side.grid(row=0, column=2, sticky="e", padx=(4, 8), pady=(4, 2))
+        self.head.grid(row=0, column=0, columnspan=3, sticky="w", padx=(8, 4), pady=(4, 2))   # 都横跨三列：字长了不会把下面的列撑歪
+        self.side.grid(row=0, column=0, columnspan=3, sticky="e", padx=(4, 8), pady=(4, 2))
         self.rows = []
-        for i in range(ROWS):
+        for i in range(rows):
             cells = [tk.Label(w, bg=BG, font=row, anchor="e"), tk.Label(w, bg=BG, font=row, anchor="e"),
                      tk.Label(w, bg=BG, font=row, anchor="w")]
             for c, lab in enumerate(cells):
@@ -47,19 +46,20 @@ class CallWindow:
             child.bind("<Button-1>", self._grab)
             child.bind("<B1-Motion>", self._drag)
         self._at = (0, 0)
-        self.locked = None
+        self.locked, self.failed = None, False
         self.show({})
         w.update_idletasks()
         size = (w.winfo_reqwidth(), w.winfo_reqheight())
-        px0, py0 = pos if pos and self._on_screen(pos) else (x + 8, y + round(h * 0.17))      # 默认在左边、设置按钮下面
+        px0, py0 = self._inside(pos, size) if pos else (x + 8, y + round(h * 0.17))           # 默认在左边、设置按钮下面
         w.geometry(f"{size[0]}x{size[1]}+{px0}+{py0}")
         w.deiconify()
         self.lock(False)
 
-    def _on_screen(self, pos):
+    def _inside(self, pos, size):
+        """上次的位置夹回屏幕里（换过分辨率、拔过副屏）：整块都要看得见。"""
         w = self.win
-        x0, y0 = w.winfo_vrootx(), w.winfo_vrooty()
-        return x0 <= pos[0] < x0 + w.winfo_vrootwidth() - 40 and y0 <= pos[1] < y0 + w.winfo_vrootheight() - 40
+        x0, y0, vw, vh = w.winfo_vrootx(), w.winfo_vrooty(), w.winfo_vrootwidth(), w.winfo_vrootheight()
+        return (min(max(int(pos[0]), x0), max(x0, x0 + vw - size[0])), min(max(int(pos[1]), y0), max(y0, y0 + vh - size[1])))
 
     def _grab(self, e):
         self._at = (e.x_root - self.win.winfo_x(), e.y_root - self.win.winfo_y())
@@ -71,21 +71,25 @@ class CallWindow:
         return [self.win.winfo_x(), self.win.winfo_y()]
 
     def lock(self, on):
-        """on：鼠标穿透。只在变的时候动一次窗口样式。"""
+        """on：鼠标穿透。只在变的时候动窗口样式；没设成就下次刷新再试，self.failed 给面板看。"""
         if on == self.locked:
             return
-        self.locked = on
         try:
             from arkautoplay import winapi
-            winapi.set_click_through(int(self.win.wm_frame(), 16), on, alpha=ALPHA, alpha_off=ALPHA)
-        except Exception:  # noqa: BLE001                       # 设不了也照样显示，只是会挡鼠标
-            pass
+            ok = winapi.set_click_through(int(self.win.wm_frame(), 16), on, alpha=ALPHA, alpha_off=ALPHA)
+        except Exception:  # noqa: BLE001
+            ok = False
+        self.failed = not ok
+        if ok:
+            self.locked = on
 
     def show(self, st):
         rows, frame = st.get("rows") or [], st.get("frame")
-        self.head.configure(text=st.get("time") or st.get("state") or "等开局")
+        unsure = frame is not None and not st.get("sure", True)
+        self.head.configure(text=(st.get("time") or st.get("state") or "等开局") + (" ？" if unsure else ""),
+                            fg=COLORS["soon" if unsure or (frame is None and st.get("started")) else "next"])
         n = st.get("total") or 0
-        tail = "报完了" if st.get("done") else (f"组 {st.get('idx', 0) + 1}/{n}" if n else "")
+        tail = "时间没把握" if unsure else "最后一组已到点" if st.get("done") else (f"组 {st.get('idx', 0) + 1}/{n}" if n else "")
         self.side.configure(text=tail + ("  暂停" if frame is not None and st.get("paused") else ""))
         for i, cells in enumerate(self.rows):
             r = rows[i] if i < len(rows) else None
@@ -95,7 +99,7 @@ class CallWindow:
             f = self.fonts[1] if kind in ("now", "soon") else self.fonts[0]
             for c, (lab, text) in enumerate(zip(cells, (r["at"], r["left"], r["text"]) if r else ("", "", ""))):
                 lab.configure(text=text, fg=COLORS["far" if c == 0 else kind], font=f)     # 轴上的时间暗一些，突出“还有多久”
-        self.lock(frame is not None)
+        self.lock(bool(st.get("started")))
 
     def close(self):
         try:

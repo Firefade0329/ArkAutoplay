@@ -16,9 +16,16 @@ import time
 
 
 class Abort(RuntimeError):
-    pass
+    """停下。code 说明为什么停，给程序看（面板据此决定还要不要自动接下一局，只认 executor.GO_ON 里的几种）：
+    user 人叫停的（急停、甩角、读不到鼠标）；focus 游戏不在前台；input 系统拒绝输入；battle_over 这一局没了（帧倒退、不在战斗）；
+    late 超帧；missed 自动接上晚了；空的是别的原因。"""
+
+    def __init__(self, msg="", code=""):
+        super().__init__(msg)
+        self.code = code
 
 
+NOT_FRONT = "游戏窗口不在前台"
 PAUSE_KEYS = ("space", "esc")          # 游戏里切换暂停的键：暂停键（默认空格）和 ESC
 
 
@@ -156,7 +163,7 @@ class PcInput(InputBackend):
         """现在能不能发新输入：能给 None，不能给原因。force 只给“补暂停”用：越过急停和甩角，前台照查
         （失焦以后一律不发新的按下和触摸：新的前台窗口会收到它们）。"""
         if self.w.foreground() != self.hwnd:
-            return "游戏窗口不在前台"
+            return NOT_FRONT
         if force:
             return None
         if self.stop_event.is_set():
@@ -172,7 +179,7 @@ class PcInput(InputBackend):
         reason = self.blocked(force)
         if reason:
             self._release()
-            raise Abort(reason)
+            raise Abort(reason, "focus" if reason == NOT_FRONT else "user")
 
     @staticmethod
     def _try(fn, tries=3):
@@ -250,7 +257,7 @@ class PcInput(InputBackend):
         reason = self.blocked()
         if reason:
             self._release()
-            raise Abort(reason)
+            raise Abort(reason, "focus" if reason == NOT_FRONT else "user")
         self.w.mouse(self.hwnd, x, y, "up")
         self.is_down = False
 

@@ -66,7 +66,7 @@ class Rounds(unittest.TestCase):
         self.assertEqual(self.count(s), 1)
         w = RoundWatch()
         first = next(i for i, r in enumerate(s.rows) if w.feed(r))
-        self.assertLess(first, n - 0.9 * HZ)                  # 离真正开始走还有 0.9 秒以上，够程序开始跑
+        self.assertLess(first, n - 0.6 * HZ)                  # 离真正开始走还有 0.6 秒以上，够程序开始跑
 
     def test_pause_menu_and_settlement_screens_are_not_a_new_round(self):
         for frame in (462, 3928, 1199, 2415, 4916):
@@ -76,6 +76,52 @@ class Rounds(unittest.TestCase):
         s = Script().battle(3, 5658).bar(0.16, 1260).battle(1.62, 1260, run=False).bar(0.17, 1260).out(58.75)
         s.bar(0.17, 0).out(0.05).battle(0.02, 749, run=False).bar(0.17, 0).out(4.27).battle(0.02, 73, run=False).bar(0.14, 0).out(5.78)
         self.assertEqual(self.count(s), 0)
+
+    def test_the_flickering_opening_is_recognised_once_it_holds(self):
+        """2026-12-12 那次（139426 秒附近）：737 闪一下，第 0 帧站 0.50 秒又断了，-46 闪一下，再站住。等站住了才认，只认一次。"""
+        s = Script().battle(3, 5658).bar(0.16, 1260).battle(1.62, 1260, run=False).out(58.75).out(5.78)
+        s.battle(0.02, 737, run=False).bar(0.50, 0).out(0.03).battle(0.10, -46, run=False)
+        n = len(s.rows)
+        s.bar(2.68, 0)
+        w = RoundWatch()
+        hits = [i for i, r in enumerate(s.rows) if w.feed(r)]
+        self.assertEqual(len(hits), 1)
+        self.assertGreater(hits[0], n + 0.7 * HZ)
+
+    def test_only_a_steady_look_counts(self):
+        """外部审计 2026-12-13 A04：读到过战斗中途的帧、读数断档、样本太少、不是费用尺说的“不在战斗”，都不算新的一局。"""
+        def at(*rows):
+            w = RoundWatch()
+            return sum(w.feed(Reading(f, True, src not in ("idle", "error", "stale"), src, t)) for t, f, src in rows)
+
+        def every(a, b, f, src, step=0.05):
+            return [(a + i * step, f, src) for i in range(round((b - a) / step))]
+        out, zero = every(0, 6, None, "idle"), every(6, 7.4, 0, "costbar_fallback")
+        self.assertEqual(at(*out, *zero), 1)
+        self.assertEqual(at(*out, *every(6, 7, 462, "orange_seal"), *every(7, 8.4, 0, "orange_seal")), 0)
+        self.assertEqual(at((0, None, "idle"), (4, None, "idle"), (11, 0, "orange_seal"), (17, 1, "orange_seal")), 0)
+        self.assertEqual(at(*out, *every(40, 41.4, 0, "orange_seal")), 0)
+        for src in ("error", "stale"):
+            self.assertEqual(at(*every(0, 6, None, src), *zero), 0, src)
+        self.assertEqual(at(*((t, None, "orange_frozen") for t, _, _ in out), *zero), 0)      # 战斗里读不到帧
+        self.assertEqual(at(*every(0, 2.9, None, "idle"), *every(2.9, 4.3, 0, "costbar_fallback")), 0)
+        self.assertEqual(at(*out, *every(6, 6.75, 0, "costbar_fallback"), (6.75, 3, "orange_seal")), 0)
+        self.assertEqual(at(*out, *every(6, 7.4, 3, "orange_seal")), 0)                          # 第 3 帧已经不算开局
+
+    def test_unsure_when_the_old_battle_stopped_near_a_full_turn(self):
+        def last(s):
+            tr, ev = FrameTrack(), []
+            for r in s.rows:
+                f, e = tr.feed(r)
+                ev += [(e, f, tr.sure)] if e not in ("", "lost") else []
+            return ev[-1]
+        for old in (1188, 1200, 1202, 2395, 3612):            # 停在 1200 的整数倍附近：关菜单读到的也是第 0 帧
+            self.assertEqual(last(restart(Script().battle(3, old, run=False)))[::2], ("new", False), old)
+        for old in (6, 462, 1187, 1213, 3928):
+            self.assertEqual(last(restart(Script().battle(3, old, run=False)))[::2], ("new", True), old)
+        # 断了半分钟回来已经不在原来的位置：可能是原来那一局接着走，也可能重开过
+        self.assertEqual(last(Script().battle(3, 462, run=False).out(30).battle(2, 44, run=False)), ("back", 1244, False))
+        self.assertEqual(last(menu(Script().battle(3, 3839), 3928, sec=76)), ("back", 3928, True))
 
     def test_frames_continue_after_the_pause_menu(self):
         for frame in (462, 3928, 1199, 2415):
@@ -102,8 +148,8 @@ class Rounds(unittest.TestCase):
         for r in Script().battle(3, 3000).out(5).battle(6, 200).rows:
             f, e = tr.feed(r)
             ev += [e] if e else []
-        self.assertEqual(ev, ["join", "lost", "new"])
-        self.assertEqual(f, 379)
+        self.assertEqual(ev, ["join", "lost", "guess"])
+        self.assertEqual((f, tr.sure), (379, False))
 
 
 AXIS = """关卡: level_crisis_v2_05-01
@@ -163,7 +209,7 @@ class Calls(unittest.TestCase):
 
     def test_each_group_is_called_once_per_round_and_restarts_from_the_top(self):
         c = self.caller()
-        s = Script().out(2).opening().battle(12, 0).battle(5, 360, run=False)          # 人暂停着不重复报
+        s = Script().out(4).opening().battle(12, 0).battle(5, 360, run=False)          # 人暂停着不重复报
         restart(menu(s, 360)).battle(4, 0)
         self.feed(c, s)
         self.assertEqual([(r["round"], r["group"]) for r in c.report], [(1, 1), (1, 2), (1, 3), (2, 1)])
@@ -175,17 +221,101 @@ class Calls(unittest.TestCase):
     def test_no_low_beep_when_groups_are_close(self):
         c = self.caller()
         c.groups = [(60, ["甲"]), (80, ["乙"]), (81, ["丙"])]
-        self.feed(c, Script().out(2).opening().battle(4, 0))
+        self.feed(c, Script().out(4).opening().battle(4, 0))
         self.assertEqual(self.beeps, ["soon", "now", "now", "now"])
+
+    def test_a_clock_that_slips_back_does_not_call_twice(self):
+        """外部审计 2026-12-13 A08：读到 60 又退回 59 再到 60，只报一次。"""
+        for back in (1, 2, 5):
+            c, self.beeps[:] = self.caller(), []
+            c.groups = [(60, ["甲"])]
+            self.feed(c, Script().out(4).opening().battle(2.1, 0).battle(0.1, 60 - back, run=False).battle(3, 60 - back))
+            self.assertEqual(([g["target"] for g in c.report], self.beeps), ([60], ["soon", "now"]), back)
+
+    def test_groups_passed_while_the_clock_was_unreadable_are_mentioned(self):
+        c = self.caller()
+        c.groups = [(60, ["甲"]), (70, ["乙"]), (200, ["丙"])]
+        s = Script().out(4).opening().battle(1.9, 0)
+        s._add(1.5, lambda _s: Reading(None, False, True, "orange_seal", s.t))
+        self.feed(c, s.battle(2, 102))
+        self.assertEqual(c.report, [])
+        self.assertTrue(any("过去了 2 组，没有提示：1、2" in x for x in self.logs), self.logs)
+
+    def test_a_short_blink_at_the_moment_of_a_group_still_calls_it(self):
+        c = self.caller()
+        c.groups = [(60, ["甲"])]
+        s = Script().out(4).opening().battle(1.9, 0)
+        s._add(0.2, lambda _s: Reading(None, False, True, "orange_seal", s.t))
+        self.feed(c, s.battle(1, 63))
+        self.assertEqual(([g["target"] for g in c.report], self.beeps[-1]), ([60], "now"))
+
+    def test_lost_clock_keeps_the_place_instead_of_the_first_steps(self):
+        c = self.caller()
+        self.feed(c, Script().out(4).opening().battle(10, 0))
+        rows, idx = c.view(None)
+        self.assertEqual((idx, rows[0]["at"], {r["kind"] for r in rows}, {r["left"] for r in rows}), (2, "10:30", {"far"}, {""}))
+
+    def test_every_step_of_a_big_group_is_listed(self):
+        """外部审计 2026-12-13 A09：同一帧 8 步以前只列 7 步；六步接着两步时，正该做的那两步被截掉。"""
+        steps = "".join(f"60 技能 {i},3\n" for i in range(8))
+        c = self.caller_for("卡栏: 伊内丝\n" + steps)
+        self.assertEqual(c.rows, 8)
+        self.assertEqual(len(c.view(60)[0]), 8)
+        c = self.caller_for("卡栏: 伊内丝\n" + "".join(f"60 技能 {i},3\n" for i in range(6)) + "62 技能 8,3\n62 技能 9,3\n")
+        self.assertEqual([r["text"] for r in c.view(62)[0]], ["开技能 (8,3)", "开技能 (9,3)"])
+
+    def caller_for(self, text, **kw):
+        p = Path(self.d.name) / "另一条.txt"
+        p.write_text(text, encoding="utf-8")
+        return C.Caller(AX.load(p, self.names), None, Settings(**kw), self.names, log=self.logs.append)
+
+    def test_names_follow_the_same_bookkeeping_as_live(self):
+        """外部审计 2026-12-13 A15：书刀挖完自己走、指挥中心撤了还在格上，和实战的记账一样。"""
+        c = self.caller_for("卡栏: 伊内丝 可露希尔 书刀\n召唤: 指挥中心=可露希尔:1 书刀=关卡:1 财字=关卡:0\n"
+                            "10 部署 伊内丝 D5 右\n20 部署 书刀 D5\n400 技能 D5\n410 部署 指挥中心 G4\n420 撤退 G4\n430 技能 G4\n")
+        said = [x for _, texts in c.groups for x in texts]
+        self.assertEqual((said[2], said[-1]), ("开技能 伊内丝 D5", "开技能 指挥中心 G4"))
+
+    def test_from_group_and_count(self):
+        """外部审计 2026-12-13 A13：命令行 --from 2 --count 1 报的是第 2 组，报完就结束。"""
+        c = self.caller(start_group=1)
+        rows = iter(Script().out(4).opening().battle(20, 0).rows)
+        c.clock = SimpleNamespace(latest=lambda: next(rows), error=None)
+        with mock.patch.object(C.time, "sleep", lambda _s: None):
+            rep = c.run(count=1)
+        self.assertEqual((rep["result"], [g["group"] for g in rep["groups"]], rep["first_group"]), ("完成", [2], 2))
+        with self.assertRaises(SystemExit):
+            self.caller(start_group=9)
+
+    def test_beeper_stops_even_when_the_queue_is_full(self):
+        import types
+        busy, go, played = threading.Event(), threading.Event(), []
+
+        def beep(freq, _ms):
+            played.append(freq)
+            busy.set()
+            go.wait(2)
+        with mock.patch.dict(sys.modules, winsound=types.SimpleNamespace(Beep=beep)):
+            b = C.Beeper()
+            b("now")
+            self.assertTrue(busy.wait(2))
+            b("now")
+            b("soon")
+            b.stop()
+            go.set()
+            b.thread.join(2)
+        self.assertFalse(b.thread.is_alive())
+        self.assertEqual(len(played), 1)                      # 停了以后，排着的不再响
 
     def test_joining_midway_does_not_replay_the_past(self):
         c = self.caller()
         self.feed(c, Script().battle(3, 700))
         self.assertEqual(c.report, [])
         self.assertTrue(any("40 秒的整数倍" in x for x in self.logs), self.logs)
+        self.assertFalse(c.track.sure)
 
     def test_run_until_stopped_sends_nothing(self):
-        rows = iter(Script().out(2).opening().battle(4, 0).rows)
+        rows = iter(Script().out(4).opening().battle(4, 0).rows)
         stop, shown = threading.Event(), []
 
         def latest():

@@ -179,6 +179,50 @@ class SealBarCovered(unittest.TestCase):
         """每秒 60 次取样、游戏每秒 30 帧在跑。cands(第几帧) 给候选像素，cost(第几帧) 给费用条像素。"""
         return [(start + i / 60.0, start + i / 60.0, 1, 0, cost(i // 2), cands(i // 2)) for i in range(int(seconds * 60))]
 
+    def test_the_cost_bar_wrapping_to_zero_as_the_game_stops_is_one_frame(self):
+        """外部审计 2026-12-13 A06：步进停住的那一下，费用条正好攒满、从头来过（读成 0 像素），以前少数这一帧，程序多步进一次。
+        消失前离满还远的、或者回来还是原来那么长的，是整条闪没了，不算。"""
+        for height, scale in ((1080, False), (1080, True), (1440, False), (1440, True)):
+            profile = resolve_profile("pc_1440p" if height == 1440 else "pc_1080p", None)
+            full = (profile.alt_ui_scale.cost_bar_roi if scale else profile.cost_bar_roi).width
+
+            def make(p, lut, alt, scale=scale):
+                ck = C.guarded_clock(p, lut, alt)
+                if scale:
+                    ck._apply_ui_scale(True)
+                return ck
+            px = self.bar_scaled(height, scale)
+
+            def play(*stop, before=full - 4):
+                rows = [(0.0, 0.1, 6, 0, before, [px]), (0.12, 0.2, 5, 0, before, [])]
+                rows += [(0.22 + 0.1 * i, 0.3 + 0.1 * i, 5, 1, cb, []) for i, cb in enumerate(stop)]
+                return [x[0] for x in feed(rows, height, make)]
+            start = play(full - 4)[0]
+            where = (height, scale)
+            self.assertEqual(play(0)[-1], start + 1, where)                  # 真的回零：走了一帧
+            self.assertEqual(play(1)[-1], start + 1, where)
+            self.assertEqual(play(0, 0)[-1], start + 1, where)               # 一直停着：不再多数
+            self.assertEqual(play(0, full - 4)[-1], start, where)            # 回来还是那么长：刚才是闪没了，退回去
+            self.assertEqual(play(0, before=int(full * 0.83))[-1], start, where)   # 离满还远就没了：不是攒满
+
+    @staticmethod
+    def bar_scaled(height, scale):
+        profile = resolve_profile("pc_1440p" if height == 1440 else "pc_1080p", None)
+        lut, alt = RulerEngine._load_profile_luts(profile)
+        lut = alt if scale else lut
+        return min(range(1, lut.full_px), key=lambda px: abs(lut.lookup(px, Direction.RISING) - 600))
+
+    def test_a_position_seen_only_now_and_then_is_not_a_second_of_support(self):
+        """外部审计 2026-12-13 A16：超前的位置中间断了 0.6 秒，以前照样算“一直在”，凑够 1 秒就认。"""
+        def rows(gap):
+            return self.rows(4.0, lambda f: [self.bar(1080, f)] if f < 3 else ([] if f < 12 or 31 <= f < 31 + gap else [self.bar(1080, f + 30)]),
+                             lambda f: 10 + f)
+
+        def jump(out):
+            return next(i for i, (a, b) in enumerate(zip(out, out[1:])) if b[0] - a[0] > 10)
+        steady, broken = (jump(feed(rows(g), 1080, C.guarded_clock)) for g in (0, 19))
+        self.assertGreater(broken, steady + 50)               # 断过：从再看见的时候重新看 1 秒
+
     def test_a_position_that_stays_ahead_is_accepted_in_the_end(self):
         # 费用条真的少数了很多（没见过，防万一）：超前的位置一直在、一直跟着走，1 秒多以后照费用尺的认，不会永远落后
         rows = self.rows(4.0, lambda f: [self.bar(1080, f)] if f < 3 else ([] if f < 12 else [self.bar(1080, f + 30)]), lambda f: 10 + f)
