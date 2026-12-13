@@ -3,9 +3,11 @@
 队友真机（build-9af4f14，2026-12-09，1920×1080，界面缩放 100%）：暂停中部署，收尾时画面暗了约半秒，印章条和费用条
 都读不到；恢复后两条和之前一模一样，费用尺却把“费用条从 0 变回几像素”当成走了 1 帧，程序停在“继续前游戏不在暂停”。
 这里用合成画面走一遍同样的过程（数值照他的时钟记录：印章条 400 像素、费用条 5 像素）。"""
+import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -15,10 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from arkautoplay import clock as C  # noqa: E402
 
 from ark_costruler.config import resolve_profile  # noqa: E402
+from ark_costruler.core import clock as RC  # noqa: E402
 from ark_costruler.core.clock import OrangeClock  # noqa: E402
 from ark_costruler.core.costbar import CostBarFallback  # noqa: E402
 from ark_costruler.core.engine import RulerEngine  # noqa: E402
-from ark_costruler.types import Frame, Rect  # noqa: E402
+from ark_costruler.types import Direction, Frame, Rect  # noqa: E402
 
 WHITE, BLACK = (255, 255, 255), (0, 0, 0)
 ROI = Rect(x=0, y=0, width=162, height=5)
@@ -89,6 +92,110 @@ class HudBlinkWhilePaused(unittest.TestCase):
         self.assertNotIn("costbar_assist_occlusion", [x[2] for x in guarded])
 
 
+def plain_clock(profile, lut, alt):
+    return OrangeClock(profile, lut=lut, alt_lut=alt, costbar=C.guarded_costbar(profile.cost_bar_roi))
+
+
+def feed(rows, height, make, cycle=0, direction="rising"):
+    """把一串原始读数喂给时钟，返回每次取样后的 (帧, 标注)。一行：(第一次, 最后一次取样的秒数, 次数, 暂停, 费用条像素, 候选像素, …)。
+    第一行当作已经对准的起点。"""
+    profile = resolve_profile("pc_1440p" if height == 1440 else "pc_1080p", None)
+    lut, alt = RulerEngine._load_profile_luts(profile)
+    clock = make(profile, lut, alt)
+    cur, total, out = {}, clock.active_cost_roi.width, []
+    clock.costbar._measure_white_px = lambda _f: (cur["r"][4], total)
+    clock.battle_detector = SimpleNamespace(detect=lambda *_a, **_k: SimpleNamespace(in_battle=True, is_paused=bool(cur["r"][3])))
+    clock.cursor_subpixel = SimpleNamespace(reset=lambda: None, observe_plateau=lambda *_a, **_k: SimpleNamespace(
+        shifted_right=bool(cur["r"][7]) if len(cur["r"]) > 7 else False))
+    with mock.patch.object(RC, "extract_row_rgb", lambda *_a, **_k: []), \
+            mock.patch.object(RC, "extract_candidates", lambda *_a, **_k: list(cur["r"][5])):
+        for i, r in enumerate(rows):
+            for k in range(r[2]):
+                cur["r"] = r
+                t = r[0] + (r[1] - r[0]) * (k / (r[2] - 1) if r[2] > 1 else 0.0)
+                if not out:
+                    d, s = Direction(direction), clock.solver
+                    s.fsm.direction, s.fsm.cycle, s.fsm.last_fill_px = d, cycle, r[5][0]
+                    s._commit(s._make_solution(r[5][0], d, cycle))
+                    clock.latest_frame = clock._last_master_frame = s.current_total_frame
+                    clock._seen_valid_fill_this_battle = clock._was_in_battle = True
+                    clock._last_timestamp_s, clock.costbar._last_white_px = t, r[4]
+                    out.append((clock.latest_frame, "start"))
+                    continue
+                x = clock.tick(Frame(width=height * 16 // 9, height=height, timestamp_s=t, row_sampler=lambda _roi: []))
+                out.append((x.total_frame, x.note))
+    return out
+
+
+class SealBarCovered(unittest.TestCase):
+    """印章条被挡住时（clock.guarded_clock）。读数是真机时钟记录里剪下来的（tests/data/clock_scenes.json）：
+    digits_*：2560×1440，2026-12-13，橙色伤害数字盖在印章条上，费用尺对到数字上、帧一下多了 18 / 22，程序停在“时钟帧跳了”；
+    blast_*：两台电脑的第 3713 帧，爆炸盖住印章条、程序正在一步一步走，费用尺少数了 2 帧。"""
+
+    def setUp(self):
+        self.scenes = json.loads((Path(__file__).parent / "data" / "clock_scenes.json").read_text(encoding="utf-8"))
+
+    def play(self, name, make):
+        sc = self.scenes[name]
+        out = feed(sc["rows"], sc["height"], make, sc["cycle"], sc["direction"])
+        recorded = [r[6] for r in sc["rows"] for _ in range(r[2])]
+        return out, recorded
+
+    @staticmethod
+    def biggest_jump(out):
+        return max(b[0] - a[0] for a, b in zip(out, out[1:]))
+
+    def test_replay_gives_what_the_ruler_read_on_that_computer(self):
+        for name in ("digits_a", "digits_b", "blast_1440p", "blast_1080p"):
+            out, recorded = self.play(name, plain_clock)
+            self.assertEqual([x[0] for x in out], recorded, name)      # 回放没走样：不包的时候和真机读到的逐点一样
+
+    def test_drifting_damage_numbers_are_not_taken_for_the_seal_bar(self):
+        for name, wrong, end in (("digits_a", 18, 2124), ("digits_b", 22, 3857)):
+            self.assertEqual(self.biggest_jump(self.play(name, plain_clock)[0]), wrong)
+            out, _ = self.play(name, C.guarded_clock)
+            self.assertLessEqual(self.biggest_jump(out), 2, name)
+            self.assertEqual(out[-1][0], end)
+            back = [i for i, x in enumerate(out) if x[1] == "reanchor_confirmed"][-1]
+            self.assertIn("synced_advance", [x[1] for x in out[back:]])   # 最后对回了真的印章条，接着正常读
+
+    def test_the_frame_that_ends_in_a_pause_is_counted(self):
+        for name in ("blast_1440p", "blast_1080p"):
+            plain, guarded = self.play(name, plain_clock)[0], self.play(name, C.guarded_clock)[0]
+            i = [k for k, x in enumerate(plain) if x[1] == "reanchor_confirmed"][-1]
+            self.assertEqual(plain[i][0] - plain[i - 1][0], 3, name)       # 费用尺原来：印章条露出来时才发现落后了
+            self.assertEqual(guarded[i][0], plain[i][0], name)             # 印章条露出来以后两边一样
+            self.assertEqual(guarded[i][0] - guarded[i - 1][0], 1, name)   # 包了一层：露出来之前就是对的（这 1 帧是这次取样真走的）
+
+    @staticmethod
+    def bar(profile_height, frames_ahead):
+        """从印章条第 600 帧（一圈里的位置）往后第几帧 → 填充像素。"""
+        profile = resolve_profile("pc_1440p" if profile_height == 1440 else "pc_1080p", None)
+        lut, _ = RulerEngine._load_profile_luts(profile)
+        want = 600 + frames_ahead
+        return min(range(1, lut.full_px), key=lambda px: abs(lut.lookup(px, Direction.RISING) - want))
+
+    def rows(self, seconds, cands, cost, start=0.0):
+        """每秒 60 次取样、游戏每秒 30 帧在跑。cands(第几帧) 给候选像素，cost(第几帧) 给费用条像素。"""
+        return [(start + i / 60.0, start + i / 60.0, 1, 0, cost(i // 2), cands(i // 2)) for i in range(int(seconds * 60))]
+
+    def test_a_position_that_stays_ahead_is_accepted_in_the_end(self):
+        # 费用条真的少数了很多（没见过，防万一）：超前的位置一直在、一直跟着走，1 秒多以后照费用尺的认，不会永远落后
+        rows = self.rows(4.0, lambda f: [self.bar(1080, f)] if f < 3 else ([] if f < 12 else [self.bar(1080, f + 30)]), lambda f: 10 + f)
+        plain, guarded = feed(rows, 1080, plain_clock), feed(rows, 1080, C.guarded_clock)
+        self.assertEqual(guarded[-1][0], plain[-1][0])
+        at = [next(i for i, (a, b) in enumerate(zip(o, o[1:])) if b[0] - a[0] > 10) for o in (plain, guarded)]
+        self.assertGreater(at[1] - at[0], 50)                              # 不包时一找到就认；包了以后多看 1 秒左右
+        self.assertLess(at[1] - at[0], 120)
+
+    def test_cost_bar_not_moving_leaves_the_ruler_alone(self):
+        # 费用满了、费用条不走：被挡住多久全靠印章条回来才知道，照原样一回来就认
+        rows = self.rows(4.0, lambda f: [self.bar(1080, f)] if f < 3 or f >= 60 else [], lambda f: 10)
+        plain, guarded = feed(rows, 1080, plain_clock), feed(rows, 1080, C.guarded_clock)
+        self.assertEqual(guarded, plain)
+        self.assertGreater(self.biggest_jump(guarded), 50)
+
+
 class SealClockUsesTheGuard(unittest.TestCase):
     def test_build_swaps_in_the_guarded_reader(self):
         class Backend:
@@ -103,6 +210,8 @@ class SealClockUsesTheGuard(unittest.TestCase):
         for fpd in (None, 30):
             with mock.patch("ark_costruler.capture.registry.create_backend", return_value=Backend()):
                 _profile, _backend, engine = C.SealClock(profile="pc_1080p", frames_per_dp=fpd, log=lambda *_: None)._build()
+            self.assertEqual(type(engine.clock).__name__, "GuardedClock")
+            self.assertEqual(type(engine.clock.solver).__name__, "GuardedSolver")
             self.assertEqual(type(engine.clock.costbar).__name__, "GuardedCostBar")
             self.assertEqual(engine.clock.costbar.frames_per_dp, 30)
             self.assertEqual(engine.clock.costbar.cost_bar_roi, engine.clock.active_cost_roi)

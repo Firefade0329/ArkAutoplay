@@ -202,6 +202,23 @@ class PackLogs(unittest.TestCase):
         res = feedback.pack(self.root, out=Path(self.tmp.name) / "changed.zip")
         self.assertTrue(any("之后改过" in x for x in res["run_notes"][self.new]), res["run_notes"])
 
+    def test_axis_saved_again_while_packing_is_not_called_unchanged(self):
+        """Dot 2026-12-13 第 1 条：以前先读一遍算哈希、写包时又读一遍，中间编辑器自动保存，包里放的是新的、说明却写“一样”。"""
+        import hashlib
+        used = self.axis.read_bytes()
+        self.patch_report(self.new, axis_sha256=hashlib.sha256(used).hexdigest())
+        real = zipfile.ZipFile
+
+        def save_then_zip(*a, **kw):                                                  # 开始写包的那一刻，编辑器把轴存成了别的内容
+            if len(a) > 1 and a[1] == "w":
+                self.axis.write_text("卡栏,望\n时间,动作,干员,位置,朝向\n9,部署,望,E4,上\n", encoding="utf-8")
+            return real(*a, **kw)
+        with mock.patch.object(feedback.zipfile, "ZipFile", save_then_zip):
+            res = feedback.pack(self.root, out=Path(self.tmp.name) / "race.zip")
+        self.assertTrue(any("读入时一样" in x for x in res["run_notes"][self.new]), res["run_notes"])
+        with zipfile.ZipFile(res["zip"]) as z:
+            self.assertEqual(z.read("axis/轴.csv"), used)                              # 说一样，放的就得是那一份
+
     def test_missing_files_are_listed_not_fatal(self):
         self.axis.unlink()
         res = feedback.pack(self.root)

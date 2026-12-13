@@ -308,7 +308,8 @@ class Executor:
             if self._last is not None and r.t > self._last[1]:
                 lf, lt = self._last
                 if r.frame < lf - 1:
-                    raise Abort(f"时钟帧倒退了（{lf} → {r.frame}）：时钟可能重新锁定、差了 1200 帧的整数倍，停下")
+                    raise Abort(f"时钟帧倒退了（{lf} → {r.frame}）：这一局结束了、打开了暂停菜单或者重开了都会这样"
+                                f"（看停下截图）；都不是的话是时钟重新锁定了，停下")
                 if r.frame - lf > (r.t - lt) * 30.0 * self.s.max_clock_speed + 15:
                     raise Abort(f"时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内）：时钟读数不可信，停下")
             if self._last is None or r.t > self._last[1]:

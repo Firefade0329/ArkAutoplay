@@ -606,5 +606,49 @@ class Cards(unittest.TestCase):
         self.assertIn("t", cb.templates)
 
 
+class StepTestCommand(unittest.TestCase):
+    def test_a_missed_pause_does_not_break_the_summary(self):
+        """Dot 2026-12-13 第 2 条：step-test 里有一次暂停键没认到（补按了），以前“两下只算了一下”这几个字和帧数混在一列，
+        最后汇总时拿字和数字比大小，报 TypeError。"""
+        import argparse
+        import contextlib
+        import io
+        import json
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from arkautoplay import cli, inputs, winapi
+
+        class DropOne(NullInput):                         # 第 2 次步进时，暂停那一下游戏没认到
+            taps = 0
+
+            def key_down(self, name, tap=False, force=False):
+                if name == "space":
+                    self.taps += 1
+                    if self.taps == 2:
+                        self.held.add(name)
+                        return
+                super().key_down(name, tap=tap, force=force)
+
+        ck = FakeClock(speed=1.0, start_frame=100)
+        a = argparse.Namespace(live=True, step_mode="two_keys", stop_key="p", server="tc", clock="seal", fpd=None,
+                               gaps=[20, 55], taps=3)
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(cli, "_find_window", return_value=1), \
+                mock.patch.object(cli, "apply_game_settings"), \
+                mock.patch.object(cli, "start_stop_watcher", return_value=SimpleNamespace(stop=lambda: None)), \
+                mock.patch.object(cli, "make_clock", return_value=ck), \
+                mock.patch.object(cli, "work_dir", return_value=Path(d)), \
+                mock.patch.object(inputs, "PcInput", lambda *_a, **_k: DropOne(ck)), \
+                mock.patch.object(winapi, "bring_to_front"), contextlib.redirect_stdout(buf):
+            self.assertEqual(cli.cmd_step_test(a), 0)
+            rec = json.loads(next(Path(d).glob("step-test-*.json")).read_text(encoding="utf-8"))
+        out = buf.getvalue()
+        self.assertEqual([(r["gap_ms"], r["advance"], r["missed"]) for r in rec["rows"]], [(20, [1, 1], 1), (55, [1, 1, 1], 0)])
+        self.assertIn("有 1 次暂停键游戏没认到", out)
+        self.assertIn("每次正好走 1 帧的间隔：[55]", out)         # 没认到过的那一档不算“每次正好走 1 帧”
+
+
 if __name__ == "__main__":
     unittest.main()

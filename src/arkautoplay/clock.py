@@ -45,6 +45,7 @@ def guarded_costbar(roi, frames_per_dp=30):
 
     class GuardedCostBar(CostBarFallback):
         _gone_from = None                                     # 白条消失前的长度（像素）；没在“消失中”为 None
+        last_step = 0                                         # 最近一次取样数了几帧（guarded_clock 用）
 
         def reset(self):
             super().reset()
@@ -62,10 +63,100 @@ def guarded_costbar(roi, frames_per_dp=30):
             came_back_same = self._gone_from is not None and r.white_px == self._gone_from
             self._gone_from = None
             if came_back_same and r.step_frames > 0:
-                return replace(r, step_frames=0)
+                r = replace(r, step_frames=0)
+            self.last_step = r.step_frames
             return r
 
     return GuardedCostBar(roi, frames_per_dp=frames_per_dp)
+
+
+REANCHOR_AHEAD = 6                                        # 印章条重新对准时，比费用条数出来的帧最多超前这么多帧
+REANCHOR_AHEAD_RATIO = 0.25                               # 再加上被挡住期间数了的帧的这个比例（费用涨得慢时费用条会少数几帧）
+BAR_STILL_S = 0.25                                        # 费用条这么久没动（费用满了、也被挡住了）就不拿它当依据
+REANCHOR_INSIST_S = 1.0                                   # 同一个“超前”的位置这么久以后还在：不是一闪而过的数字，照费用尺的认
+
+
+def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
+    """队友的 OrangeClock 外面包一层，补两处印章条被挡住时的毛病（队友真机 2026-12-13，2560×1440；费用尺源码没动）。
+    被挡住时费用尺靠右下角费用条一帧一帧往前数，这本来是准的。
+
+    1. 重新对准时认错（GuardedSolver）：敌人和橙色的伤害数字盖在印章条上，数字的边缘一直在往右飘，费用尺看它走了 8 帧
+       就当成印章条，帧一下多了 18 / 22，程序按“时钟帧跳了”停下。现在：费用条正在走、而新位置比费用条数出来的超前太多，
+       就不认，接着找。真机 25 次正常的重新对准只差 0～3 帧。另外，一直停着的时候还在动的边肯定不是印章条（游戏停着、
+       数字的动画照样在飘），那一段走的不算数。
+    2. 被挡住时少数（GuardedClock.tick）：游戏走一帧同时停住，画面上已经是暂停，费用尺就不数费用条的这一下。步进每次都是
+       这样停的，所以爆炸盖住印章条时时钟落后 1～2 帧，程序多步进，实际做晚了（而且日志里看不出来）。现在：上一次取样
+       还在跑、这一次刚停住时，费用条走了的照数。一直停着时费用条变了（界面盖住又回来）仍然不数。"""
+    from dataclasses import replace
+
+    from ark_costruler.core.clock import OrangeClock
+    from ark_costruler.core.solver import MonotonicSolver
+    from ark_costruler.types import ClockSource
+
+    class GuardedSolver(MonotonicSolver):
+        _hint = None                                          # 时钟现在的帧（费用条数着的也算）
+        _hint_still = 0.0                                     # 它多久没动了（只算在跑的时间）
+        _ahead = None                                         # 没认的那个位置比费用条超前几帧
+        _ahead_s = 0.0                                        # 从第一次没认到现在多久了
+        _paused = False                                       # 上一次取样是不是停着
+        _held = False                                         # 上一次和这一次都停着
+
+        def reset(self):
+            super().reset()
+            self._hint, self._hint_still, self._ahead, self._ahead_s = None, 0.0, None, 0.0
+            self._paused = self._held = False
+
+        def observe(self, candidates, *, is_paused, hint_frame=None, dt_s=0.0, **kw):
+            if hint_frame != self._hint:
+                self._hint, self._hint_still = hint_frame, 0.0
+            elif not is_paused:
+                self._hint_still += dt_s
+            if self._ahead is not None and not is_paused:
+                self._ahead_s += dt_s
+            self._held, self._paused = self._paused and is_paused, is_paused
+            return super().observe(candidates, is_paused=is_paused, hint_frame=hint_frame, dt_s=dt_s, **kw)
+
+        def _commit(self, sol):
+            super()._commit(sol)
+            self._ahead, self._ahead_s = None, 0.0
+
+        def _accumulate_pending(self, best, *, hint_frame):
+            if self._held and self._pending_latest is not None and best.total_frame != self._pending_latest.total_frame:
+                self._clear_pending()                         # 停着时动了：从现在这个位置重新看起
+            ok = super()._accumulate_pending(best, hint_frame=hint_frame)
+            if not ok or hint_frame is None or self._anchor_frame is None or self._hint_still > BAR_STILL_S:
+                return ok
+            counted = hint_frame - self._anchor_frame         # 对准丢了以后费用条数了几帧
+            ahead = best.total_frame - hint_frame
+            if counted <= 0 or ahead <= REANCHOR_AHEAD + REANCHOR_AHEAD_RATIO * counted:
+                return ok
+            if self._ahead is None or abs(ahead - self._ahead) > 4:
+                self._ahead, self._ahead_s = ahead, 0.0
+            elif self._ahead_s >= REANCHOR_INSIST_S:
+                return ok
+            self._clear_pending()
+            return False
+
+    class GuardedClock(OrangeClock):
+        _was_running = False
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.solver = GuardedSolver(self.lut, self.fsm, confirm_advance=self.profile.solver.confirm_advance)
+
+        def tick(self, frame):
+            before, self.costbar.last_step = self.latest_frame, 0
+            r = super().tick(frame)
+            just_stopped, self._was_running = self._was_running and bool(r.is_paused), r.is_paused is False
+            n = self.costbar.last_step
+            if just_stopped and n > 0 and r.source is ClockSource.ORANGE_FROZEN and before is not None and r.total_frame == before:
+                self.latest_frame += n
+                self._secondary_assist_frames += n
+                self._flaky = True
+                r = replace(r, total_frame=self.latest_frame, is_flaky=True, fusion_used=True, note="costbar_assist_occlusion")
+            return r
+
+    return GuardedClock(profile, lut=lut, alt_lut=alt_lut, costbar=guarded_costbar(profile.cost_bar_roi, frames_per_dp=frames_per_dp))
 
 
 class SealClock:
@@ -97,16 +188,9 @@ class SealClock:
         backend = create_backend(self.backend_name, profile=profile, **kwargs)
         backend.start()
         try:
-            clock = None
-            if self.frames_per_dp:
-                from ark_costruler.core.clock import OrangeClock
-                from ark_costruler.core.costbar import CostBarFallback
-
-                lut, alt = RulerEngine._load_profile_luts(profile)
-                clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp)))
-            engine = RulerEngine(profile=profile, backend=backend, clock=clock) if clock else RulerEngine(profile=profile, backend=backend)
-            old = engine.clock.costbar                        # 换成包了一层的费用条读取器（见 guarded_costbar）
-            engine.clock.costbar = guarded_costbar(old.cost_bar_roi, frames_per_dp=old.frames_per_dp)
+            lut, alt = RulerEngine._load_profile_luts(profile)
+            clock = guarded_clock(profile, lut, alt, frames_per_dp=int(self.frames_per_dp or 30))   # 不改费用尺，外面包一层
+            engine = RulerEngine(profile=profile, backend=backend, clock=clock)
         except Exception:
             try:
                 backend.stop()                                # 已经开了的截图后端要关掉（审计 F18）

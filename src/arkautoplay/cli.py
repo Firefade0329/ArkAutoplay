@@ -776,7 +776,7 @@ def cmd_step_test(a):
         ex._cur = cur
         print(f"暂停在第 {cur} 帧")
         for gap in a.gaps:
-            adv = []
+            adv, missed = [], 0                             # 每次走几帧；暂停键没认到、补按过的次数（单独记，不混进帧数里；Dot 2026-12-13）
             for _ in range(a.taps):
                 ex.gap = gap
                 ex._gate("步进", paused_at=cur)                 # 和执行器一样：每次步进前核对游戏还停在这一帧（审计 F12）
@@ -785,7 +785,7 @@ def cmd_step_test(a):
                 if st == "running" and ex._occluded_only():
                     raise inputs.Abort(f"步进后印章条被挡住、帧停在 {nxt}，只有暂停图标说在跑，不补按暂停")
                 if st == "running":
-                    adv.append("两下只算了一下")
+                    missed += 1
                     inp.key(s.pause_key)
                     nxt, st = ex._settle(time.perf_counter())
                     if st != "paused":
@@ -796,8 +796,9 @@ def cmd_step_test(a):
                     raise inputs.Abort(f"步进后判断不了状态（第 {nxt} 帧）")
                 adv.append(nxt - cur)
                 cur = ex._cur = nxt
-            rows.append((max(gap, s.min_gap_ms), adv))
-            print(f"间隔 {max(gap, s.min_gap_ms):5.1f} 毫秒：每次走 {adv} 帧")
+            rows.append((max(gap, s.min_gap_ms), adv, missed))
+            print(f"间隔 {max(gap, s.min_gap_ms):5.1f} 毫秒：每次走 {adv} 帧"
+                  + (f"；另有 {missed} 次暂停键游戏没认到，补按了一下" if missed else ""))
         ex._sleep(500)                                       # 读数晚到：0.5 秒后再读一次，和最后的判断比
         r = ck.latest()
         late_read = None if r.frame is None else r.frame - cur
@@ -815,12 +816,15 @@ def cmd_step_test(a):
     from arkautoplay import build_label
     p = work_dir("logs") / time.strftime("step-test-%Y%m%d-%H%M%S.json")
     p.write_text(json.dumps({"build": build_label(), "step_mode": s.step_mode, "hold_ms": round(ex.hold, 1),
-                             "rows": [{"gap_ms": g, "advance": v} for g, v in rows], "late_read": late_read},
+                             "rows": [{"gap_ms": g, "advance": v, "missed": m} for g, v, m in rows], "late_read": late_read},
                             ensure_ascii=False, indent=1), encoding="utf-8")
-    good = [g for g, v in rows if v and all(x == 1 for x in v)]
+    good = [g for g, v, m in rows if v and not m and all(x == 1 for x in v)]
     print(f"记录 {p}")
     print(f"每次正好走 1 帧的间隔：{good}" if good else "没有哪个间隔每次都正好走 1 帧（短间隔有时走 0 帧是正常的；把记录发回来看看）")
-    twice = sorted({g for g, v in rows if g <= 30 and any(x > 1 for x in v)})
+    lost = sum(m for _, _, m in rows)
+    if lost:
+        print(f"注意：有 {lost} 次暂停键游戏没认到（按住 {ex.hold:g} 毫秒不够久，或者游戏卡了一下）；把记录发回来")
+    twice = sorted({g for g, v, _ in rows if g <= 30 and any(x > 1 for x in v)})
     if twice:
         print(f"注意：间隔 {twice} 毫秒时出现过一次走 2 帧以上——实战从 25 毫秒起（连着两次一步走两帧才会自己收短），这样会超帧；把记录发回来")
     return 0

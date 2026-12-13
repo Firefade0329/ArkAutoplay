@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -88,16 +89,7 @@ _ANY_PATH = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:|<用户目录>)(?:\\\\|\\|/)(
 ROOT_FILES = ("panel.json", "side_pose.json")             # 工作目录里只放这两个小文件进包，别的 .json 不是这个程序写的
 
 
-def _sha256(p):
-    import hashlib
-    try:
-        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def _read_text(p):
-    raw = p.read_bytes()
+def _decode(raw):
     for enc in ("utf-8-sig", "gbk"):
         try:
             return raw.decode(enc)
@@ -127,6 +119,8 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
     missing = []
     axis_dirs = set()
     axis_arc = {}                                         # 轴的源路径 → 包里的名字（文件不在了是 None）
+    axis_raw = {}                                         # 包里的名字 → 轴的内容。只读这一次：比哈希和写进包用同一份
+    #                                                       （以前读两次，中间编辑器自动保存，说明写“一样”、包里却是新的；Dot 2026-12-13）
     run_notes = {}                                        # 运行名 → 说明.txt 里这次运行下面的几行（版本、轴）
 
     def add(src, arc):
@@ -145,15 +139,20 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
         except OSError:
             key = str(src).lower()
         if key not in axis_arc:
-            if not src.is_file():
-                add(src, "")
+            try:
+                raw = src.read_bytes()
+            except OSError:
+                raw = None
+            if raw is None:
+                if str(src) not in missing:
+                    missing.append(str(src))
                 axis_arc[key] = None
             else:
                 arc, n = f"axis/{src.name}", 1
                 while arc in items:
                     n += 1
                     arc = f"axis/{n}/{src.name}"
-                items[arc] = src
+                items[arc], axis_raw[arc] = src, raw
                 axis_arc[key] = arc
         return axis_arc[key]
 
@@ -182,7 +181,7 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                 if arc is None:
                     notes.append(f"轴：{Path(ax).name}（文件已经找不到，没放进包）")
                 else:
-                    want, have = rep.get("axis_sha256"), _sha256(Path(ax))
+                    want, have = rep.get("axis_sha256"), hashlib.sha256(axis_raw[arc]).hexdigest()
                     if not want:
                         st = "明细里没记当时的哈希（旧版本写的日志），不能确认包里这份是不是当时用的"
                     elif want == have:
@@ -215,13 +214,13 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for arc in sorted(items):
             src = items[arc]
-            if src.suffix.lower() in TEXT_SUFFIXES or arc.startswith("axis/"):   # 轴不管什么后缀都当文本换路径
-                text = _read_text(src)
-                if text is not None:
-                    data = scrub(text).encode("utf-8")
-                    z.writestr(arc, data)
-                    files.append((arc, len(data)))
-                    continue
+            if src.suffix.lower() in TEXT_SUFFIXES or arc in axis_raw:   # 轴不管什么后缀都当文本换路径
+                raw = axis_raw[arc] if arc in axis_raw else src.read_bytes()
+                text = _decode(raw)
+                data = raw if text is None else scrub(text).encode("utf-8")
+                z.writestr(arc, data)
+                files.append((arc, len(data)))
+                continue
             z.write(src, arc)
             files.append((arc, src.stat().st_size))
         lines = [f"打包用的程序：ArkAutoplay {build_label()}（只表示是哪一版程序打的包；每次运行用的是哪一版，看下面那次运行自己的“程序版本”）",
