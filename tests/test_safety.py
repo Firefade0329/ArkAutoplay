@@ -1750,9 +1750,9 @@ class Feedback1212(unittest.TestCase):
         self.assertTrue(ex.s.min_gap_ms < ex.hold < 30, ex.hold)                         # 比一个渲染帧长，比以前的 30 短
         self.assertEqual([e[1:] for e in fw.sent], [("down", "esc"), ("down", "space"), ("up", "esc"), ("up", "space")])
 
-    def test_fast_segment_gets_a_note_and_nothing_else(self):
+    def test_fast_segment_gets_a_note_and_no_input(self):
         """第一次运行中途变成二倍速（时钟记录里每秒 60 帧），后面一组超了 3 帧停下，日志里看不出原因。
-        现在这样的一段结束时提醒一句；只提醒，不停、不按键。短的一段（误差大）和一倍速不提醒。"""
+        现在这样的一段结束时日志里说一句；不停、不按键。短的一段（误差大）和一倍速不说。"""
         def seg_log(f0, f1, seconds, source="orange_seal"):
             ex, fw = self.ex_with(StubClock(Reading(f1, True, True, source, 0.0)))
             logs = []
@@ -1768,6 +1768,36 @@ class Feedback1212(unittest.TestCase):
         self.assertEqual(seg_log(891, 1194, 10.09)[0], [])                              # 一倍速
         self.assertEqual(seg_log(3671, 3678, 0.20)[0], [])                              # 0.2 秒的短段算出 34：不提醒
         self.assertEqual(seg_log(100, 400, 3.0, source="fake")[0], [])                  # 离线演练的假时钟可以加速：不提醒
+
+    def test_double_speed_halves_the_step_gap_until_back_to_normal(self):
+        """队友 2026-12-13 故意开着二倍速跑前半段：25 毫秒等于一帧半，47 组里 8 组超。量到二倍速就把步进间隔减半，
+        回到一倍速恢复；短的一段不改判断；收短过的间隔减半也不低于一个渲染帧。"""
+        import arkautoplay.executor as EX
+        ex, fw = self.ex_with(FakeClock(paused=True))
+        ex.s.min_gap_ms = 9.0
+        ex.gap = ex._base_gap = 25.0
+        logs = []
+        ex.log = logs.append
+
+        def after(frames, seconds):                       # 跑完这样一段以后，步进一次实际等多久
+            ex._seg = (1000, 100.0, "orange_seal")
+            ex._end_segment(Reading(1000 + frames, False, True, "orange_seal", 100.0 + seconds))
+            slept = []
+            with mock.patch.object(EX, "precise_sleep", slept.append):
+                ex._tap_step()
+            return slept[0]
+
+        self.assertEqual(after(150, 5.0), 25.0)           # 一倍速：和以前一样
+        self.assertEqual(logs, [])
+        self.assertEqual(after(300, 5.0), 12.5)           # 每秒 60 帧
+        self.assertEqual(after(300, 5.0), 12.5)
+        self.assertEqual(len(logs), 1, logs)              # 变的时候说一句，不是每段都说
+        self.assertEqual(after(7, 0.2), 12.5)             # 太短、量不准：沿用上一次的
+        ex.gap = ex._base_gap = 17.0                      # “连着两次一步两帧”收短过
+        self.assertEqual(after(300, 5.0), 9.0)
+        self.assertEqual(after(150, 5.0), 17.0)           # 切回一倍速
+        self.assertEqual(len(logs), 2, logs)
+        self.assertIn("回到一倍速", logs[-1])
 
 
 if __name__ == "__main__":

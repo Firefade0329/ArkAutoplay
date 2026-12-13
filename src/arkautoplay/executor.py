@@ -201,7 +201,8 @@ NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章
 DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
 RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
-FAST_SEGMENT_FPS = 36.0             # 一段运行（至少 1 秒）比这个快就提醒可能开了二倍速（一倍速 30，短段的误差到过 34）
+FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
+FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
 
 SIMPLE_NOTE = ("简易模式：照轴执行。不认卡、不拿推算的卡栏比对、选中后不截图核对、提前量不自动调；"
                "暂停中帧对不上、超过目标帧、按了继续没看到时钟在走，都只记日志、照做。"
@@ -249,6 +250,7 @@ class Executor:
         self._empty_run = 0                                 # 连着空了几步（步进间隔怎么调看它）
         self._base_gap = self.gap                           # 平时用的间隔；连着两次“一步两帧”会把它收短
         self._double_run = 0                                # 连着几次“一步走了两帧以上”
+        self._fast = False                                  # 上一段运行量出来是二倍速（_end_segment）
         self.last_steps = 0
         self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
         self.watch = isinstance(inp, NullInput) and inp.fake is None
@@ -618,9 +620,18 @@ class Executor:
             self.info.setdefault("run_segments", []).append(
                 {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round(fps, 1),
                  "source": s0 if s0 == r.source else f"{s0}→{r.source}"})
-            if dt >= 1.0 and fps >= FAST_SEGMENT_FPS and "fake" not in (s0, r.source):   # 只提醒（离线演练的假时钟不算）：真机上有一次中途变成二倍速，后面超了 3 帧停下，日志里看不出原因
-                self.log(f"  注意：第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：是不是开了二倍速？"
-                         f"本工具按一倍速做，二倍速下暂停会晚、容易超帧")
+            if dt >= FAST_SEGMENT_S and "fake" not in (s0, r.source) and self._fast != (fps >= FAST_SEGMENT_FPS):   # 离线演练的假时钟可以加速，不算
+                self._fast = not self._fast
+                if self._fast:
+                    self.log(f"  第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：当成二倍速，步进间隔减半。"
+                             f"二倍速比一倍速容易超 1 帧，要紧的地方切回 1X 更稳")
+                else:
+                    self.log(f"  游戏回到一倍速（第 {f0}–{r.frame} 帧每秒 {fps:.0f} 帧）：步进间隔照旧")
+
+    def _gap_now(self):
+        """这一次步进实际等多久。二倍速下同样的时间游戏走两倍的帧，25 毫秒就是一帧半，所以减半（真机 2026-12-13：
+        二倍速 47 组里 8 组超；模拟里减半以后 120 帧以上的电脑从约 10% 降到 3% 以下）。"""
+        return max(self.gap / 2 if self._fast else self.gap, self.s.min_gap_ms)
 
     def _tap_step(self):
         """取消暂停 → 跑 gap 毫秒 → 暂停。two_keys：ESC 按下取消暂停、暂停键按下再暂停，两个键最后一起松开，
@@ -631,7 +642,7 @@ class Executor:
         - 8 毫秒：另一台电脑（120 帧，一个渲染帧 8.33 毫秒）452 次步进里有 8 次这一下游戏没认到，游戏接着跑了三四帧，
           6 次长运行每次都因此“超了 3 帧”停下。推断游戏每个渲染帧看一次键盘，按下和松开落在同一帧里就看不到（没实测）。
         第二下照样查前台、急停、甩角；被拦下（或系统报错）时交给 _pause_if_running：只在条件都满足时补按一次暂停。"""
-        gap = max(self.gap, self.s.min_gap_ms)
+        gap = self._gap_now()
         if self.s.step_mode == "two_keys":
             try:
                 self.inp.key_down(self.s.unpause_key, tap=True)
@@ -1313,7 +1324,7 @@ class Executor:
                         self._note_lag(cur - base, tag)
                 cur = self._step_to(target, cur)
                 self.bar.at(cur)
-                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self.gap, 1),
+                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=round(self._gap_now(), 1), fast=self._fast,
                            step_adv=list(self.last_advs), hold_ms=round(self.hold, 1))
                 late = cur - target
                 if late > 0:
@@ -1323,7 +1334,7 @@ class Executor:
                 if not self.learned and any(s.op == "deploy" for s in steps):
                     self._learn_cards()
                 self.log(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
-                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self.gap:.1f} 毫秒）")
+                         + f"：{len(steps)} 步（步进了 {self.last_steps} 次，间隔 {self._gap_now():.1f} 毫秒）")
                 self._cur, self._target = cur, target
                 for st in steps:
                     self._do(st)
