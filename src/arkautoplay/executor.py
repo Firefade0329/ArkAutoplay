@@ -16,8 +16,8 @@
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里只说“已发输入”：游戏有没有真的做成，程序核对不了。
 
-没有暂停能力的输入（NullInput 且不带模拟时钟）走“跟看”：不暂停、不发输入，只在时钟走到每组的帧时打印该做什么，
-用来对时、核对轴。任何一步出错就停下（游戏多半留在暂停状态，可以手动接着打），停的时候存一张截图和时钟最近的记录。
+任何一步出错就停下（游戏多半留在暂停状态，可以手动接着打），停的时候存一张截图和时钟最近的记录。
+只提示、不发输入的“报轴”不走这里，在 caller.py。
 
 时钟读数 1 秒没更新、帧倒退、帧跳得比游戏最快速度还快，都当时钟出错，停下（中途重新锁定可能差 1200 帧的整数倍）。
 战斗已经开始了一阵（超过 midway_limit 帧）才开始跑时，要指定从第几组开始（start_group），并核对时钟和那一组对得上。
@@ -42,7 +42,7 @@ from arkautoplay import vision as V
 from arkautoplay.bar import BarTracker
 from arkautoplay.clock import Reading
 from arkautoplay.hud import Hud
-from arkautoplay.inputs import Abort, NullInput
+from arkautoplay.inputs import Abort
 
 
 
@@ -188,6 +188,8 @@ class Settings:
     stale_s: float = 1.0            # 时钟读数多久没更新算停了
     max_clock_speed: float = 2.5    # 时钟帧最快每秒涨 30×这个数，再快就当跳变（离线演练按模拟倍速放宽）
     midway_limit: int = 600         # 开始时战斗已经过了这么多帧，又没指定从第几组开始，就不跑
+    again: bool = False             # 这次是面板“重开自动接上”开始的：错过了第 1 组就不打，不跳着打
+    beep: bool = False              # 报轴的提示音（只有 caller.py 用；面板默认开）
     menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
     menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
     fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
@@ -253,7 +255,6 @@ class Executor:
         self._fast = False                                  # 上一段运行量出来是二倍速（_end_segment）
         self.last_steps = 0
         self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
-        self.watch = isinstance(inp, NullInput) and inp.fake is None
         self.report = []
         self.state = "准备"
         self.idx = 0
@@ -1230,6 +1231,8 @@ class Executor:
         start = 0
         while start < n and self.target_of(self.groups[start][0]) < cur:
             start += 1
+        if start and self.s.again:
+            raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行")
         if start:
             self._replay(start)
             self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
@@ -1264,7 +1267,7 @@ class Executor:
         return {"version": __version__, "build": build_label(),          # build：这次运行用的是哪一版程序（提交号、打包时间）
                 "result": result or "进行中", "seconds": round(time.time() - self.t_start, 1),
                 "axis": self.axis.source, "axis_sha256": getattr(self.axis, "sha256", "") or None,   # 读入那一刻轴文件的哈希
-                "size": list(self.size) if self.size else None, "watch": self.watch,
+                "size": list(self.size) if self.size else None,
                 "info": self.info, "settings": asdict(self.s), "groups": self.report}
 
     def run(self, count=None):
@@ -1275,14 +1278,14 @@ class Executor:
         if self.s.simple:
             self.info["simple"] = True
             self.log(SIMPLE_NOTE)
-        if self.s.select_mode == "click" and not self.watch:
+        if self.s.select_mode == "click":
             self.log("注意：选中方式是“暂停中直接点”（click）。游戏目前不支持：暂停时点不中单位，技能和撤退会按不出来。"
                      "换成触摸注入（默认）或键盘+鼠标（--select mouse）")
         try:
             cur = self._wait_battle()
             start = self._choose_start(cur)
             prep = getattr(self.inp, "prepare_touch", None)
-            if (prep and not self.watch and self.s.select_mode == "touch"
+            if (prep and self.s.select_mode == "touch"
                     and any(s.op in ("skill", "retreat") for _, g in self.groups[start:] for s in g)):
                 try:                                          # 开跑前先初始化触摸注入，别拖到第一次选中那一瞬间
                     prep()
@@ -1300,11 +1303,6 @@ class Executor:
                 self._status(next=nxt, target=target)
                 rec = {"group": gi + 1, "axis_frame": f, "target": target, "steps": []}
                 self.report.append(rec)
-                if self.watch:
-                    at = self._wait_until(target)
-                    rec["seen_at"] = at
-                    self.log(f"[跟看] {tag} 第 {target} 帧（时钟读到 {at}）该做：{nxt}")
-                    continue
                 if not paused:
                     trigger = target - self.lead
                     if gi == start:
@@ -1352,8 +1350,7 @@ class Executor:
             result = f"停止：{e}"
             self.state = "停止"
             self.log(result)
-            if not self.watch:
-                evidence = self._evidence("stop")
+            evidence = self._evidence("stop")
         except StepError as e:
             result = f"出错停下（游戏留在暂停，可以手动接着打；从下一组接着跑用“从第几组”）：{e}"
             self.state = "出错"

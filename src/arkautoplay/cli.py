@@ -1,7 +1,7 @@
 """ArkAutoplay 命令行。不带参数（或 panel）打开小面板；其余子命令见 `ArkAutoplay-cli.exe 子命令 -h`。
 
 不发输入的：selftest、check、grid-guess、convert、map、demo、probe、calib-side、shot、clock、
-run（不加 --live 时是“跟看”，加 --dry 是离线演练）。
+run（不加 --live 时是“报轴”：只提示、不发输入；加 --dry 是离线演练）。
 会发输入的只有：run --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
 以及面板里选“实战”点开始。
 """
@@ -525,7 +525,7 @@ def saved_server():
 def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     """从游戏自己的设置（注册表）读按键和帧率：按键跟着游戏走，帧率定步进间隔的下限（一个渲染帧）。
     要按的三个键（暂停、技能、撤退）没绑、认不出、互相重复，或者几个区服键位不一样又没指定区服，都不跑。
-    最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（跟看，不发输入）时这些只写进日志、照样跑。"""
+    最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（报轴，不发输入）时这些只写进日志、照样跑。"""
     from arkautoplay import gamesettings
     try:
         g = gamesettings.read(hwnd, settings.server)
@@ -538,14 +538,14 @@ def apply_game_settings(settings, hwnd, log, info=None, strict=True):
         except SystemExit as e:
             if strict:
                 raise
-            log(f"注意（跟看不发输入，照样跑；实战前要解决）：{e}")
+            log(f"注意（报轴不发输入，照样跑；实战前要解决）：{e}")
     else:
         settings.min_gap_ms = max(settings.min_gap_ms, 17.0)
     problem = stop_key_problem(settings.stop_key, settings, _game_keys(g))
     if problem:
         if strict:
             raise SystemExit(problem)
-        log(f"注意（跟看不发输入，照样跑；实战前要解决）：{problem}")
+        log(f"注意（报轴不发输入，照样跑；实战前要解决）：{problem}")
     settings.stop_key = settings.stop_key.strip().lower()
 
 
@@ -601,7 +601,7 @@ def start_stop_watcher(stop, settings, hwnd, log):
 
 def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
               clock=None, hwnd=None, report_path=None, axis=None):
-    """mode：dry（离线演练）/ watch（跟看：真时钟、不发输入）/ live（实战）。clock/hwnd：面板已经开着的时钟和窗口（不会被清理）。
+    """mode：dry（离线演练）/ watch（报轴：真时钟、不发输入，返回的是 Caller）/ live（实战）。clock/hwnd：面板已经开着的时钟和窗口（不会被清理）。
     axis：已经读好、给人看过的那份轴（面板用）；给了就执行它，不再从 axis_path 重读——面板是先检查、等人点“是”、再开跑，
     中间文件被另存的话，重读到的就不是人确认的那份了（Dot 2026-12-12）。
     返回 (Executor, 清理函数)。"""
@@ -641,35 +641,35 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
             ck = make_clock(clock_kind, hwnd, fpd, log)
             ck.start()
             cleanup.append(ck.stop)
-        grab = None
-        if mode == "live":
-            g = Grabber(hwnd).start()
-            cleanup.append(g.stop)
-            grab = g.grab
-            info["capture"] = g.mode
-            log(f"整幅截图用 {g.mode}")
-            inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
-        else:
-            inp = inputs.NullInput(None, log=None)
+        if mode == "watch":
+            from arkautoplay.caller import Beeper, Caller
+            beep = Beeper() if settings.beep else None
+            if beep is not None:
+                cleanup.append(beep.stop)
+            return (Caller(ax, ck, settings, names, log, status, stop_event, report_path=report_path, info=info, beep=beep),
+                    lambda: _run_all(cleanup))
+        g = Grabber(hwnd).start()
+        cleanup.append(g.stop)
+        grab = g.grab
+        info["capture"] = g.mode
+        log(f"整幅截图用 {g.mode}")
+        inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
         shots = work_dir("shots")
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
-        for f in reversed(cleanup):
-            try:
-                f()
-            except Exception:  # noqa: BLE001
-                pass
+        _run_all(cleanup)
         raise
+    return ex, lambda: _run_all(cleanup)
 
-    def done():
-        for f in reversed(cleanup):
-            try:
-                f()
-            except Exception:  # noqa: BLE001
-                pass
-    return ex, done
+
+def _run_all(cleanup):
+    for f in reversed(cleanup):
+        try:
+            f()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def settings_from(a):
@@ -707,7 +707,7 @@ def cmd_run(a):
     stop = threading.Event()
     from arkautoplay import build_label
     log(f"ArkAutoplay {build_label()}")
-    log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "跟看（读真时钟，不发任何输入）", "live": "实战（会发键鼠）"}[mode])
+    log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "报轴（读真时钟，只提示，不发任何输入；Ctrl+C 停）", "live": "实战（会发键鼠）"}[mode])
     try:
         return _run_body(a, mode, log, logf, rp, stop)
     except SystemExit as e:                               # 开跑前就拒绝了（键位、急停键……）：原因也写进日志文件
@@ -728,7 +728,7 @@ def _run_body(a, mode, log, logf, rp, stop):
         hwnd = _find_window() if mode != "dry" else None
         ex, done = build_run(a.axis, mode, settings_from(a), log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp)
-        if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过
+        if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
         if mode == "live":
             from arkautoplay import winapi
@@ -930,7 +930,7 @@ def cmd_pack_logs(a):
     try:
         res = feedback.pack(root, count=a.count, run=a.run, out=a.out, shots=not a.no_shots, label=a.note or "")
     except FileNotFoundError as e:
-        print(f"没打包：{e}。先跑一次（实战 / 跟看 / 离线演练都会写日志），或者用 pack-logs --list 看有哪些")
+        print(f"没打包：{e}。先跑一次（实战 / 报轴 / 离线演练都会写日志），或者用 pack-logs --list 看有哪些")
         return 1
     size = res["zip"].stat().st_size
     n_shot = sum(1 for arc, _n in res["files"] if arc.startswith("shots/"))
@@ -1021,7 +1021,7 @@ def main(argv=None):
     p.add_argument("--seconds", type=float, default=60)
     p.add_argument("--clock", default="seal", choices=("seal", "http"), help="seal = 内置印章费用尺；http = 读已开着的尺子 exe")
     p.add_argument("--fpd", type=int, help="非涤墨关卡退回费用条时，每费多少帧")
-    p = sub.add_parser("run", help="执行轴：默认跟看（不发输入），--dry 离线演练，--live 实战")
+    p = sub.add_parser("run", help="执行轴：默认报轴（只提示，不发输入），--dry 离线演练，--live 实战")
     p.add_argument("axis")
     p.add_argument("--live", action="store_true", help="实战：真的发键鼠")
     p.add_argument("--dry", action="store_true", help="离线演练：模拟时钟，不连游戏")

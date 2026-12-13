@@ -39,7 +39,8 @@ from arkautoplay import names as NM
 from arkautoplay.paths import setup_ruler_path
 
 setup_ruler_path()
-from ark_costruler.compat.timeline import frames_to_game_sec_frame, game_sec_frame_to_frames  # noqa: E402
+from ark_costruler.compat.timeline import (frames_to_game_sec_frame, frames_to_game_sec_frame_parts,  # noqa: E402
+                                           game_sec_frame_to_frames)
 
 OPS = {"部署": "deploy", "放": "deploy", "下": "deploy", "放置": "deploy", "上场": "deploy", "deploy": "deploy", "spawn": "deploy",
        "技能": "skill", "开技能": "skill", "放技能": "skill", "开": "skill", "开大": "skill", "大招": "skill", "skill": "skill",
@@ -67,6 +68,7 @@ class Step:
     line: int = 0
     note: str = ""
     slot: int | None = None       # 轴里写的卡位：卡栏右数第几张，从 0 数（文件里写“卡位N”，N = slot + 1）；没写是 None
+    cell: str = ""                # 格子在轴里的原文（报轴时照着写，比如 D5）；从引擎 JSON 转来的是空
 
     def text(self, names=None):
         nm = names.display(self.card) if (names and self.card) else (self.card or "")
@@ -337,7 +339,7 @@ def load_text(path, names=None, grid=None, data=None):
                 rest = rest[1:]
             for tk in rest:
                 if tile is None and parse_tile(tk) is not None:
-                    tile = parse_tile(tk, ax.grid, _stage_height(ax.level_id))
+                    tile, cell = parse_tile(tk, ax.grid, _stage_height(ax.level_id)), tk
                 elif tk.lower() in DIRS and tile is not None:
                     direction = DIRS[tk.lower()]
                 elif card is None and tile is None:
@@ -352,7 +354,7 @@ def load_text(path, names=None, grid=None, data=None):
                 raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot, cell))
             prev = frame
         except AxisError as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {raw}") from None
@@ -635,7 +637,7 @@ def load_table(path, names=None, grid=None, data=None):
                 raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot, g("tile")))
             prev = frame
         except (AxisError, ValueError) as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {', '.join(cells)}") from None

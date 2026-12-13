@@ -606,6 +606,19 @@ class Cards(unittest.TestCase):
         self.assertIn("t", cb.templates)
 
 
+class NextRoundLate(unittest.TestCase):
+    def test_automatic_start_never_skips_the_first_group(self):
+        """面板“重开自动接上”开始的那次（Settings.again）：错过了第 1 组就停，不像手动开始那样跳过去接着打。"""
+        axis = "卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n90 技能 D5\n"
+        rep, inp, logs, _ = run(axis, start_frame=60, again=True)
+        self.assertIn("自动接上晚了", rep["result"])
+        self.assertEqual(rep["groups"], [])
+        rep, _, _, _ = run(axis, start_frame=0, again=True)
+        self.assertEqual(rep["result"], "完成")
+        rep, _, _, _ = run(axis, start_frame=60)
+        self.assertEqual((rep["result"], [g["group"] for g in rep["groups"]]), ("完成", [2]))
+
+
 class StepTestCommand(unittest.TestCase):
     def test_a_missed_pause_does_not_break_the_summary(self):
         """Dot 2026-12-13 第 2 条：step-test 里有一次暂停键没认到（补按了），以前“两下只算了一下”这几个字和帧数混在一列，

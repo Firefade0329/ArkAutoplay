@@ -317,16 +317,16 @@ def bring_to_front(hwnd):
 GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, LWA_ALPHA = -20, 0x80000, 0x20, 0x2
 
 
-def set_click_through(hwnd, on, alpha=0.8):
-    """让面板鼠标穿透（实战时，免得拖卡划过面板时被面板截走）。"""
+def set_click_through(hwnd, on, alpha=0.8, alpha_off=1.0):
+    """让面板鼠标穿透（实战时，免得拖卡划过面板时被面板截走；报轴小窗在战斗里也用）。alpha_off：不穿透时的不透明度。"""
     get = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
     put = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
     get.restype = ctypes.c_ssize_t
     put.argtypes = (wt.HWND, ctypes.c_int, ctypes.c_ssize_t)
     st = get(hwnd, GWL_EXSTYLE)
-    st = (st | WS_EX_LAYERED | WS_EX_TRANSPARENT) if on else (st & ~WS_EX_TRANSPARENT)
+    st = (st | WS_EX_LAYERED | WS_EX_TRANSPARENT) if on else ((st | WS_EX_LAYERED if alpha_off < 1 else st) & ~WS_EX_TRANSPARENT)
     put(hwnd, GWL_EXSTYLE, st)
-    user32.SetLayeredWindowAttributes(hwnd, 0, int(255 * (alpha if on else 1.0)), LWA_ALPHA)
+    user32.SetLayeredWindowAttributes(hwnd, 0, int(255 * (alpha if on else alpha_off)), LWA_ALPHA)
 
 
 class StopWatcher:

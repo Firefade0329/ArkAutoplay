@@ -1,7 +1,7 @@
 """打包成两个单文件 exe（PyInstaller）：
 
 - ArkAutoplay.exe      小面板（没有黑框）
-- ArkAutoplay-cli.exe  命令行（自检、检查轴、截图、时钟、跟看、实战……）
+- ArkAutoplay-cli.exe  命令行（自检、检查轴、截图、时钟、报轴、实战……）
 
 打包结果和使用说明一起放进 dist/ArkAutoplay/：两个 exe、README.md、docs/、examples/。
 运行（在仓库根）：.venv/Scripts/python.exe scripts/build_exe.py
