@@ -91,15 +91,19 @@ class FrameTrack:
         self.base = 0                                         # 费用尺忘掉的圈数 × 1200
         self.synced = False
         self.sure = True
+        self._at_start = False
         self._blink = False                                   # 断了以后只是读不到，没读出过对不上的帧
         self._cand = None                                     # (第一次读到的时刻, 第一次的帧, 最近的帧, 最近的时刻)
 
     def feed(self, r):
         if self.rounds.feed(r):
+            # 第一次开局就停在 0～2 帧时，关菜单回原帧也满足开局判据。
             near = self.frame is not None and self.frame >= CYCLE - NEAR_CYCLE and \
                 min(self.frame % CYCLE, -self.frame % CYCLE) <= NEAR_CYCLE
-            return self._sync(r, 0, "new", not near)
+            return self._sync(r, 0, "new", not (near or self._at_start))
         ok = r.in_battle and r.frame is not None and r.frame >= 0
+        if ok and r.source == "orange_seal" and r.frame > ZERO_FRAMES:
+            self._at_start = False                            # 看过后面的印章帧，不能拿上次开局的 0 当结束帧
         fits = ok and self.frame is not None and self.frame - 1 <= r.frame + self.base <= self._reach(self.frame, self.t, r.t)
         if fits and (self.synced or self._blink and r.t - self.t <= BLINK_S):
             self.synced, self.frame, self.t = True, r.frame + self.base, r.t
@@ -136,4 +140,5 @@ class FrameTrack:
     def _sync(self, r, base, what, sure):
         self.base, self.synced, self._cand, self.sure = base, True, None, sure
         self.frame, self.t = r.frame + base, r.t
+        self._at_start = self.frame <= ZERO_FRAMES
         return self.frame, what

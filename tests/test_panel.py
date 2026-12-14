@@ -422,6 +422,17 @@ class NextRound(unittest.TestCase):
             self.assertEqual(len(self.started), 1, name)
             self.started.clear()
 
+    def test_resume_on_the_first_two_frames_is_ambiguous(self):
+        for last in (0, 1, 2):
+            with self.subTest(last=last):
+                self.started.clear()
+                self.play(last)
+                self.pump(5)
+                self.pump(0.15, 0, source="costbar_fallback")
+                self.pump(1, last)
+                self.assertEqual(len(self.started), 1)
+                self.assertIsNone(self.p.grant)
+
     def test_false_frames_on_the_result_screen_do_not_cancel(self):
         self.play(3000)
         self.pump(5, 1260)                                    # 结算画面上假的帧停得久：不是开局，也不拿它取消
