@@ -107,6 +107,34 @@ class PanelDry(unittest.TestCase):
             self.assertEqual(json.loads((Path(d) / "panel.json").read_text(encoding="utf-8"))["stop_key"], "k")
             p.close()
 
+    def test_fast_drag_is_default_even_with_old_settings(self):
+        """快速拖卡是默认（用户 2026-12-13 定）。旧版存下的 "fast_drag": false 只是那时的默认值，不照用；新的“慢速拖卡”记得住。"""
+        import json
+        import tempfile
+        from unittest import mock
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"没有图形界面：{e}")
+        root.withdraw()
+        from arkautoplay import panel as P
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", lambda *_a: Path(d)):
+            cfg = Path(d) / "panel.json"
+            cfg.write_text(json.dumps({"fast_drag": False}), encoding="utf-8")
+            p = P.Panel(root)
+            self.assertTrue(p._settings().fast_drag)
+            p.v_slow.set(True)
+            p._save_cfg()
+            self.assertFalse(p._settings().fast_drag)
+            self.assertIs(json.loads(cfg.read_text(encoding="utf-8"))["slow_drag"], True)
+            p.close()
+            root = tk.Tk()
+            root.withdraw()
+            p = P.Panel(root)
+            self.assertFalse(p._settings().fast_drag)
+            p.close()
+
     def test_pack_logs_button(self):
         """面板的“打包日志”（用户 2026-12-09：不敲命令也能把日志发回来）：跑一次离线演练，点按钮，得到一个 zip，
         里面有这次的日志、轴和说明；点取消不打包；还没跑过时只说一句。不弹真的对话框、不开资源管理器。"""

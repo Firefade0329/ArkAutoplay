@@ -195,7 +195,7 @@ class PairedActions(unittest.TestCase):
 
     def test_first_toggle_dropped_in_step(self):
         """第一次步进的 ESC 被游戏丢掉：暂停键那一下反而让游戏跑起来，程序看到在跑就补按暂停，照样走到目标帧。"""
-        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", drop=2)   # 第 1 次切换是开局暂停，第 2 次是步进的 ESC
+        rep, fw, ck, logs = live_run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", drop=2, clock=FakeClock(speed=1.0))   # 第 1 次切换是开局暂停，第 2 次是步进的 ESC
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertTrue(any("两下只算了一下" in s for s in logs), logs)
 
@@ -1055,7 +1055,7 @@ class SwipeShort(unittest.TestCase):
         ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 左\n")
         ck = FakeClock(speed=6.0)
         inp = NullInput(ck)
-        ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**FAST), Names.default(), lambda *_: None,
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, None, Settings(**FAST, fast_drag=False), Names.default(), lambda *_: None,
                       size=(1920, 1080))
         ex.learned = True
         with mock.patch.object(Executor, "_side", lambda self, card: (Edge(), {"how": "测试"})):
@@ -1542,15 +1542,21 @@ class AuditRound4(unittest.TestCase):
                     raise inputs.Abort("急停")
                 super().drag_to(a, b, ms, steps)
 
-        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
-        ck = FakeClock(speed=6.0)
-        logs = []
-        ex = Executor(ax, load_stage(ax.level_id), ck, AbortMidDrag(ck), None, Settings(**FAST), Names.default(), logs.append,
-                      size=(1920, 1080))
-        rep = ex.run()
-        step = rep["groups"][0]["steps"][0]
-        self.assertTrue(step.get("maybe_committed"), step)
-        self.assertTrue(any("半路" in s for s in logs), logs)
+            def jump(self, points, gap_ms=16):                           # 快速拖卡：跳向目标格那一下
+                raise inputs.Abort("急停")
+
+        for fast in (False, True):
+            with self.subTest(fast=fast):
+                AbortMidDrag.n = 0
+                ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
+                ck = FakeClock(speed=6.0)
+                logs = []
+                ex = Executor(ax, load_stage(ax.level_id), ck, AbortMidDrag(ck), None, Settings(**FAST, fast_drag=fast), Names.default(),
+                              logs.append, size=(1920, 1080))
+                rep = ex.run()
+                step = rep["groups"][0]["steps"][0]
+                self.assertTrue(step.get("maybe_committed"), step)
+                self.assertTrue(any("半路" in s for s in logs), logs)
 
 
 class SealLateClock(FakeClock):

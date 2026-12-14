@@ -169,7 +169,7 @@ class Settings:
     swipe_ms: int = 150
     swipe_px: float = 260.0         # 朝向手势沿屏幕轴线划多少像素（摇杆半径 213、过 106.5 才算选上，见 direction_swipe）
     after_deploy_ms: int = 450      # 部署完等镜头转回普通视角
-    fast_drag: bool = False         # 快速拖卡（参考 AI 打图录像，没在真机上验证）：按住卡后光标两下跳到目标格，
+    fast_drag: bool = True          # 快速拖卡（参考 AI 打图录像；真机 2026-12-12、12-13 放过两百多次，用户定为默认）：按住卡后光标两下跳到目标格，
     #                                 停 fast_hold_ms 等镜头转成侧视就松手；侧视用已接受的位姿（还没有时这一次照常提卡、截图标定）
     fast_jump_gap_ms: int = 16      # 两下跳之间隔多久（至少一个渲染帧）
     fast_hold_ms: int = 220         # 跳到目标格后停多久再松手（参考录像约 0.2 秒）
@@ -203,6 +203,7 @@ GO_ON = ("done", "battle_over", "late", "missed")   # 这样结束的，面板�
 OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚要在第几帧露出来（真机 8 次开局都是第 0～2 帧）
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
 DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
+RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的画面还在跑才算没停住：早了看到的可能是停住以前的画面（_settle）
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
 RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
@@ -257,7 +258,9 @@ class Executor:
         self._fast = False                                  # 上一段运行量出来是二倍速（_end_segment）
         self.last_steps = 0
         self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
-        self.last_gaps = []                                 # 每次步进实际等了多少毫秒（和 last_advs 一一对应）
+        self.last_gaps = []                                 # 每次步进设定等多少毫秒（和 last_advs 一一对应）
+        self.last_keys = []                                 # 每次步进两下按键发出去的时刻（perf_counter 秒，和时钟记录里的 t 是同一个钟）：
+        #                                                     晚停住时分得清是程序发晚了还是游戏处理晚了
         self.report = []
         self.end = ""                                       # 为什么结束（done / Abort.code / step / input / crash），给面板看
         self.state = "准备"
@@ -457,14 +460,19 @@ class Executor:
                 said = True
             time.sleep(0.05)
 
-    def _settle(self, after, check_stop=True, occluded_ok=False):
+    def _settle(self, after, check_stop=True, occluded_ok=False, resumed=False):
         """按暂停键之后确认状态。只看 after + settle_guard_ms 之后取的读数。
         返回 (帧, 状态)：状态 paused = 连续 settle_span_ms 帧不变且时钟没说在跑；running = 帧在涨或时钟说在跑；
         unknown = 超时也判断不了。check_stop=False 给“出错后把游戏停住”用（这时急停已经按了）。
+        running 只数 after + RUN_SURE_MS 以后的读数，看到停着的画面就从头数：第三台电脑上按下暂停约 0.11～0.13 秒画面才停
+        （真机 2026-12-14），以前松开后 0.08 秒看到一张“在跑”、下一张已经停了也判成在跑，补按的那一下反而把游戏放开，
+        三次运行都停在这里。判晚了只是真没停住时多跑两三帧；判错了整局就断。
+        resumed：刚按的是“继续”，本来就该在跑，不用多等（下一组可能几帧以后就到）。
         occluded_ok（选中单位后用）：印章条被挡住的读数（orange_frozen）不看暂停图标，只看帧——队友费用尺在印章条被挡住、
         图标说在跑时按右下角费用条的走动往前推帧（ark_costruler/core/clock.py 的 ORANGE_FROZEN 一支，CostBarFallback.observe_step），
         所以帧连续 occluded_still_ms 不动 = 费用条没走 = 停着；帧在涨 = 真在跑。"""
         t_ok = after + self.s.settle_guard_ms / 1000.0
+        t_run = t_ok if resumed else after + RUN_SURE_MS / 1000.0
         deadline = after + self.s.settle_ms / 1000.0
         last_t, first_f, run_f, cnt, first_t = None, None, None, 0, None
         last_f = None
@@ -481,16 +489,19 @@ class Executor:
                 if r.frame is None:
                     first_f, cnt = None, 0
                 else:
-                    last_f = r.frame
-                    if run_f is not None and r.frame > run_f:
-                        running_votes += r.frame - run_f
+                    if last_f is not None and r.frame > last_f:
                         info["moved"] = True
-                    if run_f is None:
+                    last_f = r.frame
+                    if r.paused is True and not occl:        # 这张已经停着：前面看到的“在跑”是暂停生效以前的
+                        running_votes = 0
+                    elif r.t >= t_run:
+                        if run_f is not None and r.frame > run_f:
+                            running_votes += r.frame - run_f
+                        if r.paused is False and not occl:
+                            running_votes += 1
+                        if running_votes >= 2:
+                            return r.frame, "running"
                         run_f = r.frame
-                    if r.paused is False and not occl:
-                        running_votes += 1
-                    if running_votes >= 2:
-                        return r.frame, "running"
                     span = (self.s.occluded_still_ms if occl else self.s.settle_span_ms) / 1000.0
                     if r.frame == first_f and (r.paused is not False or occl):
                         cnt += 1
@@ -499,7 +510,6 @@ class Executor:
                             return r.frame, "paused"
                     else:
                         first_f, first_t, cnt = r.frame, r.t, 0
-                    run_f = r.frame
             time.sleep(0.004)
         return last_f, "unknown"
 
@@ -597,7 +607,7 @@ class Executor:
         self._gate("继续", paused_at=self._cur)
         self.inp.key(self.s.pause_key)
         self._occl_still_at = None
-        f, st = self._settle(time.perf_counter())
+        f, st = self._settle(time.perf_counter(), resumed=True)
         why = None
         if st == "running" and self._occluded_only():
             # 印章条正好被挡住（真机 2026-12-12：继续那一下有爆炸特效盖在印章条上，0.09 秒后就读回来了，游戏一直在跑，
@@ -668,8 +678,10 @@ class Executor:
         if self.s.step_mode == "two_keys":
             try:
                 self.inp.key_down(self.s.unpause_key, tap=True)
+                self.last_keys.append([round(time.perf_counter(), 4)])
                 precise_sleep(gap)
                 self.inp.key_down(self.s.pause_key, tap=True)
+                self.last_keys[-1].append(round(time.perf_counter(), 4))
                 precise_sleep(self.hold)
             except (OSError, Abort, KeyboardInterrupt):
                 self._key_up_quiet(self.s.unpause_key)       # 先松开按着的键，再决定补不补暂停（审计 F07）
@@ -756,7 +768,7 @@ class Executor:
             self._release_inputs()                           # 鼠标可能还按着：先松开再决定补不补暂停（审计 F07）
             self._pause_if_running()
             if mode == "touch":
-                raise Abort(f"触摸注入失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）", "input") from e
+                raise Abort(f"触摸注入失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             raise Abort(f"发键鼠失败（{e}），停下", "input") from e
         except (Abort, KeyboardInterrupt):
             self._release_inputs()
@@ -793,7 +805,7 @@ class Executor:
 
     def _step_to(self, target, cur):
         n = 0
-        self.last_advs, self.last_gaps = [], []
+        self.last_advs, self.last_gaps, self.last_keys = [], [], []
         while cur < target:
             n += 1
             if n > self.s.max_steps:
@@ -814,6 +826,7 @@ class Executor:
                 self.inp.key(self.s.pause_key)
                 nxt, st = self._settle(time.perf_counter())
                 if st != "paused":
+                    self._pause_if_running()                 # 别把游戏留在跑着的状态就走
                     raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
                 if self.hold < HOLD_MAX_MS:                  # 暂停那一下没被认到：按得不够久（真机 8 次都是这样），多按一个渲染帧
                     new = min(self.hold + self.s.min_gap_ms, HOLD_MAX_MS)
@@ -1311,7 +1324,7 @@ class Executor:
                 try:                                          # 开跑前先初始化触摸注入，别拖到第一次选中那一瞬间
                     prep()
                 except OSError as e:
-                    raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（命令行 --select mouse，面板选“键盘+鼠标”）", "input") from e
+                    raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             paused = False
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
@@ -1343,11 +1356,14 @@ class Executor:
                         trig0 = max(trigger, 0)                       # 触发点在第 0 帧之前（开局）按 0 算（审计 F17）
                         base = trig0 if seen - trig0 <= 2 else seen   # 开始等时已经过了触发点：从读到的帧算
                         self._note_lag(cur - base, tag)
-                cur = self._step_to(target, cur)
+                try:
+                    cur = self._step_to(target, cur)
+                finally:                                          # 步进中途停下也要记：查原因正要看这一组（真机 2026-12-14 三次都缺）
+                    # gap_ms：这一组最后一步等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
+                    rec.update(gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast, step_adv=list(self.last_advs),
+                               step_gap=list(self.last_gaps), step_keys=list(self.last_keys), hold_ms=round(self.hold, 1))
                 self.bar.at(cur)
-                # gap_ms：这一组最后一步实际等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
-                rec.update(at=cur, steps_taken=self.last_steps, gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast,
-                           step_adv=list(self.last_advs), step_gap=list(self.last_gaps), hold_ms=round(self.hold, 1))
+                rec.update(at=cur, steps_taken=self.last_steps)
                 late = cur - target
                 if late > 0:
                     self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")

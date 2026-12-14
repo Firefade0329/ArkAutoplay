@@ -1,4 +1,6 @@
 """执行器离线演练：模拟时钟 + 只记录的输入，检查暂停步进、同帧顺序、近距离不取消暂停、中途开始、急停、找不到卡。"""
+import dataclasses
+import json
 import sys
 import tempfile
 import threading
@@ -6,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -327,6 +330,16 @@ class MergedTapOnce(NullInput):
         super().key_down(name, tap)
 
 
+class StaysRunning(MergedTapOnce):
+    """步进里“再暂停”那一下没认到，补按的那一下也没认到；再按一下才停。"""
+    keys = 0
+
+    def key(self, name, hold_ms=30, force=False):
+        self.keys += 1
+        if self.keys != 2:
+            super().key(name, hold_ms, force)
+
+
 class TouchFailsMidway(NullInput):
     """第一下触摸（取消暂停）生效了，第二下系统报错：游戏这时在跑。"""
 
@@ -406,15 +419,15 @@ class FastDrag(unittest.TestCase):
     """快速拖卡（参考 AI 打图录像：按卡后光标一两帧就到目标格，停约 0.2 秒松手，2–3 帧划完朝向）。"""
     AX = "卡栏: 伊内丝 望\n40 部署 伊内丝 D5 右\n60 部署 望 E3 上\n"
 
-    def test_default_is_normal_drag(self):
-        self.assertFalse(Settings().fast_drag)
-        rep, inp, _, _ = run(self.AX)
+    def test_slow_drag_still_works(self):
+        rep, inp, _, _ = run(self.AX, fast_drag=False)
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertFalse(any(r[0] == "jump" for r in inp.records))
         self.assertFalse(any(s["fast"] for g in rep["groups"] for s in g["steps"]))
 
     def test_jumps_instead_of_dragging(self):
-        rep, inp, _, _ = run(self.AX, fast_drag=True)
+        self.assertTrue(Settings().fast_drag)                                # 默认就是快速（用户 2026-12-13 定）
+        rep, inp, _, _ = run(self.AX)
         self.assertEqual(rep["result"], "完成", rep["result"])
         kinds = [r[0] for r in inp.records if r[0] in ("down", "up", "drag", "jump")]
         # 每次部署：按卡 → 跳（提一下、目标格）→ 松手；再划朝向：按下 → 划 → 松手
@@ -449,6 +462,82 @@ class FastDrag(unittest.TestCase):
         self.assertEqual(side.call_count, 1)
         kinds = [r[0] for r in inp.records if r[0] in ("down", "up", "drag", "jump")]
         self.assertEqual(kinds, ["down", "drag", "drag", "up", "down", "jump", "up"])
+
+
+class LateScreenClock(FakeClock):
+    """画面晚 lag 秒才看得到（真机 2026-12-14 那台：按下暂停约 0.11～0.13 秒画面才停）。"""
+    lag = 0.115
+
+    def __init__(self, *a, **kw):
+        self._seen = []
+        super().__init__(*a, **kw)
+
+    def _note(self):
+        r = super().latest()
+        self._seen.append((time.perf_counter(), r))
+        return r
+
+    def toggle_pause(self, tap=False):
+        self._note()
+        super().toggle_pause(tap)
+        self._note()
+
+    def latest(self):
+        now = time.perf_counter()
+        self._note()
+        old = [r for t, r in self._seen if t <= now - self.lag] or [self._seen[0][1]]
+        self._seen = self._seen[-400:]
+        return dataclasses.replace(old[-1], t=now)
+
+
+class ScreenShowsThePauseLate(unittest.TestCase):
+    """真机 2026-12-14，build-3246c7c：三次运行都停在“补按空格后游戏还没停下”。那一步其实停住了，只是画面晚到；程序看到
+    停住以前的一张“在跑”就补按，反而把游戏放开。"""
+    AX = "卡栏: 伊内丝 望\n40 部署 伊内丝 D5 右\n60 部署 望 E3 上\n"
+
+    def settle(self, rows, after_ms):
+        """把 [毫秒, 帧, 停着] 喂给真的 _settle；记录完了以后画面一直是最后那张。"""
+        now = [after_ms / 1000]
+
+        def read():
+            t = now[0] * 1000 - 12                             # 截到以后 12 毫秒才读得到
+            i = max((k for k, r in enumerate(rows) if r[0] <= t), default=0)
+            stamp = rows[i][0] if i < len(rows) - 1 else max(rows[i][0], t - t % 17)
+            return Reading(rows[i][1], bool(rows[i][2]), True, "orange_seal", stamp / 1000)
+        ex = Executor.__new__(Executor)
+        ex.s, ex._check_stop, ex._read = Settings(), lambda: None, read
+        fake = SimpleNamespace(perf_counter=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        with mock.patch("arkautoplay.executor.time", fake):
+            return ex._settle(now[0])
+
+    def test_recorded_steps_are_seen_as_stopped(self):
+        scenes = json.loads((Path(__file__).parent / "data" / "settle_scenes.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(scenes), 3)
+        for name, sc in scenes.items():
+            for lag in range(20, 125, 5):                      # 记录里没有按键时刻：按下到画面开始跑，20～120 毫秒都试
+                self.assertEqual(self.settle(sc["rows"], sc["gap_ms"] + 15.5 - lag), (sc["to"], "paused"), (name, lag))
+
+    def test_a_game_that_really_keeps_running_is_still_noticed(self):
+        rows = [[i * 17.0, 100 + int(i * 17 / 33.3), 0] for i in range(60)]
+        f, st = self.settle(rows, 60.0)
+        self.assertEqual(st, "running")
+        self.assertLessEqual(f, 100 + (60 + 260) / 33.3)        # 按完 0.26 秒以内要看出来
+
+    def test_whole_run_on_a_late_screen(self):
+        rep, _, ck, logs = run(self.AX, clock=LateScreenClock(speed=1.0, start_frame=20), step_gap_ms=25, lead=8, max_late=-1)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertFalse(any("补按" in s for s in logs), logs)
+
+    def test_group_that_stops_midway_keeps_its_steps(self):
+        rep, _, ck, logs = run(self.AX, inp_cls=StaysRunning, speed=1.0, start_frame=20)
+        self.assertIn("还没停下", rep["result"])
+        self.assertTrue(ck.latest().paused, logs)              # 停下以前再按一次，不把游戏留在跑着的状态
+        g = rep["groups"][-1]
+        self.assertEqual(len(g["step_keys"]), len(g["step_gap"]))
+        self.assertGreaterEqual(len(g["step_keys"]), 1)
+        a, b = g["step_keys"][-1]
+        self.assertGreaterEqual((b - a) * 1000, g["step_gap"][-1] - 0.2)
+        self.assertNotIn("at", g)
 
 
 class AuditRuntime(unittest.TestCase):

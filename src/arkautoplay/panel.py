@@ -35,6 +35,8 @@ WAIT_MAX_S = 600              # 实战结束后最多等这么久的下一局；
 PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
+# 时钟那一行后面的话：读印章条是正常的，不写；别的来源帧可能不准，说一声（来源的代号只记在日志里）
+CLOCK_HINTS = {"costbar_fallback": "（按费用条估的）", "orange_frozen": "（印章条被挡住）"}
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
 
 
@@ -94,7 +96,8 @@ class Panel:
         self.v_auto_lead = tk.BooleanVar(value=cfg.get("auto_lead", True))
         self.v_auto_side = tk.BooleanVar(value=cfg.get("auto_side", True))
         self.v_shots = tk.BooleanVar(value=cfg.get("save_shots", False))
-        self.v_fast = tk.BooleanVar(value=cfg.get("fast_drag", False))
+        # 快速拖卡是默认。旧版存的 "fast_drag" 不再读：那时默认是关，存下的“关”不代表他要慢拖
+        self.v_slow = tk.BooleanVar(value=cfg.get("slow_drag", False))
         self.v_from = tk.StringVar(value="1")
         self.v_beep = tk.BooleanVar(value=cfg.get("beep", True))
         sel = cfg.get("select")
@@ -122,71 +125,123 @@ class Panel:
         r.grid(row=4, column=0, columnspan=4, sticky="w", pady=2)
         for key, label in MODES:
             ttk.Radiobutton(r, text=label, value=key, variable=self.v_mode).pack(side="left", padx=(0, 6))
-        ttk.Checkbutton(r, text="报轴提示音", variable=self.v_beep).pack(side="left", padx=(6, 0))
 
+        # 主界面只放每台电脑、每条轴要填的几样：真机日志 52 次实战里常按自己情况填的是界面缩放、区服、偏移；“从第几组”是接着打用的。
+        # 别的收在“更多设置”里，默认不展开（用户 2026-12-13 要面板干净些）；不删，比如有一位队友选中单位只用“键盘+鼠标”
         r = ttk.Frame(f)
         r.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
         ttk.Label(r, text="界面缩放").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 8))
+        ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 10))
+        ttk.Label(r, text="区服").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly").pack(side="left", padx=(2, 10))
         ttk.Label(r, text="偏移(帧)").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 8))
-        ttk.Label(r, text="提前(帧)").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_lead, from_=2, to=60, width=4).pack(side="left", padx=(2, 2))
-        ttk.Checkbutton(r, text="自动调", variable=self.v_auto_lead).pack(side="left", padx=(0, 8))
+        ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="从第几组").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 8))
-        ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left")
-        ttk.Checkbutton(r, text="存排查截图", variable=self.v_shots).pack(side="left", padx=(8, 0))
-        ttk.Checkbutton(r, text="快速拖卡", variable=self.v_fast).pack(side="left", padx=(8, 0))
-
-        r = ttk.Frame(f)
-        r.grid(row=9, column=0, columnspan=4, sticky="w", pady=2)
-        ttk.Label(r, text="技能 / 撤退前选中单位：").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_select, values=[t for _, t in SELECT_MODES], width=16, state="readonly").pack(side="left")
-        ttk.Label(r, text="  急停键：").pack(side="left")
-        cb = ttk.Combobox(r, textvariable=self.v_stop, values=STOP_KEY_SUGGEST, width=5)
-        cb.pack(side="left")
-        cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
-        cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
-        cb.bind("<Return>", lambda _e: self.apply_stop_key())
-        ttk.Checkbutton(r, text="简易模式（照轴执行，每步要写卡位）", variable=self.v_simple).pack(side="left", padx=(10, 0))
-
-        r = ttk.Frame(f)
-        r.grid(row=10, column=0, columnspan=4, sticky="w", pady=2)
-        ttk.Label(r, text="区服（读游戏按键用）：").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=9, state="readonly").pack(side="left")
-        ttk.Label(r, text="  单位菜单截图核对：").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=14, state="readonly").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 0))
 
         r = ttk.Frame(f)
         r.grid(row=6, column=0, columnspan=4, sticky="we", pady=(4, 4))
         self.b_start = ttk.Button(r, text="开始", command=self.start)
         self.b_start.pack(side="left")
         ttk.Button(r, text="停止", command=self.stop).pack(side="left", padx=4)
-        ttk.Button(r, text="连接游戏", command=self.connect).pack(side="left", padx=4)
-        ttk.Button(r, text="截图", command=self.shot).pack(side="left", padx=4)
-        ttk.Button(r, text="标定侧视", command=self.calib).pack(side="left", padx=4)
-        ttk.Button(r, text="格子图", command=self.grid_map).pack(side="left", padx=4)
         ttk.Button(r, text="打包日志", command=self.pack_logs).pack(side="left", padx=4)
+        self.b_more = ttk.Button(r, text="更多设置 ▾", command=self.toggle_more)
+        self.b_more.pack(side="right")
+
+        self.more = ttk.LabelFrame(f, text="更多设置（平时不用动）", padding=4)
+        self.more.grid(row=7, column=0, columnspan=4, sticky="we", pady=(0, 4))
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
+        ttk.Label(r, text="提前(帧)").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_lead, from_=2, to=60, width=4).pack(side="left", padx=(2, 2))
+        ttk.Checkbutton(r, text="自动调", variable=self.v_auto_lead).pack(side="left", padx=(0, 10))
+        ttk.Label(r, text="急停键").pack(side="left")
+        cb = ttk.Combobox(r, textvariable=self.v_stop, values=STOP_KEY_SUGGEST, width=5)
+        cb.pack(side="left", padx=(2, 10))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
+        cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
+        cb.bind("<Return>", lambda _e: self.apply_stop_key())
+        ttk.Checkbutton(r, text="报轴提示音", variable=self.v_beep).pack(side="left")
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
+        ttk.Checkbutton(r, text="慢速拖卡", variable=self.v_slow).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(r, text="存排查截图", variable=self.v_shots).pack(side="left")
+        ttk.Checkbutton(self.more, text="简易模式（照轴执行，每步要写卡位）", variable=self.v_simple).pack(anchor="w", pady=1)
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
+        ttk.Label(r, text="技能 / 撤退前选中单位").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_select, values=[t for _, t in SELECT_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
+        ttk.Label(r, text="单位菜单截图核对").pack(side="left")
+        ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=(3, 1))
+        for text, cmd in (("连接游戏", self.connect), ("截图", self.shot), ("标定侧视", self.calib), ("格子图", self.grid_map)):
+            ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        self.more.grid_remove()
+
         r = ttk.Frame(f)
-        r.grid(row=7, column=0, columnspan=4, sticky="w")
-        ttk.Label(r, textvariable=self.v_hot, foreground="#a33").pack(anchor="w")
-        ttk.Label(r, textvariable=self.v_auto, foreground="#06c", wraplength=460).pack(anchor="w")
+        r.grid(row=8, column=0, columnspan=4, sticky="w")
+        self.l_changed = ttk.Label(r, foreground="#a60", wraplength=530)
+        ttk.Label(r, textvariable=self.v_hot, foreground="#a33", wraplength=530).pack(anchor="w")
+        ttk.Label(r, textvariable=self.v_auto, foreground="#06c", wraplength=530).pack(anchor="w")
 
         self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
-        self.logbox.grid(row=8, column=0, columnspan=4, sticky="nsew")
-        f.rowconfigure(8, weight=1)
+        self.logbox.grid(row=9, column=0, columnspan=4, sticky="nsew")
+        f.rowconfigure(9, weight=1)
         f.columnconfigure(0, weight=1)
 
         # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
         for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
-                  self.v_shots, self.v_fast, self.v_select, self.v_server, self.v_menu_check):
+                  self.v_shots, self.v_slow, self.v_select, self.v_server, self.v_menu_check):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
+        for v in (self.v_lead, self.v_auto_lead, self.v_stop, self.v_beep, self.v_slow, self.v_auto_side, self.v_shots, self.v_simple,
+                  self.v_select, self.v_menu_check):
+            v.trace_add("write", lambda *_a: self._show_changed())
+        self._show_changed()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._start_hotkey()
         self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“报轴”对时，再用“实战”。说明见 README（一页）和 docs 文件夹。")
         self._show_auto()
         self._after = [root.after(300, self.connect), root.after(50, self.poll)]
+
+    # —— 更多设置 ——
+    def toggle_more(self):
+        """展开 / 收起“更多设置”。每次打开面板都是收着的。"""
+        opened = bool(self.more.grid_info())
+        if opened:
+            self.more.grid_remove()
+        else:
+            self.more.grid()
+        self.b_more.configure(text="更多设置 ▾" if opened else "收起 ▴")
+
+    def _changed(self):
+        """“更多设置”里哪几样和默认不一样。收着的时候也要看得见，不然忘了改过什么。"""
+        out = []
+        lead = self._num(self.v_lead, 3)
+        if lead != 3:
+            out.append(f"提前 {lead} 帧")
+        for v, default, text in ((self.v_auto_lead, True, "提前量不自动调"), (self.v_beep, True, "报轴不响"), (self.v_slow, False, "慢速拖卡"),
+                                 (self.v_auto_side, True, "不自动标定侧视"), (self.v_shots, False, "存排查截图"), (self.v_simple, False, "简易模式")):
+            if bool(v.get()) != default:
+                out.append(text)
+        if self.v_stop.get().strip().lower() != "p":
+            out.append(f"急停键 {self.v_stop.get().strip().upper()}")
+        if self.v_select.get() != SELECT_MODES[0][1]:
+            out.append(f"选中单位用{self.v_select.get()}")
+        if self._menu_mode() != MENU_MODES[0][0]:
+            out.append(f"菜单截图{self.v_menu_check.get()}")
+        return out
+
+    def _show_changed(self):
+        out = self._changed()
+        if out:
+            self.l_changed.configure(text="更多设置里改过：" + "、".join(out))
+            self.l_changed.pack(anchor="w", before=self.l_changed.master.winfo_children()[1])
+        else:
+            self.l_changed.pack_forget()
 
     # —— 杂项 ——
     def _load_cfg(self):
@@ -198,7 +253,7 @@ class Panel:
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
-             "save_shots": bool(self.v_shots.get()), "fast_drag": bool(self.v_fast.get()), "simple": bool(self.v_simple.get()),
+             "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
         try:
@@ -355,9 +410,9 @@ class Panel:
                 self._watch_rounds(self.clock.latest())
             if r.frame is not None:
                 st = "暂停" if r.paused else ("运行" if r.paused is False else "")
-                self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  [{r.source}]")
+                self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
             else:
-                self.v_clock.set(f"时钟：{'不在战斗' if not r.in_battle else '读不到'}  [{r.source}] {r.note[:40]}")
+                self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")
             self._show_next(r.frame)
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
@@ -376,7 +431,7 @@ class Panel:
             left = f"，还有 {left_text(tgt - frame)}" if (tgt is not None and frame is not None and tgt >= frame) else ""
             at = f"{time_text(tgt, self.axis.tmode if self.axis else ())}（第 {tgt} 帧） " if tgt is not None else ""
             self.v_next.set(f"[{s.get('state', '')}] 下一步：" + at + nxt + left)
-            self.v_prog.set(f"进度 {s.get('idx', 0) + 1}/{s.get('total', 0)} 组" + (f"   步进间隔 {s['gap']} 毫秒" if "gap" in s else ""))
+            self.v_prog.set(f"进度 {s.get('idx', 0) + 1}/{s.get('total', 0)} 组")
 
     # —— 实战：一局结束后等下一局 ——
     def _show_auto(self, why=""):
@@ -509,7 +564,7 @@ class Panel:
         s = Settings(ui_percent=self._num(self.v_ui, 90), lead=self._num(self.v_lead, 3), frame_offset=self._num(self.v_offset, 0),
                      auto_lead=bool(self.v_auto_lead.get()),
                      auto_side=bool(self.v_auto_side.get()), start_group=max(0, self._num(self.v_from, 1) - 1),
-                     save_shots=bool(self.v_shots.get()), fast_drag=bool(self.v_fast.get()),
+                     save_shots=bool(self.v_shots.get()), fast_drag=not self.v_slow.get(),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
                      stop_key=self.stop_key, server=self._server(),
                      menu_check=self._menu_mode(), beep=bool(self.v_beep.get()))

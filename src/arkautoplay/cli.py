@@ -685,8 +685,8 @@ def settings_from(a):
                  stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
-    if getattr(a, "fast_drag", False):
-        s.fast_drag = True
+    if getattr(a, "slow_drag", False):
+        s.fast_drag = False
     if getattr(a, "fixed_lead", False):
         s.auto_lead = False
     if a.no_auto_side:
@@ -1038,7 +1038,8 @@ def main(argv=None):
     p.add_argument("--simple", action="store_true",
                    help="简易模式：照轴执行。每个部署步都要写卡位；不认卡、不比对推算的卡栏、选中后不截图核对、提前量不自动调；"
                         "帧对不上、超过目标帧只记日志照做。急停、窗口不在前台、时钟读不到仍会停")
-    p.add_argument("--fast-drag", action="store_true", help="快速拖卡：按住卡后光标直接跳到目标格，停 0.22 秒就松手（没在真机上验证）")
+    p.add_argument("--slow-drag", action="store_true", help="慢速拖卡：每次部署都慢慢拖、重新截图标定侧视。默认是快速拖卡，放错格时才用这个")
+    p.add_argument("--fast-drag", action="store_true", help="快速拖卡现在是默认，写不写都一样")
     p.add_argument("--offset", type=int, default=0, help="时钟帧 = 轴帧 + 轴文件偏移 + 这个数")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)

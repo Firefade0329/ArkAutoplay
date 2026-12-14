@@ -42,7 +42,7 @@
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s tests`
 - 自检（不连游戏，应为 20/20）：
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m arkautoplay selftest`
-- 轴检查、离线演练：`-m arkautoplay check <轴>`、`-m arkautoplay run <轴> --dry --speed 3`（加 `--fast-drag` 演练快速拖卡）。
+- 轴检查、离线演练：`-m arkautoplay check <轴>`、`-m arkautoplay run <轴> --dry --speed 3`（默认快速拖卡，加 `--slow-drag` 演练慢速拖卡）。
 - 打包：`.\.venv\Scripts\python.exe scripts\build_exe.py`，输出 `dist\ArkAutoplay\`（两个 exe、README、docs、examples、上游许可证）。打完跑 `dist\ArkAutoplay\ArkAutoplay-cli.exe selftest`，第一行要显示这次的提交号，应为 20/20。
 - 发布：把 `dist\ArkAutoplay` 压成 `work\release\ArkAutoplay-<短提交号>.zip`（`work/` 不进 git），扫描后
   `gh release create build-<短提交号> <zip> --target <完整提交号> --prerelease --title "…" --notes-file <说明>`。
