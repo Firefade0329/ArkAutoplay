@@ -596,6 +596,11 @@ class ScreenShowsThePauseLate(unittest.TestCase):
         with mock.patch("arkautoplay.executor.time", fake):
             return ex._settle(now[0])
 
+    def test_stopped_sample_clears_the_running_baseline(self):
+        # 最后走了一帧才停住，随后有一张暂停图标误读。不能把停住前的一帧算到停住后。
+        rows = [[180, 100, 0], [197, 101, 1], [214, 101, 0], [231, 101, 1]]
+        self.assertEqual(self.settle(rows, 0.0), (101, "paused"))
+
     def test_recorded_steps_are_seen_as_stopped(self):
         scenes = json.loads((Path(__file__).parent / "data" / "settle_scenes.json").read_text(encoding="utf-8"))
         self.assertEqual(len(scenes), 3)

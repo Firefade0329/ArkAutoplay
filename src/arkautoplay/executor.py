@@ -513,6 +513,7 @@ class Executor:
                     last_f = r.frame
                     if r.paused is True and not occl:        # 这张已经停着：前面看到的“在跑”是暂停生效以前的
                         running_votes = 0
+                        run_f = None
                     elif r.t >= t_run:
                         if run_f is not None and r.frame > run_f:
                             running_votes += r.frame - run_f
