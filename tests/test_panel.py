@@ -309,6 +309,18 @@ class NextRound(unittest.TestCase):
                 self.restart()
             self.assertEqual(len(self.started), n + 2, end)
 
+    def test_grant_expires_on_the_poll_that_recognizes_a_restart(self):
+        self.play()
+        self.pump(6)
+        self.pump(0.75, 0)
+        self.assertEqual(len(self.started), 1)
+        self.p.grant.waiting_since -= self.P.WAIT_MAX_S + 1
+        self.now += 0.1
+        self.reading = lambda: self.Reading(0, True, True, "orange_seal", self.now)
+        self.p._poll()
+        self.assertEqual(len(self.started), 1)
+        self.assertIsNone(self.p.grant)
+
     def test_closing_the_pause_menu_does_not_start(self):
         self.play()
         self.pump(76)

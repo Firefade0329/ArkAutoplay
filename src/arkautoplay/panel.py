@@ -403,6 +403,9 @@ class Panel:
                     self._finished(val)
         except queue.Empty:
             pass
+        g = self.grant
+        if g is not None and g.waiting_since is not None and time.monotonic() - g.waiting_since >= WAIT_MAX_S:
+            self._revoke(f"等了 {WAIT_MAX_S // 60} 分钟没等到下一局")
         ck = self.ex.clock if (self.ex is not None and self.worker is not None) else self.clock
         if ck is not None:
             r = ck.latest()
@@ -416,9 +419,6 @@ class Panel:
             self._show_next(r.frame)
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
-        g = self.grant
-        if g is not None and g.waiting_since is not None and time.monotonic() - g.waiting_since > WAIT_MAX_S:
-            self._revoke(f"等了 {WAIT_MAX_S // 60} 分钟没等到下一局")
 
     def _show_next(self, frame):
         s = self.status
