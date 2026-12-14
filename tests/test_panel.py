@@ -509,6 +509,7 @@ class NextRound(unittest.TestCase):
         self.assertIsNone(self.p.grant)
         self.assertIn("日志文件建不了", self.log())
         self.play()
+        self.root.after_cancel(self.p._after[1])             # 手动调用 poll 前撤掉真定时器，否则模拟的返回值会覆盖它的编号
         with self.mock.patch.object(self.p, "_poll", side_effect=RuntimeError("坏了")), \
                 self.mock.patch.object(self.p.root, "after", return_value="x") as after:
             self.p.poll()
@@ -516,6 +517,9 @@ class NextRound(unittest.TestCase):
         self.assertEqual(after.call_count, 2)
         self.assertIsNone(self.p.grant)
         self.p._after[1] = self.root.after(50, self.p.poll)
+        pending = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+        polls = [key for key in pending if self.root.tk.call("after", "info", key)[0].endswith("poll")]
+        self.assertEqual(polls, [self.p._after[1]])
         self.settle()
         self.assertEqual(self.log().count("面板刷新出错：RuntimeError"), 1)
 
