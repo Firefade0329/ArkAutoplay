@@ -58,7 +58,8 @@ class WholeRuns(unittest.TestCase):
                     for lags in (None, [4, 5, 5, 6, 5]):       # 记住的提前量比 6 还大也一样
                         with self.subTest(name=name, deaf=deaf, lags=lags):
                             late, _, _ = self.play(p, dict(m, deaf=deaf), 3, lags)
-                            self.assertEqual(late[0] if name.startswith("1-2-4") else 0, 0)
+                            if name.startswith("1-2-4"):       # 别的几台按键本来就会晚到，第 1 组准不准不在这里查
+                                self.assertEqual(late[0], 0)
 
     def test_double_speed_is_known_from_the_first_group(self):
         m = next(v for k, v in S.MACHINES.items() if v["speed"] == 2)

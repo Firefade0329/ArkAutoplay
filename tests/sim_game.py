@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 import random
 import time as REAL
 
@@ -182,7 +183,7 @@ def one(path, m, seed, lags=None):
     logs = []
     try:
         g = Game(vt, m, random.Random(seed))
-        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, 1000 / m["hz"] + 0.5), save_shots=False)
+        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, math.ceil(1000 / min(m["hz"], 120))), save_shots=False)
         ex = E.Executor(ax, stage, g, SimInput(g), None, s, names, logs.append, size=(1920, 1080))
         if lags and hasattr(ex, "use_lags"):
             ex.use_lags(lags)

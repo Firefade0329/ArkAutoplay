@@ -814,12 +814,14 @@ class Executor:
 
     def use_lags(self, lags):
         """接着用这台电脑上一局最后几次的暂停延迟（cli.load_lags），不用每局从头学。真机 499 次暂停离线算过：每局从 3 学起，
-        开局第一次暂停有 2 次会超；接着用的话没有，平均多步进约 0.1 次。开头的提前量不超过 near_frames：偶尔卡一下的大数不当常态。"""
-        lags = [min(int(x), self.s.lead_max) for x in lags or [] if isinstance(x, (int, float)) and x >= 0][-max(1, self.s.lead_window):]
+        开局第一次暂停有 2 次会超；接着用的话没有，平均多步进约 0.1 帧。接过来的数先封顶，提前量不会因为它们超过 near_frames：
+        上一局偶尔卡一下的大数不带进这一局（真机 499 次里最大是 6，不受影响；外部审计 2026-12-13 第二份 A09）。"""
+        top = max(0, self.s.near_frames - self.s.lead_margin)
+        lags = [min(int(x), top) for x in lags or [] if isinstance(x, (int, float)) and x >= 0][-max(1, self.s.lead_window):]
         if not self.s.auto_lead or not lags:
             return
         self._lags = lags
-        start = min(max(lags) + self.s.lead_margin, self.s.near_frames)
+        start = max(lags) + self.s.lead_margin
         self.info["lead_seed"] = list(lags)
         if start > self.lead:
             self.log(f"提前量从 {start} 帧开始（接着上一局：这台电脑最近 {len(lags)} 次暂停多走了 {'、'.join(str(x) for x in lags)} 帧）")

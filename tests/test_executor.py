@@ -409,6 +409,16 @@ class AutoLead(unittest.TestCase):
         ex.use_lags([4, 4])
         self.assertEqual((ex.lead, ex._lags), (3, []))
 
+    def test_one_hiccup_is_not_carried_into_the_next_run(self):
+        # 上一局最后一次暂停卡了 30 帧：下一局开头和后面几组都不跟着提前 30 帧
+        ex, _ = self.ex()
+        ex.use_lags([0, 0, 0, 0, 30])
+        leads = [ex.lead]
+        for _ in range(5):
+            ex._note_lag(1)
+            leads.append(ex.lead)
+        self.assertEqual(leads, [8, 8, 8, 8, 8, 3])
+
     def test_invalid_lag_history_is_not_a_seed(self):
         from arkautoplay import cli
         with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda: Path(d)):
