@@ -4,7 +4,13 @@
 时钟复用队友的印章费用尺（ark-dimo-costruler，`ark-dimo-costruler/` 目录，原样不改），执行层来自明日方舟研究项目的
 赛博塑料原型。
 """
+import os
+
 __version__ = "0.1.0"
+
+# numpy 的数学库默认按 CPU 核数预留内存（20 线程的电脑上约 600 MB，只是预留，没真用）。这里只算很小的矩阵，一个线程就够。
+# 要在第一次 import numpy 之前设。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def build_label():
