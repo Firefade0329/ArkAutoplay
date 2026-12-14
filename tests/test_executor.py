@@ -470,6 +470,20 @@ class FastDrag(unittest.TestCase):
     """快速拖卡（参考 AI 打图录像：按卡后光标一两帧就到目标格，停约 0.2 秒松手，2–3 帧划完朝向）。"""
     AX = "卡栏: 伊内丝 望\n40 部署 伊内丝 D5 右\n60 部署 望 E3 上\n"
 
+    def test_stop_after_release_warns_before_resuming(self):
+        from arkautoplay.inputs import Abort
+
+        class StopAtSwipe(NullInput):
+            def drag(self, a, b, ms=300, steps=20):
+                raise Abort("急停", "user")
+
+        rep, inp, _, logs = run(self.AX, paused=True, start_frame=40, inp_cls=StopAtSwipe)
+        step = rep["groups"][0]["steps"][0]
+        self.assertEqual(rep["end"], "user")
+        self.assertEqual(step["drag_phase"], "released")
+        self.assertTrue(step.get("maybe_committed"))
+        self.assertTrue(any("朝向" in line and "核对" in line for line in logs))
+
     def test_slow_drag_still_works(self):
         rep, inp, _, _ = run(self.AX, fast_drag=False)
         self.assertEqual(rep["result"], "完成", rep["result"])

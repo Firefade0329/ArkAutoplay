@@ -1257,6 +1257,9 @@ class Executor:
                 rec["maybe_committed"] = True
                 self.log("  注意：停下时卡正拖在半路，鼠标原地松开了——这张卡可能落在了半路某个能放的格上"
                          "（朝向没选），续跑前在游戏里核对")
+            elif rec.get("drag_phase") == "released":
+                rec["maybe_committed"] = True
+                self.log("  注意：卡已经松手，可能已经放下，也可能还在选朝向，续跑前在游戏里核对")
             raise
         finally:
             self.report[-1]["steps"].append(rec)
