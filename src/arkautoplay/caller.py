@@ -14,6 +14,7 @@ import queue
 import re
 import threading
 import time
+from dataclasses import replace
 
 from arkautoplay import __version__
 from arkautoplay import axis as AX
@@ -206,6 +207,7 @@ class Caller:
             self.groups = self.groups[:count]
         result = "停止报轴"
         last_t = None
+        updated = None
         try:
             while not self.stop_event.is_set():
                 if getattr(self.clock, "error", None):
@@ -214,11 +216,18 @@ class Caller:
                     break
                 r = self.clock.latest()
                 if r.t != last_t:
-                    last_t = r.t
-                    self._show(*self.feed(r), r)
-                    if count and self.called >= len(self.groups) - 1:
-                        result = "完成"
-                        break
+                    last_t, updated = r.t, time.monotonic()
+                elif r.frame is not None and updated is not None and time.monotonic() - updated > self.s.stale_s:
+                    # 截图停更时 latest 仍会返回旧帧。失读只报一次，恢复后按断档处理。
+                    updated = None
+                    r = replace(r, frame=None, source="stale")
+                else:
+                    time.sleep(0.01)
+                    continue
+                self._show(*self.feed(r), r)
+                if count and self.called >= len(self.groups) - 1:
+                    result = "完成"
+                    break
                 time.sleep(0.01)
         finally:
             self._save(result)
@@ -230,7 +239,7 @@ class Caller:
         n = len(self.groups)
         state = "报轴" if frame is not None else ("时钟读不准，先暂停核对" if r.in_battle else "等时钟" if self.round else "等开局")
         self.status_cb(dict(state=state, frame=frame, time=self.time(frame) if frame is not None else "", paused=r.paused,
-                            sure=self.track.sure, started=self.round > 0,
+                            sure=self.track.sure, started=self.round > 0, stale=r.source == "stale",
                             rows=rows, idx=self.first + min(idx, n - 1), total=self.total, done=frame is not None and idx >= n,
                             target=self.groups[idx][0] if idx < n else None,
                             next="；".join(self.groups[idx][1]) if idx < n else "最后一组也到点了"))

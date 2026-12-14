@@ -314,6 +314,31 @@ class Calls(unittest.TestCase):
         self.assertTrue(any("40 秒的整数倍" in x for x in self.logs), self.logs)
         self.assertFalse(c.track.sure)
 
+    def test_repeated_sample_expires_without_replaying_calls(self):
+        c, shown = self.caller(), []
+        rows = Script().battle(1, 80, run=False)
+        frozen = rows.rows[-1]
+        rows.t += 2
+        rows.battle(1, 100, run=False)
+        stream = iter([(r, r.t) for r in rows.rows[:HZ]] + [(frozen, frozen.t + 1.5)]
+                      + [(r, r.t) for r in rows.rows[HZ:]])
+        now = [0]
+
+        def latest():
+            r, now[0] = next(stream)
+            if r == rows.rows[-1]:
+                c.stop_event.set()
+            return r
+
+        c.clock, c.status_cb = SimpleNamespace(latest=latest), shown.append
+        with mock.patch.object(C.time, "sleep"), mock.patch.object(C.time, "monotonic", lambda: now[0]):
+            c.run()
+        self.assertEqual(shown[HZ - 1]["frame"], 80)
+        self.assertIsNone(shown[HZ]["frame"])
+        self.assertIn("读不准", shown[HZ]["state"])
+        self.assertEqual(shown[-1]["frame"], 100)
+        self.assertNotIn("now", self.beeps)
+
     def test_run_until_stopped_sends_nothing(self):
         rows = iter(Script().out(4).opening().battle(4, 0).rows)
         stop, shown = threading.Event(), []

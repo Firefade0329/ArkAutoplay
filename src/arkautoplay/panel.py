@@ -411,7 +411,9 @@ class Panel:
             r = ck.latest()
             if self.clock is not None:
                 self._watch_rounds(self.clock.latest())
-            if r.frame is not None:
+            if self.worker is not None and self.mode == "watch" and self.status.get("stale"):
+                self.v_clock.set("时钟：读不到，截图没有更新")
+            elif r.frame is not None:
                 st = "暂停" if r.paused else ("运行" if r.paused is False else "")
                 self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
             else:
