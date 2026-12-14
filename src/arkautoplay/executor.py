@@ -204,6 +204,8 @@ OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
 DOUBLE_STEP_CUT_MS = 8.0            # 连着两次一步走两帧：步进间隔收短这么多（25 → 17 → 9）
 RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的画面还在跑才算没停住：早了看到的可能是停住以前的画面（_settle）
+LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么久才锁定（_wait_battle）
+LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
 RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
@@ -271,6 +273,7 @@ class Executor:
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
         self.lead = max(1, int(self.s.lead))                # 现在用的提前量（auto_lead 时按实测调）；0 或负数等于到点才按暂停，一定晚
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
+        self.lags_new = 0                                   # 这一局量到几次暂停延迟（有新的才存，cli.save_lags）
         self._pressed_pause = False
         self._fast_ready = False                            # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
@@ -377,17 +380,29 @@ class Executor:
         self.state = "等战斗开始"
         t0 = time.perf_counter()
         last_note = 0.0
+        seen = since = None                                   # 上一张读数；从什么时候起一直稳着
         while True:
             self._check_stop()
             r = self._read()
             self._status(frame=r.frame, source=r.source)
             if r.in_battle and r.frame is not None:
+                # 刚关掉暂停菜单就点开始：时钟先闪一下第 0 帧（真机最长 0.18 秒），再从少几帧的地方爬回来（455 → 462，约 0.3 秒）。
+                # 锁在那上面会停在“时钟帧跳了（0 → 455）”（真机 2026-12-12 两次）。等它稳住再锁；开局第 0 帧要站 1.4 秒，不耽误
+                if seen is None or r.t > seen.t:
+                    moved = 0 if seen is None else r.frame - seen.frame
+                    if seen is None or moved and (r.paused is True or not 0 < moved <= (r.t - seen.t) * 30 * self.s.max_clock_speed + 2):
+                        since = r.t
+                    seen = r
+                if not (r.source == "fake" or self.s.again or r.t - since >= (LOCK_STILL_S if r.paused is True else LOCK_RUN_S)):
+                    time.sleep(0.01)
+                    continue
                 self._last = (r.frame, r.t)
                 self._armed = True
                 self._src0 = r.source
                 if r.source != "fake":
                     self._preflight(r)
                 return r.frame
+            seen = None
             if time.perf_counter() - last_note > 10:
                 self.log(f"等战斗开始……（时钟来源 {r.source}{'，' + r.note if r.note else ''}，已等 {time.perf_counter() - t0:.0f} 秒）")
                 last_note = time.perf_counter()
@@ -414,6 +429,8 @@ class Executor:
             self._status(frame=r.frame, source=r.source)
             if r.frame is not None:
                 last_none = None
+                if self._seg is None and r.frame >= 1 and r.paused is False and r.source.startswith("orange"):
+                    self._seg = (r.frame, r.t, r.source)     # 开局走起来就开始量：第 1 组也知道是不是二倍速
                 if r.frame >= frame:
                     self._end_segment(r)
                     return r.frame
@@ -467,12 +484,14 @@ class Executor:
         running 只数 after + RUN_SURE_MS 以后的读数，看到停着的画面就从头数：第三台电脑上按下暂停约 0.11～0.13 秒画面才停
         （真机 2026-12-14），以前松开后 0.08 秒看到一张“在跑”、下一张已经停了也判成在跑，补按的那一下反而把游戏放开，
         三次运行都停在这里。判晚了只是真没停住时多跑两三帧；判错了整局就断。
-        resumed：刚按的是“继续”，本来就该在跑，不用多等（下一组可能几帧以后就到）。
+        resumed：刚按的是“继续”，本来就该在跑，看到在跑就算（下一组可能几帧以后就到）；反过来，看到停着要过了 RUN_SURE_MS
+        才算没继续——早了看到的是继续以前的画面（2026-12-13 用真机延迟模拟整局查出，真机没见过）。
         occluded_ok（选中单位后用）：印章条被挡住的读数（orange_frozen）不看暂停图标，只看帧——队友费用尺在印章条被挡住、
         图标说在跑时按右下角费用条的走动往前推帧（ark_costruler/core/clock.py 的 ORANGE_FROZEN 一支，CostBarFallback.observe_step），
         所以帧连续 occluded_still_ms 不动 = 费用条没走 = 停着；帧在涨 = 真在跑。"""
         t_ok = after + self.s.settle_guard_ms / 1000.0
-        t_run = t_ok if resumed else after + RUN_SURE_MS / 1000.0
+        t_sure = after + RUN_SURE_MS / 1000.0
+        t_run, t_still = (t_ok, t_sure) if resumed else (t_sure, t_ok)
         deadline = after + self.s.settle_ms / 1000.0
         last_t, first_f, run_f, cnt, first_t = None, None, None, 0, None
         last_f = None
@@ -503,7 +522,9 @@ class Executor:
                             return r.frame, "running"
                         run_f = r.frame
                     span = (self.s.occluded_still_ms if occl else self.s.settle_span_ms) / 1000.0
-                    if r.frame == first_f and (r.paused is not False or occl):
+                    if r.t < t_still:
+                        pass
+                    elif r.frame == first_f and (r.paused is not False or occl):
                         cnt += 1
                         if cnt >= 2 and r.t - first_t >= span:
                             info["occluded_still"] = occl
@@ -790,12 +811,26 @@ class Executor:
             raise Abort(f"选中单位后游戏没停住（{st}，时钟读数来源 {src}），停下")
         return f
 
+    def use_lags(self, lags):
+        """接着用这台电脑上一局最后几次的暂停延迟（cli.load_lags），不用每局从头学。真机 499 次暂停离线算过：每局从 3 学起，
+        开局第一次暂停有 2 次会超；接着用的话没有，平均多步进约 0.1 次。开头的提前量不超过 near_frames：偶尔卡一下的大数不当常态。"""
+        lags = [min(int(x), self.s.lead_max) for x in lags or [] if isinstance(x, (int, float)) and x >= 0][-max(1, self.s.lead_window):]
+        if not self.s.auto_lead or not lags:
+            return
+        self._lags = lags
+        start = min(max(lags) + self.s.lead_margin, self.s.near_frames)
+        self.info["lead_seed"] = list(lags)
+        if start > self.lead:
+            self.log(f"提前量从 {start} 帧开始（接着上一局：这台电脑最近 {len(lags)} 次暂停多走了 {'、'.join(str(x) for x in lags)} 帧）")
+            self.lead = start
+
     def _note_lag(self, lag, tag=""):
         """记一次暂停延迟（停住的帧 − 触发暂停的帧：读时钟、按键、游戏响应一共多走的帧），按它调下一次的提前量。
         提前量 = 最近 lead_window 次里最大的延迟 + lead_margin，限在 lead_min–lead_max。"""
         if not self.s.auto_lead or lag is None:
             return
         self._lags = (self._lags + [max(0, int(lag))])[-max(1, self.s.lead_window):]
+        self.lags_new += 1
         new = min(max(max(self._lags) + self.s.lead_margin, self.s.lead_min), self.s.lead_max)
         if new != self.lead:
             self.log(f"{tag} 提前量 {self.lead} → {new} 帧（最近 {len(self._lags)} 次暂停比触发点多走了 "
@@ -1338,13 +1373,15 @@ class Executor:
                 rec = {"group": gi + 1, "axis_frame": f, "target": target, "steps": []}
                 self.report.append(rec)
                 if not paused:
-                    trigger = target - self.lead
+                    # 最早等到第 1 帧：开局动画里时钟读的是“第 0 帧、暂停”，可游戏只是还没开始，这时按什么都不算数
+                    # （真机 2026-12-09：第一步在第 5～8 帧的 14 次开局，13 次从第 0 帧就去步进，其中 6 次游戏自己跑了起来，靠补按才停下）
+                    trigger = max(target - self.lead, 1)
                     if gi == start and self.s.again:
                         self._wait_opening()
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
-                    if (r0.paused is True and r0.frame is not None
+                    if (r0.paused is True and r0.frame is not None and r0.frame >= 1
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
                     else:
@@ -1353,8 +1390,7 @@ class Executor:
                     paused = True
                     rec.update(lead=self.lead, trigger_seen=seen, paused_at=cur)
                     if self._pressed_pause:                       # 本来就停着（开局、手动暂停）不算延迟
-                        trig0 = max(trigger, 0)                       # 触发点在第 0 帧之前（开局）按 0 算（审计 F17）
-                        base = trig0 if seen - trig0 <= 2 else seen   # 开始等时已经过了触发点：从读到的帧算
+                        base = trigger if seen - trigger <= 2 else seen   # 开始等时已经过了触发点：从读到的帧算
                         self._note_lag(cur - base, tag)
                 try:
                     cur = self._step_to(target, cur)

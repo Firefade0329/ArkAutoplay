@@ -601,6 +601,21 @@ def start_stop_watcher(stop, settings, hwnd, log):
     return w
 
 
+def load_lags():
+    """这台电脑上一局最后几次的暂停延迟（帧），没有或读不懂就是空的。存在工作文件夹里，换新版时跟着一起拷。"""
+    try:
+        lags = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))["lags"]
+        return [int(x) for x in lags if 0 <= int(x) <= 30]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def save_lags(ex):
+    """这一局量到过新的暂停延迟就存下来，给下一局用（Executor.use_lags）。"""
+    if getattr(ex, "lags_new", 0):
+        (work_dir() / "lead.json").write_text(json.dumps({"lags": ex._lags}), encoding="utf-8")
+
+
 def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
               clock=None, hwnd=None, report_path=None, axis=None):
     """mode：dry（离线演练）/ watch（报轴：真时钟、不发输入，返回的是 Caller）/ live（实战）。clock/hwnd：面板已经开着的时钟和窗口（不会被清理）。
@@ -664,6 +679,8 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
+        ex.use_lags(load_lags())
+        cleanup.append(lambda: save_lags(ex))
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
         _run_all(cleanup)
         raise

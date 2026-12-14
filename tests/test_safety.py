@@ -1560,20 +1560,23 @@ class AuditRound4(unittest.TestCase):
 
 
 class SealLateClock(FakeClock):
-    """真机上的开局：头两次读数按费用条（印章条还没显示出来），之后才是印章条，这时才认得出界面缩放（这里认出 100%）。
+    """真机上的开局：第 0 帧站一会儿，读数按费用条、写着暂停（印章条还没显示出来），走起来才是印章条，这时才认得出界面缩放（这里认出 100%）。
     fall_at：从这一帧起又退回费用条。never=True：一直读不到印章条。"""
 
     def __init__(self, fall_at=None, never=False, **kw):
         super().__init__(**kw)
-        self.reads, self.fall_at, self.never, self.ui = 0, fall_at, never, None
+        self.opens, self.fall_at, self.never, self.ui = time.perf_counter() + 0.7, fall_at, never, None
 
     def ui_scaler(self):
         return self.ui
 
     def latest(self):
+        now = time.perf_counter()
+        if now < self.opens:
+            self._t = now                                     # 开局动画：不走帧
+            return Reading(0, True, True, "costbar_fallback", now, "seal_not_seen_yet")
         r = super().latest()
-        self.reads += 1
-        if self.never or self.reads <= 2:
+        if self.never:
             return Reading(r.frame, r.paused, r.in_battle, "costbar_fallback", r.t, "seal_not_seen_yet")
         if self.fall_at is not None and (r.frame or 0) >= self.fall_at:
             return Reading(r.frame, r.paused, r.in_battle, "costbar_fallback", r.t, "")

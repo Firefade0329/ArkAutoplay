@@ -381,6 +381,49 @@ class AutoLead(unittest.TestCase):
         self.assertEqual(s.step_gap_ms, 25.0)                              # 步进间隔比一个逻辑帧（33.33）短：宁可空一步，不超
         self.assertEqual(s.near_frames, 8)
 
+    def ex(self, **kw):
+        ax = make_axis(self.AX)
+        logs = []
+        ck = FakeClock()
+        return Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**kw), Names.default(), logs.append,
+                        size=(1920, 1080)), logs
+
+    def test_starts_from_what_this_computer_needed_last_time(self):
+        ex, logs = self.ex()
+        ex.use_lags([2, 3, 3, 4, 2])
+        self.assertEqual(ex.lead, 5)                                       # 最近 5 次里最大的 4，加 1
+        self.assertTrue(any("从 5 帧开始" in s for s in logs), logs)
+        ex._note_lag(2)                                                    # 接着同一串往下数：4 还在最近 5 次里
+        self.assertEqual((ex.lead, ex._lags, ex.lags_new), (5, [3, 3, 4, 2, 2], 1))
+        ex, _ = self.ex(lead=6)
+        ex.use_lags([1, 1])
+        self.assertEqual(ex.lead, 6)                                       # 自己填的更大，听自己填的
+        ex, _ = self.ex()
+        ex.use_lags([1, 25, 1])
+        self.assertEqual(ex.lead, 8)                                       # 偶尔卡了一下：开头不超过 near_frames
+        for bad in (None, [], ["x", -3]):
+            ex, _ = self.ex()
+            ex.use_lags(bad)
+            self.assertEqual((ex.lead, ex._lags), (3, []))
+        ex, _ = self.ex(auto_lead=False)                                   # 关了自动调（简易模式也是）：只用填的数
+        ex.use_lags([4, 4])
+        self.assertEqual((ex.lead, ex._lags), (3, []))
+
+    def test_lags_are_kept_between_runs(self):
+        from arkautoplay import cli
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda *_a: Path(d)):
+            self.assertEqual(cli.load_lags(), [])
+            ex, _ = self.ex()
+            cli.save_lags(ex)                                              # 一次都没量到：不写文件
+            self.assertFalse((Path(d) / "lead.json").exists())
+            for lag in (2, 2, 4):
+                ex._note_lag(lag)
+            cli.save_lags(ex)
+            self.assertEqual(cli.load_lags(), [2, 2, 4])
+            for junk in ("", "[]", '{"lags": 3}', '{"lags": ["a"]}'):      # 文件坏了当没有
+                (Path(d) / "lead.json").write_text(junk, encoding="utf-8")
+                self.assertEqual(cli.load_lags(), [], junk)
+
     def test_lead_below_one_is_raised_to_one(self):
         ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
         ck = FakeClock()
@@ -490,6 +533,49 @@ class LateScreenClock(FakeClock):
         return dataclasses.replace(old[-1], t=now)
 
 
+class StartRightAfterClosingTheMenu(unittest.TestCase):
+    """真机 2026-12-12 两次：刚关掉暂停菜单就点“开始”。时钟先闪一下第 0 帧，再读 458、一张张爬回 462；以前锁在第 0 帧上，
+    停在“时钟帧跳了（0 → 458）”。"""
+
+    def lock(self, rows, again=False):
+        now = [0.0]
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n")
+
+        class Clock(FakeClock):
+            def latest(self):
+                i = max((k for k, r in enumerate(rows) if r[0] <= now[0] * 1000), default=0)
+                last = i == len(rows) - 1
+                t = now[0] if last else rows[i][0] / 1000
+                f, paused, src = rows[i][1:]
+                return Reading(f, bool(paused), f is not None, src, t, "")
+        ex = Executor(ax, load_stage(ax.level_id), Clock(), NullInput(None), None, Settings(again=again), Names.default(), lambda *_: None,
+                      size=(1920, 1080))
+        fake = SimpleNamespace(perf_counter=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+        with mock.patch("arkautoplay.executor.time", fake):
+            f = ex._wait_battle()
+            t = now[0]
+            for _ in range(100):                               # 锁定以后接着读：不能报倒退、跳变
+                now[0] += 0.005
+                ex._read()
+        return f, t
+
+    def test_recorded_scene(self):
+        rows = json.loads((Path(__file__).parent / "data" / "menu_closed_scene.json").read_text(encoding="utf-8"))
+        self.assertIn(0, [r[1] for r in rows])
+        self.assertEqual(self.lock(rows)[0], 462)
+
+    def test_normal_opening_is_locked_at_frame_zero(self):
+        rows = [[0, None, 0, "idle"]] + [[300 + 17 * i, 0, 1, "costbar_fallback"] for i in range(85)]
+        f, t = self.lock(rows)
+        self.assertEqual(f, 0)
+        self.assertLess(t, 0.9)                                # 开局第 0 帧站 1.4 秒以上，等半秒不耽误
+        self.assertLess(self.lock(rows, again=True)[1], 0.35)  # 自动接上的那一局面板已经看过了，不再等
+
+    def test_already_running(self):
+        rows = [[17 * i, 100 + int(i * 0.51), 0, "orange_seal"] for i in range(80)]
+        self.assertLess(self.lock(rows)[1], 0.2)
+
+
 class ScreenShowsThePauseLate(unittest.TestCase):
     """真机 2026-12-14，build-3246c7c：三次运行都停在“补按空格后游戏还没停下”。那一步其实停住了，只是画面晚到；程序看到
     停住以前的一张“在跑”就补按，反而把游戏放开。"""
@@ -522,6 +608,13 @@ class ScreenShowsThePauseLate(unittest.TestCase):
         f, st = self.settle(rows, 60.0)
         self.assertEqual(st, "running")
         self.assertLessEqual(f, 100 + (60 + 260) / 33.3)        # 按完 0.26 秒以内要看出来
+
+    def test_old_picture_after_continuing_is_not_still_paused(self):
+        """按了继续，画面 0.15 秒以后才动：不能当成没继续。"""
+        rows = [[i * 17.0, 100, 1] for i in range(9)] + [[150 + i * 17.0, 100 + i // 2, 0] for i in range(20)]
+        with mock.patch.object(Executor, "_settle", lambda ex, after, _o=Executor._settle, **kw: _o(ex, after, resumed=True)):
+            self.assertEqual(self.settle(rows, 0.0)[1], "running")
+        self.assertEqual(self.settle([[i * 17.0, 100, 1] for i in range(60)], 0.0), (100, "paused"))
 
     def test_whole_run_on_a_late_screen(self):
         rep, _, ck, logs = run(self.AX, clock=LateScreenClock(speed=1.0, start_frame=20), step_gap_ms=25, lead=8, max_late=-1)

@@ -40,6 +40,7 @@
 
 - 全部单元测试（约 4 分钟；模拟时钟的测试对机器负载敏感，别和别的重任务一起跑）：
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s tests`
+- 整局模拟 `tests/test_whole_runs.py`（上面那条会带上；单独跑只要几秒）：按真机量出来的延迟把轴从头打到尾。动了步进、暂停、继续的判断，先单独跑它。
 - 自检（不连游戏，应为 20/20）：
   `$env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m arkautoplay selftest`
 - 轴检查、离线演练：`-m arkautoplay check <轴>`、`-m arkautoplay run <轴> --dry --speed 3`（默认快速拖卡，加 `--slow-drag` 演练慢速拖卡）。
