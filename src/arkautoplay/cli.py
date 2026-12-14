@@ -605,8 +605,10 @@ def load_lags():
     """这台电脑上一局最后几次的暂停延迟（帧），没有或读不懂就是空的。存在工作文件夹里，换新版时跟着一起拷。"""
     try:
         lags = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))["lags"]
-        return [int(x) for x in lags if 0 <= int(x) <= 30]
-    except (OSError, ValueError, KeyError, TypeError):
+        if not isinstance(lags, list) or any(type(x) is not int for x in lags):
+            return []
+        return [x for x in lags if 0 <= x <= 30]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return []
 
 

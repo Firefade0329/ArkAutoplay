@@ -409,6 +409,14 @@ class AutoLead(unittest.TestCase):
         ex.use_lags([4, 4])
         self.assertEqual((ex.lead, ex._lags), (3, []))
 
+    def test_invalid_lag_history_is_not_a_seed(self):
+        from arkautoplay import cli
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda: Path(d)):
+            for value in ('"999"', '{"8": 1}', '[1e999]', '[true]', '[2.5]'):
+                with self.subTest(value=value):
+                    (Path(d) / "lead.json").write_text('{"lags":' + value + '}', encoding="utf-8")
+                    self.assertEqual(cli.load_lags(), [])
+
     def test_lags_are_kept_between_runs(self):
         from arkautoplay import cli
         with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda *_a: Path(d)):
