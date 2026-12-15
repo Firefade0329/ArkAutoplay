@@ -291,6 +291,72 @@ class NextRound(unittest.TestCase):
         return self.p.logbox.get("1.0", "end")
 
     # —— 正常用
+    def test_optional_points_live_only_and_restart(self):
+        from types import SimpleNamespace
+        from arkautoplay import cli, winapi
+        launches = []
+
+        def build_run(path, mode, settings, log, status, stop, **kw):
+            ex = SimpleNamespace(s=settings, clock=self.p.clock, groups=kw["axis"].groups(),
+                                 size=(1920, 1080), info=dict(self.info), target_of=lambda f: f)
+            launches.append(ex)
+            ex.run = lambda: dict(self.rep)
+            return ex, lambda: None
+
+        with self.mock.patch.object(cli, "build_run", build_run), self.mock.patch.object(winapi, "notice", return_value=True) as toast:
+            self.p.v_points.set("3,2")
+            self.assertIsNone(self.p.check_axis())
+            self.p.v_points.set("2，3")
+            self.play()
+            self.assertIn("第 3 组前", self.asked[0][1])
+            self.assertEqual(launches[0].s.checkpoints, (2, 3))
+            self.assertEqual(launches[0].checkpoints.until, 439)
+            self.assertFalse(launches[0].checkpoints.allowed())  # 已进入等下一局
+            self.p.panel_hwnd = 42
+            launches[0].checkpoints.notify("第 2 组")
+            self.p._poll()
+            toast.assert_called_once_with(42, "第 2 组")
+            self.p._clear_notice()
+            self.restart()
+            self.assertEqual(len(launches), 2)
+            self.assertEqual(launches[1].checkpoints.detail["attempt"], 2)
+            self.assertEqual(len(self.asked), 1)
+            self.p.v_points.set("")
+            self.assertIsNone(self.p.grant)
+            self.p.v_points.set("1")
+            self.p.v_axis.set(str(self.axis))
+            self.assertEqual(self.p.v_points.get(), "")
+
+    def test_points_are_ignored_in_watch_and_dry(self):
+        self.p.v_points.set("99,1")
+        for mode in ("watch", "dry"):
+            self.p.v_mode.set(mode)
+            self.assertIsNotNone(self.p.check_axis())
+            self.assertFalse(self.p._settings().checkpoints)
+
+    def test_pick_points_by_action_and_clear(self):
+        import tkinter as tk
+        from tkinter import ttk
+        self.p.v_points.set("3")
+        for clear in (False, True):
+            with self.mock.patch.object(tk.Toplevel, "grab_set"):
+                self.p.pick_points()
+            win, = (w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            win.withdraw()
+            children = [w for f in win.winfo_children() for w in f.winfo_children()]
+            box, = (w for w in children if isinstance(w, tk.Listbox))
+            buttons = {w.cget("text"): w for w in children if isinstance(w, ttk.Button)}
+            self.assertEqual(box.size(), 4)
+            self.assertIn("指挥中心", box.get(2))  # 同帧两步共用一个选项
+            if clear:
+                buttons["清空"].invoke()
+            else:
+                self.assertEqual(box.curselection(), (2,))
+                box.selection_set(1)
+            buttons["确定"].invoke()
+            self.assertEqual(self.p.v_points.get(), "" if clear else "2，3")
+            self.assertFalse(self.started)
+
     def test_restart_starts_the_next_round_by_itself(self):
         self.p.v_from.set("5")
         self.play()

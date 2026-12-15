@@ -190,6 +190,7 @@ class Settings:
     midway_limit: int = 600         # 开始时战斗已经过了这么多帧，又没指定从第几组开始，就不跑
     again: bool = False             # 这次是面板“重开自动接上”开始的：错过了第 1 组就不打，不跳着打
     beep: bool = False              # 报轴的提示音（只有 caller.py 用；面板默认开）
+    checkpoints: tuple[int, ...] = ()  # 面板实战主动重开截止点，按组号从 1 数。空时不额外取样
     menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
     menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
     fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
@@ -268,6 +269,7 @@ class Executor:
         self.state = "准备"
         self.idx = 0
         self.groups = axis.groups()
+        self.checkpoints = None  # 仅由面板在确认后安装，报轴、演练和普通实战都不装
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
         self._armed = False
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
@@ -427,6 +429,8 @@ class Executor:
             self._check_stop()
             r = self._read()
             self._status(frame=r.frame, source=r.source)
+            if self.checkpoints:
+                self.checkpoints.observe(r)
             if r.frame is not None:
                 last_none = None
                 if self._seg is None and r.frame >= 1 and r.paused is False and r.source.startswith("orange"):
@@ -1359,6 +1363,8 @@ class Executor:
         try:
             cur = self._wait_battle()
             start = self._choose_start(cur)
+            if self.checkpoints:
+                self.checkpoints.start(start)
             prep = getattr(self.inp, "prepare_touch", None)
             if (prep and self.s.select_mode == "touch"
                     and any(s.op in ("skill", "retreat") for _, g in self.groups[start:] for s in g)):
@@ -1411,6 +1417,8 @@ class Executor:
                     self.log(f"{tag} 第 {target} 帧：停在了 {cur}（超了 {late} 帧）")
                     if 0 <= self.s.max_late < late:
                         raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
+                if self.checkpoints:
+                    self.checkpoints.reached(gi + 1, cur)
                 if not self.learned and any(s.op == "deploy" for s in steps):
                     self._learn_cards()
                 self.log(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
@@ -1449,6 +1457,8 @@ class Executor:
             result, self.end = "中断：Ctrl+C 或程序出错，没正常收尾", "crash"
             raise
         finally:
+            if self.checkpoints:
+                self.checkpoints.stop()
             self._final_release()
             self._save_report(result)                         # 不管怎么结束都存一次：收尾查到的没松开的键、被打断那一组已经做过的操作
             self._status()                                    # 以前只在正常返回时存，Ctrl+C 时这些只进了文本日志（Dot 2026-12-11 B4）

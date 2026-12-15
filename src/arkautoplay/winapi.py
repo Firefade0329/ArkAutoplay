@@ -10,6 +10,36 @@ import time
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+
+class _NoticeData(ctypes.Structure):
+    """NOTIFYICONDATAW，Windows 10/11。"""
+    _fields_ = [
+        ("size", wt.DWORD), ("hwnd", wt.HWND), ("id", wt.UINT), ("flags", wt.UINT),
+        ("callback", wt.UINT), ("icon", wt.HICON), ("tip", wt.WCHAR * 128),
+        ("state", wt.DWORD), ("mask", wt.DWORD), ("info", wt.WCHAR * 256),
+        ("timeout", wt.UINT), ("title", wt.WCHAR * 64), ("kind", wt.DWORD),
+        ("guid", wt.BYTE * 16), ("balloon", wt.HICON),
+    ]
+
+
+def notice(hwnd, text):
+    """系统通知区临时图标，空文本删除。不开弹窗、不切前台、不改通知设置。"""
+    send = ctypes.WinDLL("shell32").Shell_NotifyIconW
+    send.argtypes, send.restype = [wt.DWORD, ctypes.POINTER(_NoticeData)], wt.BOOL
+    data = _NoticeData(size=ctypes.sizeof(_NoticeData), hwnd=hwnd, id=1)
+    if not text:
+        return bool(send(2, ctypes.byref(data)))  # NIM_DELETE
+    load = user32.LoadIconW
+    load.argtypes, load.restype = [wt.HINSTANCE, ctypes.c_void_p], wt.HICON
+    data.icon = load(None, 32512)  # IDI_APPLICATION，共享图标
+    data.flags = 2 | 4             # NIF_ICON | NIF_TIP
+    data.tip = "ArkAutoplay"
+    send(0, ctypes.byref(data))   # NIM_ADD，短时间连着过点时图标可能已经在
+    data.flags = 0x10 | 0x40      # NIF_INFO | NIF_REALTIME，避免事后补报
+    data.title, data.info, data.kind = "ArkAutoplay · 检查点", text[:240], 1
+    return bool(send(1, ctypes.byref(data)))  # NIM_MODIFY
+
+
 try:
     ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
 except (OSError, AttributeError):

@@ -28,6 +28,7 @@ class Reading:
     source: str
     t: float
     note: str = ""
+    life: int | None = None         # 只在启用实战检查点时取样。未知绝不当掉耐久
 
 
 def guarded_costbar(roi, frames_per_dp=None):
@@ -213,6 +214,7 @@ class SealClock:
         self._thread = None
         self.error = None
         self.engine = None
+        self.life_probe = None
 
     def _build(self):
         from ark_costruler.capture.registry import create_backend
@@ -246,11 +248,26 @@ class SealClock:
             return
         period = 1.0 / float(self.hz or profile.capture.target_hz or 60.0)
         self.log(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}")
+        base_rows = getattr(backend, "rois", ())
+        active = None
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
                 try:
-                    snap = self.engine.tick()
+                    probe = self.life_probe
+                    if probe is not active:
+                        # WGC 只取扫描线，在截图线程内切换。关掉检查点恢复原取样量。
+                        if base_rows:
+                            backend.rois = base_rows + (probe.rows if probe else ())
+                        active = probe
+                    life = None
+                    if probe is None:
+                        snap = self.engine.tick()
+                    else:
+                        image = backend.grab_frame()
+                        snap = self.engine.step_frame(image) if image is not None else None
+                        if snap is not None and snap.reading.in_battle:
+                            life = probe.sample(image)
                 except Exception as e:  # noqa: BLE001
                     with self._lock:
                         self._latest = Reading(None, None, False, "error", t0, f"{type(e).__name__}: {e}")
@@ -261,7 +278,7 @@ class SealClock:
                     src = getattr(r.source, "value", str(r.source))
                     frame = snap.adjusted_total_frame if src != "idle" else None
                     with self._lock:
-                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note)
+                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, life)
                 dt = time.perf_counter() - t0
                 if dt < period:
                     time.sleep(period - dt)
