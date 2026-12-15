@@ -30,7 +30,7 @@ class Reading:
     note: str = ""
 
 
-def guarded_costbar(roi, frames_per_dp=30):
+def guarded_costbar(roi, frames_per_dp=None):
     """队友费用尺的费用条读取器，外面包一层：费用条整条看不见、再原样回来时，不把它当成“往前走了一小段”。
 
     队友真机（2026-12-09，1920×1080，界面缩放 100%）：暂停中部署，收尾时画面暗了约半秒，印章条和费用条都读不到
@@ -55,6 +55,20 @@ def guarded_costbar(roi, frames_per_dp=30):
             super().reset()
             self._gone_from = self.wrap_from = None
 
+        def read(self, frame):
+            """只有明确给了每费帧数、用白条单独估帧时才修正。印章条的辅助步数仍走 observe_step。"""
+            r = super().read(frame)
+            if frames_per_dp is None or r.white_px == 0 or (frame.width, frame.height) != (1920, 1080):
+                return r
+            # 费用面板宽 181，滑条又往左伸 6。尺子只数亮白段，游戏按整条宽度推进。
+            roi = self.cost_bar_roi
+            scale = {(1758, 838, 162): 0.9, (1740, 811, 180): 1.0}.get((roi.x, roi.y, r.total_px))
+            if scale is None:
+                return r
+            full = 187 * scale
+            phase = (r.white_px + full - r.total_px) / full
+            return replace(r, estimated_subframe=self._dp_wraps * self.frames_per_dp + round(phase * self.frames_per_dp))
+
         def observe_step(self, frame, *, master_committed_delta=0):
             prev = self._last_white_px
             r = super().observe_step(frame, master_committed_delta=master_committed_delta)
@@ -74,7 +88,7 @@ def guarded_costbar(roi, frames_per_dp=30):
             self.last_step = r.step_frames
             return r
 
-    return GuardedCostBar(roi, frames_per_dp=frames_per_dp)
+    return GuardedCostBar(roi, frames_per_dp=30 if frames_per_dp is None else frames_per_dp)
 
 
 WRAP_FRAMES = 2.0                                         # 费用条离满不到这么多帧时变成 0，才当成攒满一点费用
@@ -84,7 +98,7 @@ BAR_STILL_S = 0.25                                        # 费用条这么久�
 REANCHOR_INSIST_S = 1.0                                   # 同一个“超前”的位置这么久以后还在：不是一闪而过的数字，照费用尺的认
 
 
-def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
+def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=None):
     """队友的 OrangeClock 外面包一层，补两处印章条被挡住时的毛病（队友真机 2026-12-13，2560×1440；费用尺源码没动）。
     被挡住时费用尺靠右下角费用条一帧一帧往前数，这本来是准的。
 
@@ -213,7 +227,7 @@ class SealClock:
         backend.start()
         try:
             lut, alt = RulerEngine._load_profile_luts(profile)
-            clock = guarded_clock(profile, lut, alt, frames_per_dp=int(self.frames_per_dp or 30))   # 不改费用尺，外面包一层
+            clock = guarded_clock(profile, lut, alt, frames_per_dp=self.frames_per_dp)   # 不改费用尺，外面包一层
             engine = RulerEngine(profile=profile, backend=backend, clock=clock)
         except Exception:
             try:

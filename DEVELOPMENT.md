@@ -113,6 +113,12 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
 | 游戏 keyId 的写法（`alphaE`、`keySpace`、`charSemicolon`、`keypadPlus`…） | 帧操小助手的映射表（只看数据格式），本机注册表实读 | 社区工具 + 注册表实读 |
 | 朝向选择器 = ETC 静态摇杆，跟着放下的单位走。半径 = 预制体 `joystick` 的 sizeDelta.x 426 × 0.5 = 213；偏移 = 取整(手指当前 − 按下位置)，**屏幕像素、不按画布缩放**，超过半径按半径截；送给 `OnJoystickMove` 的值 = 偏移 / 半径；先看 x 超没超 ±0.5（右 / 左），再看 y（上 / 下），都没超松手什么也不做 → 主方向要划过 106.5 像素，和分辨率无关；点底板 = 取消 | `ETCJoystick.GetRadius`（radiusBase 0 = 按宽）、`OnDrag`（isNoReturnThumb / isNoOffsetThumb 为 0 走 position − pressPosition）、`UpdateJoystick`（thumb 位置 / 半径 → `ETCAxis.UpdateAxis`，预制体参数下原样传）、`UIDirectionSelector.OnJoystickMove`、`OnJoystickUp`（机器码）；`battle/[pack]common.ab` 的 `panel_direction_selector`（`_follower`、底板按钮 OnClick → `OnCancelled`、缩放 2.5）、`joystick`（`joystickType` 1，sizeDelta 426，onMove → `OnJoystickMove`，onTouchUp → `OnJoystickUp`）、子物体 `collider`（426 见方转 45°，可按范围）、`Thumb`（客户端数据）。可按范围在屏幕上多大、松手后镜头（`CameraController.PutDown` 转给子控制器的虚函数）没读完 | 机器码 + 客户端数据 |
 
+### 备用费用尺的可见段（2026-12-14）
+
+研究项目读的国服 2.7.81 客户端 UI 中，费用面板宽 181，滑条向左多伸 6，按 187 的全长填充，左端渐变很淡。PC 1080p 取样区 90% 宽 162，100% 宽 180。明确给 `--fpd` 时，`guarded_costbar.read` 对有亮白像素的读数补回左边差额，仍按原办法数圈。默认开局、印章条主读数和被挡时的辅助计步不动。
+
+离线核对 6 段旧实战时钟记录中开局前 360 帧内的数据。每费 120 帧，仅用上升段原始印章位置能单独定位一帧、白条可见的组合，按缩放、印章位置对应帧、白条长度去重。换算周期内位置，90% 从 10/62 到 62/62，100% 从 11/136 到 136/136。没有验证圈数。14 个白条为零、292 个白条可见但印章位置不唯一的组合不计入命中率。满费、锁费、负费变速和读不到亮白段时仍无法保证，未做无印章实测。
+
 ## 关卡数据
 
 `data/stages/<level_id>.json`：宽高、高台格、可部署格（MELEE / RANGED）、相机世界坐标。由 `stagegen.build(level_json, camera_world)` 从游戏数据的关卡 JSON 生成（ArknightsGameData 的 `levels/…/level_*.json`）。相机位置要从客户端读，或者用普通视角截图拟合（`camera.fit_pose`）。现在只有涤墨这一关。
