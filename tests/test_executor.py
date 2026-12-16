@@ -349,6 +349,51 @@ class PlayerPause(unittest.TestCase):
         self.assertGreaterEqual(rep["groups"][1]["player_pause"]["waited_s"], 1.4)
         self.assertEqual(sum("装作玩家" in s for s in logs), 1)
 
+    def test_status_says_when_the_pause_is_the_players(self):
+        """面板顶上的〔主动暂停〕靠状态里的 player_pause：轴里的暂停、玩家半路自己暂停都是 True；
+        程序自己暂停着步进、做事的时候不是。"""
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n200 技能 D5\n")
+        ck, seen = FakeClock(speed=6.0), []
+
+        def player_pauses_midway():                   # 玩家继续以后跑到第 100 帧，自己暂停 1 秒再继续
+            t_end = time.time() + 30
+            while time.time() < t_end:
+                r = ck.latest()
+                if not r.paused and r.frame >= 100:
+                    ck.toggle_pause()
+                    time.sleep(1.0)
+                    ck.toggle_pause()
+                    return
+                time.sleep(0.002)
+        threading.Thread(target=player_pauses_midway, daemon=True).start()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(), lambda _s: None,
+                      lambda d: seen.append(d), stop_event=threading.Event(), size=(1920, 1080))
+        rep = ex.run()
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        mine = [d for d in seen if d.get("player_pause")]
+        self.assertTrue(any(d["state"] == "暂停中" for d in mine))                      # 轴里的暂停
+        self.assertTrue(any(d["state"] == "等待" and 100 <= d["frame"] < 200 for d in mine))  # 玩家半路自己暂停
+        self.assertFalse(any(d["state"] == "执行" for d in mine))                       # 程序自己停着做事的时候不标
+
+    def test_how_long_the_player_paused_goes_to_the_file_only(self):
+        """玩家自己暂停着、程序在等：每 10 秒那句“时钟停在第 N 帧已经 X 秒”只写日志文件（Detail），视窗不刷；
+        时钟没说暂停、帧却不动（读数卡住）的那句照旧给人看。"""
+        from arkautoplay import executor as E
+        from arkautoplay.logtext import Detail
+        for paused, hidden in ((True, True), (False, False)):
+            ax = make_axis("卡栏: 伊内丝\n400 部署 伊内丝 D5 右\n")
+            logs, now = [], [0.0]
+            ex = Executor(ax, load_stage(ax.level_id), FakeClock(), None, None, Settings(**FAST), Names.default(), logs.append,
+                          stop_event=threading.Event(), size=(1920, 1080))
+            reads = iter([Reading(50, paused, True, "orange_seal", 0.0)] * 40 + [Reading(400, False, True, "orange_seal", 0.0)])
+            ex._read = lambda: next(reads)
+            fake_time = SimpleNamespace(perf_counter=lambda: now.__setitem__(0, now[0] + 1.0) or now[0], sleep=lambda _s: None)
+            with mock.patch.object(E, "time", fake_time):
+                self.assertEqual(ex._wait_until(400), 400)
+            said = [s for s in logs if "时钟停在第 50 帧" in s]
+            self.assertGreaterEqual(len(said), 2)
+            self.assertTrue(all(isinstance(s, Detail) == hidden for s in said), (paused, said))
+
     def test_traditional_spelling_and_last_group_does_not_wait(self):
         rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暫停\n")
         self.assertEqual(rep["result"], "完成", rep["result"])

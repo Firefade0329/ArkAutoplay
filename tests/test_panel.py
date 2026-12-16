@@ -50,6 +50,40 @@ class PanelDry(unittest.TestCase):
         self.assertEqual(lines[i + 1], "    备注：绝对帧")                    # 轴里的备注紧跟在那一步下面（用户 2026-12-16）
         self.assertIn("] 00:14:18 - 部署 可露希尔 D4 - 上", logged)
 
+    def test_axis_pause_is_marked_on_the_clock_line(self):
+        """轴里的“暂停”停着等玩家时，面板顶上那行时钟标〔主动暂停〕；程序自己停着做事时不标（用户 2026-12-16）。"""
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"没有图形界面：{e}")
+        root.withdraw()
+        import tempfile
+        from unittest import mock
+        from arkautoplay import panel as P
+        from arkautoplay import winapi
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", lambda *_a: Path(d)), \
+                mock.patch.object(P.Panel, "connect", lambda self: None), \
+                mock.patch.object(winapi, "cursor_in_corner", lambda px=5: False), \
+                mock.patch.object(winapi, "key_pressed", lambda k: False):
+            ax = Path(d) / "pause.txt"
+            ax.write_text("卡栏: 伊内丝\n100 部署 伊内丝 D5 右\n300 暂停\n500 技能 D5\n", encoding="utf-8")
+            p = P.Panel(root)
+            p.v_axis.set(str(ax))
+            p.v_mode.set("dry")
+            p.start()
+            shown, t0 = set(), time.time()
+            while p.worker is not None and time.time() - t0 < 60:
+                root.update()
+                shown.add((p.status.get("state"), p.v_clock.get()))
+                time.sleep(0.02)
+            root.update()
+            text = p.logbox.get("1.0", "end")
+            p.close()
+        self.assertIn("结果：完成", text)
+        self.assertTrue(any(s == "暂停中" and "第 300 帧" in c and "〔主动暂停〕" in c for s, c in shown), shown)
+        self.assertFalse(any(s == "执行" and "〔主动暂停〕" in c for s, c in shown))
+
     def test_runs_the_axis_it_checked_even_if_the_file_changes_before_the_run(self):
         """Dot 2026-12-12：点“开始”时先读轴、检查、等人确认，以前真正开跑时又按路径重读一遍；这中间（确认框开着的时候）
         文件被另存成另一条合法的轴，跑的就是没检查、没确认过的那条。现在跑检查过的那一份。"""

@@ -418,6 +418,8 @@ class Panel:
                 self.v_clock.set("时钟：读不到，截图没有更新")
             elif r.frame is not None:
                 st = "暂停" if r.paused else ("运行" if r.paused is False else "")
+                if self.worker is not None and self.status.get("player_pause"):   # 玩家自己暂停的、轴里的“暂停”（用户 2026-12-16）
+                    st = "〔主动暂停〕"
                 self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
             else:
                 self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")

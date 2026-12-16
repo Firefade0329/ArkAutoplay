@@ -208,7 +208,8 @@ RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的�
 LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么久才锁定（_wait_battle）
 LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
-DRY_PLAYER_S = 1.5                  # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
+PLAYER_PAUSE_S = 0.5                # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
+DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
@@ -430,7 +431,11 @@ class Executor:
         while True:
             self._check_stop()
             r = self._read()
-            self._status(frame=r.frame, source=r.source)
+            # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
+            # 只看“说暂停”不够：选中单位的慢动作印章条也变暗，可帧还在慢慢走
+            held = (r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
+                    and time.perf_counter() - still_t >= PLAYER_PAUSE_S)
+            self._status(frame=r.frame, source=r.source, player_pause=held)
             if r.frame is not None:
                 last_none = None
                 if self._seg is None and r.frame >= 1 and r.paused is False and r.source.startswith("orange"):
@@ -442,9 +447,9 @@ class Executor:
                 if r.frame != still_f:
                     still_f, still_t, said_t = r.frame, now, None
                 elif now - still_t >= 10 and (said_t is None or now - said_t >= 10):   # 停帧时每 10 秒说一句（第四轮审计 F21）
-                    said_t = now
-                    self.log(f"时钟停在第 {r.frame} 帧已经 {now - still_t:.0f} 秒（{'暂停中' if r.paused else '没在走'}，来源 {r.source}），"
-                             f"在等第 {frame} 帧；游戏暂停着的话手动取消暂停")
+                    said_t = now                              # 玩家自己暂停的：面板顶上标着〔主动暂停〕，停了多久只写日志文件（用户 2026-12-16）
+                    self.log((Detail if r.paused is True else str)(f"时钟停在第 {r.frame} 帧已经 {now - still_t:.0f} 秒（{'暂停中' if r.paused else '没在走'}，来源 {r.source}），"
+                             f"在等第 {frame} 帧；游戏暂停着的话手动取消暂停"))
             else:
                 last_none = last_none or time.perf_counter()
                 if time.perf_counter() - last_none > 5:
@@ -657,15 +662,16 @@ class Executor:
         和玩家中途自己按暂停一样：等多久都行，急停照样管用；不发任何输入。读不到时钟不算数（窗口最小化、被挡住），
         只有时钟说不在战斗了连着 5 秒才停（这一局没了）；帧倒退（重开、退出）照旧由 _read 停下。返回明细里记的那一笔。"""
         self.state = "暂停中"
-        self._status(frame=at)
+        self._status(frame=at, player_pause=True)
         self.log(f"  已暂停在第 {at} 帧：在游戏里按{self._pk()}继续，程序接着往下打")
         t0 = time.perf_counter()
         idle_since, faked = None, False
         while True:
             self._check_stop()
             r = self._read()
-            self._status(frame=r.frame, source=r.source)
-            if r.frame is not None and r.frame > at:
+            moved = r.frame is not None and r.frame > at
+            self._status(frame=r.frame, source=r.source, player_pause=not moved)
+            if moved:
                 break
             if r.source == "fake" and not faked and time.perf_counter() - t0 > DRY_PLAYER_S:   # 离线演练没有玩家：装作玩家停一会儿再继续
                 faked = True                                   # 只拨一次
