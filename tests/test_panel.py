@@ -537,6 +537,12 @@ class NextRound(unittest.TestCase):
         self.assertEqual(len(self.started), 1)
         self.assertIn("轴读不了", self.log())
 
+    def test_a_stop_tells_how_to_send_the_logs_back(self):
+        """用户 2026-12-16：视窗日志精简了，停下时结果和“怎么把日志发回来”的指引还是要在视窗里。"""
+        self.play()
+        self.assertIn("结果：停止：时钟帧倒退了", self.log())
+        self.assertIn("点上面的“打包日志”", self.log())
+
     def test_axis_check_shows_only_what_failed(self):
         """用户 2026-12-16：载入轴时提示不进视窗；没过关只列没过关的原因，过关了报一句读到了什么。"""
         self.axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n10 撤退 5,5\n", encoding="utf-8")   # 撤退空格子：只是提示
