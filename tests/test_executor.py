@@ -496,6 +496,111 @@ class LastPause(unittest.TestCase):
             self.assertEqual(ex.end, "crash")
 
 
+class DimClock(FakeClock):
+    """拿着卡 / 单位的子弹时间：游戏在跑，时钟却说“暂停”（印章条变暗），帧走得慢。dim 由 TakeInput 开关。"""
+    dim = False
+
+    def latest(self):
+        r = super().latest()
+        if self.dim and not self._paused:
+            return Reading(r.frame, True, r.in_battle, r.source, r.t, r.note)
+        return r
+
+
+class TakeInput(NullInput):
+    """点一下卡（原地 down+up）、点住单位（触摸点格子）就进子弹时间；点空白处（click）放下、按技能 / 撤退键就出来。
+    拖卡部署（down 和 up 不在一处）不算。"""
+    def _slow(self, on):
+        self.fake.dim = on
+        self.fake.speed = 1.5 if on else 6.0                 # 子弹时间走得慢
+
+    def down(self, x, y, force=False):
+        super().down(x, y, force)
+        self._at = (round(x), round(y))
+
+    def up(self, x, y):
+        super().up(x, y)
+        if getattr(self, "_at", None) == (round(x), round(y)):
+            self._slow(True)
+
+    def touch_tap(self, x, y, toggles_pause=False, force=False):
+        super().touch_tap(x, y, toggles_pause, force)
+        if not toggles_pause:
+            self._slow(True)
+
+    def key(self, name, hold_ms=30, force=False):
+        super().key(name, hold_ms, force)
+        if name in ("e", "q"):
+            self._slow(False)
+
+    def click(self, x, y, hold_ms=40):
+        super().click(x, y, hold_ms)
+        self._slow(False)
+        self.records.append(("released_at", round(x), round(y)))
+
+
+class Take(unittest.TestCase):
+    """拿取（用户 2026-12-16）：到点拿起卡 / 点住单位，继续进子弹时间；到下一组先暂停、点空白处放下，再做下一组。"""
+
+    def go(self, text, **kw):
+        ck = DimClock(speed=6.0)
+        return run(text, clock=ck, inp_cls=TakeInput, **kw)
+
+    def release_point(self, ex_settings=None):
+        from arkautoplay.executor import take_release_point
+        from arkautoplay.hud import Hud
+        x, y = take_release_point(Hud(1920, 1080, Settings(**FAST).ui_percent))
+        return ("released_at", round(x), round(y))
+
+    def test_card_is_taken_held_in_bullet_time_and_released_before_the_next_step(self):
+        rep, inp, ck, logs = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 160])
+        take = rep["groups"][0]["steps"][0]
+        self.assertEqual((take["take"], take["card_slot"]), ("card", 1))               # 伊内丝在右数第 2 张
+        rec = inp.records
+        i = rec.index(self.release_point())
+        self.assertGreater(i, rec.index(("down", *take["card_at"])))                    # 先拿卡
+        self.assertLess(i, max(k for k, r in enumerate(rec) if r[0] == "down"))        # 放下以后才拖卡部署
+        self.assertTrue(any("[2] 40 - 拿取 伊内丝" in s for s in logs))
+        self.assertFalse(ck.dim)
+
+    def test_last_step_take_stays_held_and_paused(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 卡位1\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(ck.latest().paused and ck._paused)
+        self.assertTrue(ck.dim)                                                         # 还拿着
+        self.assertNotIn(self.release_point(), inp.records)
+
+    def test_next_step_near_releases_without_resuming(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n44 部署 伊内丝 D5 右\n", lead=2)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn(self.release_point(), inp.records)
+        self.assertEqual(rep["groups"][1]["at"], 44)
+        self.assertNotIn("paused_at", rep["groups"][1])                                 # 没继续再暂停
+
+    def test_take_then_pause_waits_for_the_player_after_releasing(self):
+        rep, inp, ck, logs = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n160 暂停\n220 部署 伊内丝 D5 右\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn(self.release_point(), inp.records)
+        self.assertIn("player_pause", rep["groups"][1])
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 160, 220])
+
+    def test_unit_on_a_tile(self):
+        rep, inp, _, _ = self.go("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n100 拿取 D5\n200 撤退 D5\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(rep["groups"][1]["steps"][0]["take"], "tile")
+        self.assertIn(self.release_point(), inp.records)
+        self.assertEqual(inp.records.count(("key", "q")), 1)
+
+    def test_check_wants_take_last_in_its_frame(self):
+        ax = make_axis("卡栏: 伊内丝\n40 拿取 伊内丝\n同帧 部署 伊内丝 D5 右\n")
+        errs, _ = check_axis(ax, load_stage(ax.level_id), Names.default())
+        self.assertTrue(any("拿取要是这一帧的最后一步" in e for e in errs), errs)
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n同帧 拿取 D5\n")
+        self.assertEqual(check_axis(ax, load_stage(ax.level_id), Names.default())[0], [])
+
+
 class DroppedKeys(NullInput):
     def __init__(self, ck):
         super().__init__(ck, drop_keys=True)

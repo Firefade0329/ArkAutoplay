@@ -263,6 +263,38 @@ class Files(unittest.TestCase):
         with self.assertRaises(AX.AxisError):
             AX.load(c, self.names)
 
+    def test_take_action(self):
+        """拿取 / 抓取：格子、卡位N、干员名三选一；多写、少写、写朝向都报错。文本、表格都认，转回文本一样。"""
+        from arkautoplay.caller import call_lines
+        p = self.d / "t.txt"
+        p.write_text("卡栏: 伊内丝 可露希尔\n6 部署 伊内丝 D5 右\n10 拿取 D5  # 看血\n20 抓取 卡位2\n30 拿取 可露\n",
+                     encoding="utf-8")
+        ax = AX.load(p, self.names)
+        s = ax.steps
+        self.assertEqual([x.op for x in s], ["deploy", "take", "take", "take"])
+        self.assertEqual([x.take_kind() for x in s[1:]], ["tile", "slot", "card"])
+        self.assertEqual((s[1].col, s[1].row, s[1].note), (s[0].col, s[0].row, "看血"))
+        self.assertEqual((s[2].slot, s[2].card, s[3].card), (1, None, self.names.resolve("可露希尔")))
+        self.assertEqual([x.log_line(self.names) for x in s[1:]],
+                         ["[3] 10 - 拿取 D5", "[4] 20 - 拿取 卡位2", "[5] 30 - 拿取 可露"])
+        self.assertEqual(s[3].text(self.names), "拿取 可露希尔")
+        self.assertEqual([t for _, t in call_lines(ax, self.names)[1:]], [["拿取 D5"], ["拿取 右数第2张"], ["拿取 可露希尔"]])
+        back = self.d / "tb.txt"
+        back.write_text(AX.dump_text(ax, self.names), encoding="utf-8")
+        key = lambda a: [(x.frame, x.op, x.col, x.row, x.slot, x.card) for x in a.steps]  # noqa: E731
+        self.assertEqual(key(AX.load(back, self.names)), key(ax))
+        for bad in ("10 拿取\n", "10 拿取 伊内丝 卡位2\n", "10 拿取 D5 卡位1\n", "10 拿取 D5 右\n", "10 拿取 伊内丝 可露\n"):
+            p.write_text("卡栏: 伊内丝\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError, msg=bad):
+                AX.load(p, self.names)
+        c = self.d / "t.csv"
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,卡位\n10,拿取,,D5,,\n20,抓取,,,,2\n30,拿取,伊内丝,,,\n", encoding="utf-8")
+        self.assertEqual([x.take_kind() for x in AX.load(c, self.names).steps], ["tile", "slot", "card"])
+        for bad in ("10,拿取,伊内丝,D5,,\n", "10,拿取,,,,\n", "10,拿取,,D5,右,\n"):
+            c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,卡位\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError, msg=bad):
+                AX.load(c, self.names)
+
     def test_log_line(self):
         """执行时的日志行：[行号] 时间原文 - 动作 对象 格子原文 - 朝向（没有的部分不写）。"""
         p = self.d / "l.txt"

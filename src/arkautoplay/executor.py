@@ -14,6 +14,8 @@
      有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
 5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
    最后一组做完不按继续：游戏留在暂停，再报完成。
+   这一组最后一步是“拿取”（拿起卡 / 点住单位）：拿着继续，子弹时间；下一组到点先暂停（只看帧停没停），暂停中点空白处
+   放下（take_release_point），再照常步进、做下一组。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里每步只写一行 `[行号] 时间原文 - 动作 对象 格子 - 朝向`（Step.log_line），意思是“已发输入”：游戏有没有真的做成，程序核对不了。
 
@@ -92,6 +94,14 @@ JOY_RADIUS_PX = 213.0
 JOY_PICK_PX = 0.5 * JOY_RADIUS_PX
 SWIPE_MIN_PX = 130.0            # 被画面边缘截短后低于这个就不划（106.5 再留余量）
 SCREEN_DIR = {"up": (0.0, -1.0), "right": (1.0, 0.0), "down": (0.0, 1.0), "left": (-1.0, 0.0)}   # 截图坐标：y 向下
+
+
+def take_release_point(hud):
+    """拿取以后放下用的空白处（用户 2026-12-16 提的位置）：画面最右边往左 30 参考像素、离底边两个卡高。
+    1920×1080、界面缩放 90% 是 (1890, 749)：在费用数字（y≈790–850）上面、暂停 / 倍速键（y≈50–130）下面，右边贴边，
+    普通视角下一般是地图边上的空地。暂停中点场上单位选不中，点到单位上也不会选中它（推断，同 _select_unit 的依据）。"""
+    from arkautoplay.hud import CARD_H
+    return hud.w - 30.0 * hud.s, hud.h - 2.0 * CARD_H * hud.k
 
 
 def direction_swipe(pr, col, row, direction, length_px, w, h):
@@ -209,7 +219,11 @@ RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的�
 LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么久才锁定（_wait_battle）
 LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
-PLAYER_PAUSE_S = 0.5               # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
+TAKE_RESUME_S = 2.0                 # 拿取后按继续：最多等这么久看帧动（子弹时间走得慢）；没动只写日志
+TAKE_STILL_S = 0.6                  # 子弹时间里按了暂停：帧连着这么久不动才算停住（慢动作里帧本来就隔得久，没实测）
+TAKE_PAUSE_MAX_S = 3.0              # 子弹时间里按了暂停：这么久还停不住就停下
+TAKE_RELEASE_WAIT_MS = 300          # 点空白处放下以后等镜头转回普通视角（没实测）
+PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
@@ -279,7 +293,8 @@ class Executor:
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
         self.lags_new = 0                                   # 这一局量到几次暂停延迟（有新的才存，cli.save_lags）
         self._pressed_pause = False
-        self._fast_ready = False                            # 快速拖卡：侧视标定已经试过（过没过都算）
+        self._slow = False                                  # 拿着卡 / 单位在子弹时间里：时钟说“暂停”、帧在慢慢走，不算玩家暂停
+        self._fast_ready = False                           # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
         self._seg = None                                    # 这段运行的起点（帧, 时刻, 来源）：记日志、估倍速（_end_segment）
         self._src0 = None                                   # 时钟来源（锁定时的；之后第一次读到印章条就改成印章条）：从印章条退回费用条就停
@@ -434,7 +449,7 @@ class Executor:
             r = self._read()
             # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
             # 只看“说暂停”不够：选中单位的慢动作印章条也变暗，可帧还在慢慢走
-            held = (r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
+            held = (not self._slow and r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
                     and time.perf_counter() - still_t >= PLAYER_PAUSE_S)
             self._status(frame=r.frame, source=r.source, player_pause=held)
             if r.frame is not None:
@@ -657,6 +672,97 @@ class Executor:
         r = self._read()
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
+
+    # —— 拿取（用户 2026-12-16）：拿起卡 / 点住单位，子弹时间一直到下一组；到了先暂停、点空白处放下，再做下一组 ——
+    # 子弹时间里时钟也说“暂停”（印章条变暗），帧还在慢慢走：这三步都只看帧动没动，不看时钟的暂停标志。
+    def _take(self, st, rec):
+        """暂停中拿起卡（点一下卡）或选中格子上的单位。之后游戏还停着，run 里按继续进子弹时间。"""
+        w, h = self._wh()
+        hud = self._hud(w, h)
+        kind = st.take_kind()
+        rec["take"] = kind
+        if kind == "tile":                                    # 场上的单位：和技能 / 撤退一样一瞬间取消暂停去点（暂停中点不中）
+            p = CAM.Projector(self.stage, w, h).tile(st.col, st.row)
+            f = self._select_unit(p)
+            rec["click_at"] = [round(p[0]), round(p[1])]
+            if f is not None:
+                rec["select_frame"] = f
+                if self._cur is not None and f != self._cur:
+                    self.log(Detail(f"  选中单位时游戏走了 {f - self._cur} 帧（{self._cur} → {f}）"))
+                    self._cur = f
+                    if 0 <= self.s.max_late < f - self._target:
+                        raise Abort(f"选中单位后已经超过目标帧 {f - self._target} 帧，停下", "late")
+            return
+        img = self._shot()
+        self.bar.at(self._cur)
+        if kind == "slot":
+            slot, cw, how = self._written_slot(st, img)
+        else:
+            if self.s.simple:
+                raise StepError(f"简易模式拿卡要写卡位，第 {st.line} 行（{self._step_text(st)}）没写")
+            slot, cw, how = self._find_card(st.card, img)
+        if slot is None:
+            raise StepError(f"卡栏上找不到 {self._name(st.card)}（召唤物用完、主人还没上场，或者“卡栏:”写得不对）")
+        a = hud.card_center(slot, cw)
+        self.inp.move(*a)
+        self._sleep(30)
+        self.inp.down(*a)
+        self.inp.up(*a)                                       # 点一下：卡拿在手上，镜头转侧视（不拖，不会放下）
+        self._sleep(self.s.hold_wait_ms)
+        rec.update(card_slot=slot, card_how=how, card_at=[round(a[0]), round(a[1])],
+                   card_width=None if cw is None else round(float(cw), 1))
+
+    def _resume_take(self, cur):
+        """拿着继续：按一下暂停键，游戏进子弹时间。等最多 TAKE_RESUME_S 看到帧往前走；没看到只写日志、接着等下一组
+        （子弹时间走得慢；游戏真停着的话等下一组那里每 10 秒说一句）。这段慢动作不拿来估倍速。"""
+        self._gate("继续（拿着）", paused_at=cur)
+        self.inp.key(self.s.pause_key)
+        self._seg = None
+        self._slow = True
+        t_end = time.perf_counter() + TAKE_RESUME_S
+        while time.perf_counter() < t_end:
+            self._check_stop()
+            r = self._read()
+            if r.frame is not None and r.frame > cur:
+                self.log(Detail(f"  拿着继续了：子弹时间，第 {cur} → {r.frame} 帧"))
+                return
+            time.sleep(0.01)
+        self.log(f"  拿着按了{self._pk()}继续，{TAKE_RESUME_S:g} 秒没看到帧走（第 {cur} 帧）；接着等下一组")
+
+    def _pause_take(self):
+        """子弹时间里到点了：按一下暂停键，帧连着 TAKE_STILL_S 不动才算停住（时钟的暂停标志这时不可信）。
+        TAKE_PAUSE_MAX_S 内停不住就停下。不算进提前量（慢动作里的暂停延迟和平时不一样）。"""
+        self._gate("暂停（拿着）")
+        self.inp.key(self.s.pause_key)
+        self._pressed_pause = False
+        t0 = time.perf_counter()
+        last_f, since = None, None
+        while time.perf_counter() - t0 < TAKE_PAUSE_MAX_S:
+            self._check_stop()
+            r = self._read()
+            now = time.perf_counter()
+            if r.frame is not None and now - t0 >= self.s.settle_guard_ms / 1000.0:
+                if r.frame != last_f:
+                    last_f, since = r.frame, now
+                elif now - since >= TAKE_STILL_S:
+                    self._slow = False
+                    return r.frame
+            time.sleep(0.01)
+        raise Abort(f"拿着到点按了{self._pk()}，{TAKE_PAUSE_MAX_S:g} 秒里帧一直在动（第 {last_f} 帧），游戏没停住，停下")
+
+    def _release_take(self, cur):
+        """暂停中点空白处：放下拿着的卡、关掉单位面板，镜头回到普通视角。点在右边贴边、卡栏两倍高的地方
+        （TAKE_RELEASE_AT 的说明）。暂停中点场上单位选不中，所以点到单位上也不会选中它。返回点完以后停在第几帧。"""
+        self._slow = False
+        w, h = self._wh()
+        hud = self._hud(w, h)
+        p = take_release_point(hud)
+        self._gate("放下拿着的", paused_at=cur)
+        self.inp.click(*p)
+        self._sleep(TAKE_RELEASE_WAIT_MS)
+        r = self._gate("放下以后", paused_at=cur)
+        self.log(Detail(f"  点空白处 ({round(p[0])},{round(p[1])}) 放下拿着的，停在第 {r.frame} 帧"))
+        return r.frame
 
     def _wait_player(self, at):
         """轴里的“暂停”：游戏停在第 at 帧，程序不按继续，等玩家自己在游戏里继续（看到帧往前走）。
@@ -1336,6 +1442,8 @@ class Executor:
             rec["frame_before"] = r.frame
             if st.op == "deploy":
                 self._deploy(st, rec)
+            elif st.op == "take":
+                self._take(st, rec)
             else:
                 self._select(st, self.s.skill_key if st.op == "skill" else self.s.retreat_key, rec)
         except BaseException:
@@ -1453,12 +1561,14 @@ class Executor:
             start = self._choose_start(cur)
             prep = getattr(self.inp, "prepare_touch", None)
             if (prep and self.s.select_mode == "touch"
-                    and any(s.op in ("skill", "retreat") for _, g in self.groups[start:] for s in g)):
+                    and any(s.op in ("skill", "retreat") or (s.op == "take" and s.take_kind() == "tile")
+                            for _, g in self.groups[start:] for s in g)):
                 try:                                          # 开跑前先初始化触摸注入，别拖到第一次选中那一瞬间
                     prep()
                 except OSError as e:
                     raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             paused = False
+            taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、点空白处放下，再步进
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
                 f, steps = self.groups[gi]
@@ -1479,17 +1589,20 @@ class Executor:
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
-                    if (r0.paused is True and r0.frame is not None and r0.frame >= 1
+                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
                     else:
                         seen = self._wait_until(trigger)
-                    cur = self._pause_now()
+                    cur = self._pause_take() if taking else self._pause_now()
                     paused = True
                     rec.update(lead=self.lead, trigger_seen=seen, paused_at=cur)
                     if self._pressed_pause:                       # 本来就停着（开局、手动暂停）不算延迟
                         base = trigger if seen - trigger <= 2 else seen   # 开始等时已经过了触发点：从读到的帧算
                         self._note_lag(cur - base, tag)
+                if taking:                                    # 暂停中点空白处放下拿着的卡 / 关掉单位面板，再步进、做这一组
+                    cur = self._release_take(cur)
+                    taking = False
                 try:
                     cur = self._step_to(target, cur)
                 finally:                                          # 步进中途停下也要记：查原因正要看这一组（真机 2026-12-14 三次都缺）
@@ -1505,7 +1618,7 @@ class Executor:
                     self.log(Detail(msg, brief=msg if too_late else None))   # 不停的话视窗里并进下面的组标题；要停就在这里说是哪一组
                     if too_late:
                         raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
-                if not self.learned and any(s.op == "deploy" for s in steps):
+                if not self.learned and any(s.op == "deploy" or (s.op == "take" and s.take_kind() == "card") for s in steps):
                     self._learn_cards()
                 # 视窗里只留组号（“从第几组”接着跑要用）和超了几帧；帧、步进次数、间隔写日志文件（用户 2026-12-16）
                 self.log(Detail(f"{tag} 第 {target} 帧" + (f"（轴里 {f}，加偏移 {target - f}）" if target != f else "")
@@ -1524,7 +1637,14 @@ class Executor:
                     continue
                 near = max(self.lead + self.s.lead_margin, self.s.near_frames)
                 if gi + 1 >= end:
-                    continue                                  # 最后一组：做完不按继续，游戏留在暂停再报完成（用户 2026-12-16）
+                    continue                                  # 最后一组：做完不按继续，游戏留在暂停再报完成（用户 2026-12-16）；拿取的话还拿着、侧视
+                if steps[-1].op == "take":                    # 拿取（用户 2026-12-16）：拿着继续，子弹时间一直到下一组
+                    taking = True
+                    if self.target_of(self.groups[gi + 1][0]) - cur <= near:
+                        continue                              # 下一组很近：不继续，下一组开头直接放下再步进
+                    self._resume_take(cur)
+                    paused = False
+                    continue
                 if self.target_of(self.groups[gi + 1][0]) - cur <= near:
                     continue                                  # 下一组很近（near_frames 或 提前量 + margin 以内）：不取消暂停，直接步进过去
                 self._resume()

@@ -79,11 +79,31 @@ def check_axis(ax, stage, names, trace=None, simple=False):
     dirs = {}                                                    # 表里没有的卡 → {写了朝向的行, 没写的行}
     nodir = {}                                                   # 游戏不让选朝向、轴里却写了的卡 → 行号
     for f, steps in ax.groups():
+        takes = [s for s in steps if s.op == "take"]
+        if takes and (steps[-1].op != "take" or len(takes) > 1 or any(s.op == "pause" for s in steps)):
+            errs.append(f"第 {takes[0].line} 行（{AX.fmt_time(f)}，拿取）：拿取要是这一帧的最后一步，同一帧不能再有拿取或暂停"
+                        "（拿着就进子弹时间，一直到下一个时间点）")
         for s in steps:
             where = f"第 {s.line} 行（{AX.fmt_time(s.frame)}，{s.text(names)}）"
             if AX.TODO_MARK in s.note:
                 errs.append(f"{where}：注释里有“{AX.TODO_MARK}”——原表这一步有条件或顺延，帧不可信；改成实际执行的帧后删掉这个标记")
             if s.op == "pause":                                  # 暂停没有格子、不动卡栏
+                continue
+            if s.op == "take":                                   # 拿取：不动卡栏；拿卡核对卡在不在，拿单位核对格子
+                kind = s.take_kind()
+                if kind == "tile":
+                    if not (0 <= s.col < stage.width and 0 <= s.row < stage.height):
+                        errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
+                    elif not simple and (s.col, s.row) not in bar.on_tile:
+                        warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位")
+                elif kind == "card":
+                    bar.at(s.frame)
+                    if simple:
+                        errs.append(f"{where}：简易模式拿卡要写卡位（卡位N），不写名字")
+                    elif s.card not in known:
+                        errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
+                    elif bar.slot_of(s.card) is None:
+                        warns.append(f"{where}：按记账这时卡栏上没有 {names.display(s.card)}；照轴执行，实战按截图找卡，找不到这步停下")
                 continue
             if s.op == "deploy":
                 need = names.needs_direction(s.card)
@@ -177,7 +197,7 @@ def cmd_check(a):
             print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
                   "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
         for s in ax.steps:
-            if s.op == "pause":
+            if s.op == "pause" or (s.op == "take" and s.col is None):
                 print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names)}")
                 continue
             print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")

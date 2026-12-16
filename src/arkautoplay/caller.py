@@ -60,6 +60,12 @@ def call_lines(axis, names=None, shift=0):
             if st.op == "pause":                          # 报轴不发输入：提示玩家自己在这一帧暂停
                 texts.append("暂停")
                 continue
+            if st.op == "take":                           # 拿取：格子照原文写，卡位写“右数第N张”，名字照写
+                k = st.take_kind()
+                obj = cell_text(st) if k == "tile" else (f"右数第{st.slot + 1}张" if k == "slot"
+                                                          else (names.display(st.card) if names else st.card))
+                texts.append(f"拿取 {obj}")
+                continue
             tile = (st.col, st.row)
             bar.at(f)
             card = st.card or bar.on_tile.get(tile)
