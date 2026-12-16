@@ -37,8 +37,15 @@ class PanelDry(unittest.TestCase):
             root.update()
             text = p.logbox.get("1.0", "end")
             p.close()
+            logged = next(Path(d).glob("run-*-dry.txt")).read_text(encoding="utf-8")
         self.assertIn("结果：完成", text)
         self.assertIn("] 00:14:18 - 部署 可露希尔 D4 - 上", text)
+        # 用户 2026-12-16：视窗只给人看必要的；排查用的细节照样写日志文件
+        for detail in ("[只演示]", "步进了", "卡：记账", "ArkAutoplay 0"):
+            self.assertNotIn(detail, text)
+            self.assertIn(detail, logged)
+        self.assertIn("[组 3/4]\n", text)                               # 组号留着（“从第几组”接着跑要用）
+        self.assertIn("] 00:14:18 - 部署 可露希尔 D4 - 上", logged)
 
     def test_runs_the_axis_it_checked_even_if_the_file_changes_before_the_run(self):
         """Dot 2026-12-12：点“开始”时先读轴、检查、等人确认，以前真正开跑时又按路径重读一遍；这中间（确认框开着的时候）
@@ -529,6 +536,21 @@ class NextRound(unittest.TestCase):
         self.restart()
         self.assertEqual(len(self.started), 1)
         self.assertIn("轴读不了", self.log())
+
+    def test_axis_check_shows_only_what_failed(self):
+        """用户 2026-12-16：载入轴时提示不进视窗；没过关只列没过关的原因，过关了报一句读到了什么。"""
+        self.axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n10 撤退 5,5\n", encoding="utf-8")   # 撤退空格子：只是提示
+        self.p.check_axis()
+        self.settle()
+        self.assertNotIn("提示：", self.log())
+        self.assertIn("轴 轴.txt：2 步 / 2 组", self.log())
+        self.p.logbox.delete("1.0", "end")
+        self.axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右  # 【待改】\n10 撤退 5,5\n", encoding="utf-8")
+        self.p.check_axis()
+        self.settle()
+        self.assertIn("问题：", self.log())
+        self.assertNotIn("提示：", self.log())
+        self.assertNotIn("轴 轴.txt：", self.log())
 
     def test_call_window_follows_the_run(self):
         from arkautoplay import caller, cli, winapi

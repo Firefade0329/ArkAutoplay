@@ -24,6 +24,7 @@ from tkinter.scrolledtext import ScrolledText
 
 from arkautoplay import axis as AX
 from arkautoplay.caller import left_text, time_text
+from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
 from arkautoplay.rounds import FrameTrack
 
@@ -275,7 +276,9 @@ class Panel:
             return default
 
     def log(self, s):
-        self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
+        s = shown(s)                                              # 排查用的（Detail）不进视窗，只写日志文件（runlog）
+        if s is not None:
+            self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
 
     def _start_hotkey(self):
         """急停看门：只在“开始”以后管用（空闲时按了也不算、不刷日志）；急停键只在游戏或面板在前台时算数。
@@ -545,14 +548,13 @@ class Panel:
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
             return None
-        errs, warns = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
-        self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
-        for w in warns[:20]:
-            self.log("提示：" + w)
-        if len(warns) > 20:
-            self.log(f"……还有 {len(warns) - 20} 条提示（命令行 check 能看全）")
+        errs, _ = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
+        # 提示（warns）不进视窗（用户 2026-12-16：一条轴能刷出二三十条，队友看不过来）；开跑时写进日志文件，命令行 check 能看全。
+        # 没过关只列原因，过关了报一句读到了什么。
         for e in errs:
             self.log("问题：" + e)
+        if not errs:
+            self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
         if not errs and ax.groups():
             f, steps = ax.groups()[0]
             self.v_next.set(f"下一步：第 {f} 帧 " + "；".join(s.text(names) for s in steps))
@@ -658,7 +660,7 @@ class Panel:
             except (OSError, ValueError):
                 pass
 
-        runlog(f"ArkAutoplay {build_label()}")                # 每次运行的日志开头都写是哪一版（命令行那边也写）
+        runlog(Detail(f"ArkAutoplay {build_label()}"))             # 每次运行的日志开头都写是哪一版（命令行那边也写）
         cleanup = None
         try:
             ex, cleanup = build_run(path, mode, s, runlog, self._on_status, self.stop_event,

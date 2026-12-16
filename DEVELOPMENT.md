@@ -42,6 +42,7 @@
 | `gamesettings.py` | 从注册表读游戏自己存的按键和帧率（几个区服） |
 | `feedback.py` | `pack-logs`：把一次或几次运行的日志、截图、轴打成一个包，换掉本机路径 |
 | `imgio.py` | 读写 PNG、在图上画线画字（不依赖图片库） |
+| `logtext.py` | 日志分两级：`log(Detail("全文"))` 是排查用的，只写日志文件、不进面板视窗；`Detail("全文", brief="短的")` 视窗里显示短的。命令行照旧全打。新加日志时想一下队友要不要看到 |
 | `stagegen.py` | 从游戏数据的关卡 JSON 生成 `data/stages/` 里的关卡几何 |
 | `cli.py` | 命令行；`panel.py` 小面板；`selftest.py` 自检；`paths.py` 源码 / 打包两种运行方式的路径 |
 

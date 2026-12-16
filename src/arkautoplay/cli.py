@@ -18,6 +18,7 @@ from pathlib import Path
 from arkautoplay import __version__
 from arkautoplay import axis as AX
 from arkautoplay import camera as CAM
+from arkautoplay.logtext import Detail
 from arkautoplay.names import Names
 from arkautoplay.paths import DATA, stage_file, work_dir
 
@@ -49,10 +50,10 @@ def load_side_pose(w, h, log=print, level_id=None):
         return None
     try:
         pose, meta = CAM.load_pose(p, w, h, level_id)
-        log(f"用侧视标定 {p}（{meta.get('how', '')}）")
+        log(Detail(f"用侧视标定 {p}（{meta.get('how', '')}）"))
         return pose
     except (ValueError, KeyError) as e:
-        log(f"侧视标定没用上：{e}")
+        log(Detail(f"侧视标定没用上：{e}"))
         return None
 
 
@@ -580,12 +581,12 @@ def _apply_game_keys(settings, g, log, info):
             raise SystemExit(f"游戏里“{name}”绑的是 {key}：程序步进、选中时要用 {key} 取消暂停，会误按到{name}。先到游戏设置里换个键")
     if settings.pause_key == settings.unpause_key:
         settings.step_mode = "same_key"
-        log("注意：暂停键就是 ESC，步进改用同一个键按两下")
+        log(Detail("注意：暂停键就是 ESC，步进改用同一个键按两下"))
     if g.get("fps"):
         settings.min_gap_ms = max(settings.min_gap_ms, math.ceil(1000.0 / min(g["fps"], 120)))
     else:
         settings.min_gap_ms = max(settings.min_gap_ms, 17.0)       # 读不到帧率：按 60 帧算一个渲染帧
-        log("注意：读不到游戏帧率，步进间隔下限按 60 帧算（17 毫秒）")
+        log(Detail("注意：读不到游戏帧率，步进间隔下限按 60 帧算（17 毫秒）"))
     if info is not None:
         info["game_settings"] = {"server": g["server"], "keys": k, "source": g.get("source"), "fps": g["fps"],
                                  "vsync": g["vsync"]}
@@ -631,7 +632,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     stage = load_stage(ax.level_id)
     errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
     for w in warns:
-        log("提示：" + w)
+        log(Detail("提示：" + w))
     if errs:
         raise SystemExit("轴有问题，先改：\n" + "\n".join(errs))
     first = ax.groups()[0][0] + ax.offset + settings.frame_offset if ax.steps else 0
@@ -675,7 +676,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         cleanup.append(g.stop)
         grab = g.grab
         info["capture"] = g.mode
-        log(f"整幅截图用 {g.mode}")
+        log(Detail(f"整幅截图用 {g.mode}"))
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
         shots = work_dir("shots")
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,

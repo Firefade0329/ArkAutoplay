@@ -15,6 +15,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 
+from arkautoplay.logtext import Detail
 from arkautoplay.paths import setup_ruler_path
 
 setup_ruler_path()
@@ -231,7 +232,7 @@ class SealClock:
             self.log(self.error)
             return
         period = 1.0 / float(self.hz or profile.capture.target_hz or 60.0)
-        self.log(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}")
+        self.log(Detail(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}"))
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
