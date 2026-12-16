@@ -37,6 +37,7 @@ PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 # 时钟那一行后面的话：读印章条是正常的，不写；别的来源帧可能不准，说一声（来源的代号只记在日志里）
+ABORT_MARK = "〔意外终止〕 "               # 意外终止以后时钟行前面的标记（用户 2026-12-16）
 CLOCK_HINTS = {"costbar_fallback": "（按费用条估的）", "orange_frozen": "（印章条被挡住）"}
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
 
@@ -69,6 +70,7 @@ class Panel:
         self.clock = None
         self.ex = None
         self.worker = None
+        self.aborted = False                                  # 上一次实战 / 演练没打完就停了：时钟行标〔意外终止〕，到下一次开跑为止
         self.status = {}
         self.hotkey = None
         self.axis = None
@@ -424,6 +426,8 @@ class Panel:
             else:
                 self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")
             self._show_next(r.frame)
+        if self.aborted and self.worker is None and not self.v_clock.get().startswith(ABORT_MARK):
+            self.v_clock.set(ABORT_MARK + self.v_clock.get())   # 意外终止：顶上标出来，到下一次开跑为止（用户 2026-12-16）
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
 
@@ -691,6 +695,7 @@ class Panel:
                 winapi.bring_to_front(self.hwnd)
         self.b_start.state(["disabled"])
         self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
+        self.aborted = False
         self.worker.start()
         return ""
 
@@ -750,7 +755,8 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
-        if rep.get("result") != "完成" and self.mode != "watch" and not closing:
+        self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing   # 急停、出错、超帧……没打完的都算
+        if self.aborted:
             self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
         self.b_start.state(["!disabled"])

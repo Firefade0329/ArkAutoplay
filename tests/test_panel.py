@@ -580,6 +580,20 @@ class NextRound(unittest.TestCase):
         self.assertIn("结果：停止：时钟帧倒退了", self.log())
         self.assertIn("点上面的“打包日志”", self.log())
 
+    def test_an_unexpected_stop_is_marked_on_the_clock_line(self):
+        """用户 2026-12-16：意外终止（没打完就停了，急停也算）时钟行前面标〔意外终止〕，到下一次开跑为止；打完了不标。"""
+        def clock_line():
+            time.sleep(0.12)                                   # 等面板 0.05 秒一次的刷新跑一次
+            self.root.update()
+            return self.p.v_clock.get()
+        self.play()
+        self.assertTrue(clock_line().startswith("〔意外终止〕"), self.p.v_clock.get())
+        self.p.v_mode.set("dry")                               # 再开跑：标记清掉；这次打完了，不标
+        self.rep = {"result": "完成", "end": "done"}
+        self.p.start()
+        self.settle()
+        self.assertFalse(clock_line().startswith("〔意外终止〕"), self.p.v_clock.get())
+
     def test_axis_check_shows_only_what_failed(self):
         """用户 2026-12-16：载入轴时提示不进视窗；没过关只列没过关的原因，过关了报一句读到了什么。"""
         self.axis.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n10 撤退 5,5\n", encoding="utf-8")   # 撤退空格子：只是提示

@@ -208,7 +208,7 @@ RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的�
 LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么久才锁定（_wait_battle）
 LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
-PLAYER_PAUSE_S = 0.5                # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
+PLAYER_PAUSE_S = 0.5               # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
@@ -1118,11 +1118,43 @@ class Executor:
             self.log(Detail(f"  截图没存上：{e}"))
             return None
 
+    def _last_pause(self, img):
+        """意外停下（急停、出错、Ctrl+C 都算）以后最后试一次暂停（用户 2026-12-16）：只看停下那一刻截图右上角的暂停键——
+        两竖条（在跑）才按一次暂停键，三角（停着）、认不出（结算画面、菜单盖着、没有截图）都不按。先截图再按；按完不核对、
+        不按第二次（意外停下可能就是暂停键不起作用，用户 2026-12-16）。越过急停和甩角，不越过前台：游戏不在前台就不按（按键会发到别的窗口）。
+        时钟读数不参考：印章条被挡住时它会把停着读成在跑，见 DEVELOPMENT.md。"""
+        try:
+            if img is None:
+                self.log(Detail("  停下时没有截图，没试着暂停"))
+                return
+            h, w = img.shape[:2]
+            st, area = V.pause_state(img, self._hud(w, h))
+            self.info["stop_pause_button"] = {"state": st, "area": None if area is None else round(area)}
+            if st == "paused":
+                self.log(Detail(f"  停下时右上角是继续键（游戏停着，亮像素 {area:.0f}），没按"))
+                return
+            if st != "running":
+                self.log(f"  停下时右上角暂停键认不出来（{'' if area is None else f'亮像素 {area:.0f}，'}结算画面、菜单盖着都会这样），"
+                         f"没按{self._pk()}——请看一眼游戏是不是还在跑")
+                return
+            blocked = getattr(self.inp, "blocked", None)
+            why = blocked(force=True) if blocked is not None else None
+            if why:
+                self.log(f"  停下时游戏在跑，可{why}，没按{self._pk()}——请手动暂停")
+                return
+            self.inp.key(self.s.pause_key, force=True)
+            self.info["stop_pause_pressed"] = True
+            self.log(f"  停下时游戏在跑，按了一次{self._pk()}")
+        except Exception as e:  # noqa: BLE001              # 收尾不能再出新的错
+            self.log(f"  停下时试着暂停没成功（{e}）：游戏可能还在跑，请手动暂停")
+
     def _evidence(self, tag):
-        """停下 / 出错时留证据：一张当前画面、时钟最近的记录。"""
+        """停下 / 出错时留证据：一张当前画面、时钟最近的记录。截到的画面记在 _stop_img，给 _last_pause 看暂停键。"""
         out = {}
+        self._stop_img = None
         try:
             img = self._shot()
+            self._stop_img = img
             if img is not None:
                 p = self._save(img, tag)
                 out["screenshot"] = str(p) if p else None
@@ -1502,19 +1534,28 @@ class Executor:
             self.state = "停止"
             self.log(result)
             evidence = self._evidence("stop")
+            self._last_pause(self._stop_img)
         except StepError as e:
             result = f"出错停下（游戏留在暂停，可以手动接着打；从下一组接着跑用“从第几组”）：{e}"
             self.end = "step"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
+            self._last_pause(self._stop_img)
         except OSError as e:                                  # 系统拒绝了某个输入（以前这里不接，明细就不落盘了；审计 C02）
             result, self.end = f"出错停下：系统拒绝了输入（{e}）。游戏停没停、键有没有按着看下面的日志", "input"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
+            self._last_pause(self._stop_img)
         except BaseException:                                 # Ctrl+C、没料到的错：照原样往外抛，下面收尾时把明细存下来
             result, self.end = "中断：Ctrl+C 或程序出错，没正常收尾", "crash"
+            try:                                              # 也最后试一次暂停；这里再出什么事都不能盖掉原来那个错
+                self.log(result)
+                self._evidence("crash")
+                self._last_pause(self._stop_img)
+            except BaseException:  # noqa: BLE001
+                pass
             raise
         finally:
             self._final_release()

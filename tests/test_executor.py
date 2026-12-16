@@ -419,6 +419,81 @@ class PlayerPause(unittest.TestCase):
         self.assertEqual(ck.latest().frame, 60)                                        # 等的时候没发输入：游戏还停在那一帧
 
 
+class LastPause(unittest.TestCase):
+    """意外停下（急停、出错、Ctrl+C）以后最后试一次暂停（用户 2026-12-16）：只看停下那一刻截图右上角的暂停键。"""
+
+    def stop_while_waiting(self, states, blocked=None, grab=True, boom=None):
+        """在等第 1 组时停下（还没按过任何键）。states：依次给出的暂停键读法；boom：等的时候抛这个错，代替急停。"""
+        from arkautoplay import executor as E
+        ax = make_axis("卡栏: 伊内丝\n300 部署 伊内丝 D5 右\n")
+        ck, stop, logs = FakeClock(speed=6.0), threading.Event(), []
+        inp = NullInput(ck)
+        if blocked is not None:
+            inp.blocked = lambda force=False: blocked
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        shoot = lambda: inp.records.append(("shot",)) or img  # noqa: E731   # 截图也记进输入记录，看先后
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, shoot if grab else None, Settings(**FAST), Names.default(),
+                      logs.append, stop_event=stop, size=(1920, 1080))
+        seq = iter(states)
+        reads = []
+
+        def pause_state(_img, _hud):
+            reads.append(1)
+            return next(seq), 600.0
+        if boom is not None:
+            orig = ex._read
+
+            def read():
+                if ck.latest().frame > 60:
+                    raise boom
+                return orig()
+            ex._read = read
+        else:
+            threading.Timer(0.3, stop.set).start()
+        with mock.patch.object(E.V, "pause_state", pause_state):
+            if boom is not None:
+                with self.assertRaises(type(boom)):
+                    ex.run()
+                rep = None
+            else:
+                rep = ex.run()
+        presses = inp.records.count(("key", ex.s.pause_key))
+        self.inp = inp
+        return rep, presses, logs, ex, len(reads)
+
+    def test_running_at_the_stop_gets_one_press_and_no_check(self):
+        """先截图再按；按完不再截图核对、不按第二次（意外停下可能就是暂停键坏了，用户 2026-12-16）。"""
+        rep, presses, logs, ex, n = self.stop_while_waiting(["running"])
+        self.assertIn("急停", rep["result"])
+        self.assertEqual((presses, n), (1, 1))
+        self.assertTrue(any("按了一次" in s for s in logs), logs)
+        self.assertTrue(ex.info["stop_pause_pressed"])
+        rec = self.inp.records
+        self.assertEqual(rec[-2:], [("shot",), ("key", ex.s.pause_key)])               # 先截图再按，按完不再截图
+
+    def test_paused_or_unknown_is_not_pressed(self):
+        for st in ("paused", "unknown"):
+            _, presses, logs, _, _ = self.stop_while_waiting([st])
+            self.assertEqual(presses, 0, st)
+        self.assertTrue(any("认不出来" in s for s in logs))
+
+    def test_no_screenshot_no_press(self):
+        _, presses, _, _, n = self.stop_while_waiting([], grab=False)
+        self.assertEqual((presses, n), (0, 0))
+
+    def test_game_not_in_front_is_never_pressed(self):
+        from arkautoplay.inputs import NOT_FRONT
+        _, presses, logs, _, _ = self.stop_while_waiting(["running"], blocked=NOT_FRONT)
+        self.assertEqual(presses, 0)
+        self.assertTrue(any(NOT_FRONT in s and "请手动暂停" in s for s in logs), logs)
+
+    def test_ctrl_c_and_crashes_try_too_and_still_raise(self):
+        for boom in (KeyboardInterrupt(), ValueError("没料到的错")):
+            _, presses, _, ex, _ = self.stop_while_waiting(["running"], boom=boom)
+            self.assertEqual(presses, 1, boom)
+            self.assertEqual(ex.end, "crash")
+
+
 class DroppedKeys(NullInput):
     def __init__(self, ck):
         super().__init__(ck, drop_keys=True)
