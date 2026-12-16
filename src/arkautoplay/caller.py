@@ -57,6 +57,9 @@ def call_lines(axis, names=None, shift=0):
     for f, steps in axis.groups():
         texts = []
         for st in steps:
+            if st.op == "pause":                          # 报轴不发输入：提示玩家自己在这一帧暂停
+                texts.append("暂停")
+                continue
             tile = (st.col, st.row)
             bar.at(f)
             card = st.card or bar.on_tile.get(tile)

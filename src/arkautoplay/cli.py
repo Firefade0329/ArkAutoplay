@@ -83,6 +83,8 @@ def check_axis(ax, stage, names, trace=None, simple=False):
             where = f"第 {s.line} 行（{AX.fmt_time(s.frame)}，{s.text(names)}）"
             if AX.TODO_MARK in s.note:
                 errs.append(f"{where}：注释里有“{AX.TODO_MARK}”——原表这一步有条件或顺延，帧不可信；改成实际执行的帧后删掉这个标记")
+            if s.op == "pause":                                  # 暂停没有格子、不动卡栏
+                continue
             if s.op == "deploy":
                 need = names.needs_direction(s.card)
                 if need is True and not s.direction:
@@ -175,6 +177,9 @@ def cmd_check(a):
             print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
                   "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
         for s in ax.steps:
+            if s.op == "pause":
+                print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names)}")
+                continue
             print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")
             if s.line in trace and not simple:                # 简易模式不推算卡栏，就不列推算的那一行
                 slot, vis = trace[s.line]

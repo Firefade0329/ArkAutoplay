@@ -14,6 +14,7 @@
     00:14:19    部署   可露希尔    D4     上
     同帧        部署   指挥中心    G3
     +15         撤退               G3
+    +30         暂停                          # 停在这一帧，等玩家自己在游戏里继续（也认繁体“暫停”）
 
 时间的写法：
 - `439`、`439帧`、`f439`：绝对帧（印章费用尺上显示的“第几帧”，战斗开始为 0）；
@@ -46,7 +47,9 @@ OPS = {"部署": "deploy", "放": "deploy", "下": "deploy", "放置": "deploy",
        "技能": "skill", "开技能": "skill", "放技能": "skill", "开": "skill", "开大": "skill", "大招": "skill", "skill": "skill",
        "开s1": "skill", "开s2": "skill", "开s3": "skill", "s1": "skill", "s2": "skill", "s3": "skill",
        "撤退": "retreat", "撤": "retreat", "退": "retreat", "撤离": "retreat", "下场": "retreat", "retreat": "retreat",
-       "withdraw": "retreat"}
+       "withdraw": "retreat",
+       "暂停": "pause", "暫停": "pause", "pause": "pause"}           # 暂停：到点停在这一帧，等玩家自己在游戏里继续
+OP_CN = {"deploy": "部署", "skill": "技能", "retreat": "撤退", "pause": "暂停"}
 DIRS = {"上": "up", "u": "up", "up": "up", "↑": "up", "下": "down", "d": "down", "down": "down", "↓": "down",
         "左": "left", "l": "left", "left": "left", "←": "left", "右": "right", "r": "right", "right": "right", "→": "right"}
 DIR_CN = {"up": "上", "down": "下", "left": "左", "right": "右"}
@@ -60,9 +63,9 @@ class AxisError(ValueError):
 @dataclass
 class Step:
     frame: int
-    op: str                       # deploy / skill / retreat
-    col: int
-    row: int
+    op: str                       # deploy / skill / retreat / pause
+    col: int | None               # 暂停没有格子：col、row 是 None
+    row: int | None
     card: str | None = None       # 部署时的卡（id 或名字，读入后统一成 id）
     direction: str | None = None
     line: int = 0
@@ -73,9 +76,11 @@ class Step:
     who: str = ""                 # 对象（干员 / 卡）在轴里的原文（比如 可露、可露希尔）；没写、从引擎 JSON 转来的是空
 
     def text(self, names=None):
+        if self.op == "pause":
+            return "暂停"
         nm = names.display(self.card) if (names and self.card) else (self.card or "")
         d = DIR_CN.get(self.direction, "")
-        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
+        op = OP_CN[self.op]
         tail = "" if self.slot is None else f" 卡位{self.slot + 1}"
         return f"{op} {nm} ({self.col},{self.row}) {d}".replace("  ", " ").strip() + tail
 
@@ -85,12 +90,14 @@ class Step:
         时间、对象、格子照轴里的原文写（方便对回轴文件）；轴里没写对象就不写，没写朝向就不写“- 朝向”。
         没有原文（引擎 JSON、表格没填时间）：时间写成秒表写法、格子写成 (列,行)、对象写卡的名字。
         """
-        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
+        head = f"[{self.line}] {self.when or fmt_time(self.frame)} -"
+        if self.op == "pause":
+            return f"{head} 暂停"
+        op = OP_CN[self.op]
         nm = self.who or ((names.display(self.card) if names else self.card) if (self.card and not self.cell) else "")
         where = self.cell or f"({self.col},{self.row})"
         if self.direction:
             where += f" - {DIR_CN[self.direction]}"
-        head = f"[{self.line}] {self.when or fmt_time(self.frame)} -"
         return " ".join(x for x in (head, op, nm, where) if x)
 
 
@@ -339,13 +346,25 @@ def load_text(path, names=None, grid=None, data=None):
             note = raw.split("#", 1)[1].strip() if "#" in raw else ""
             line, card_slot = take_slot(line)
             toks = line.split()
+            if len(toks) >= 2 and OPS.get(toks[1].lower()) == "pause":   # 暂停：只写时间（用户 2026-12-16）
+                if len(toks) > 2:
+                    raise AxisError(f"暂停只写时间，后面多出来 {' '.join(toks[2:])!r}")
+                if card_slot is not None:
+                    raise AxisError("只有部署能写卡位")
+                frame = parse_time(toks[0], prev, ax.tmode)
+                ax.raw_times.append(toks[0])
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                ax.steps.append(Step(frame, "pause", None, None, line=i, note=note, when=toks[0]))
+                prev = frame
+                continue
             if len(toks) < 3:
-                raise AxisError("一步至少要写 时间 动作 格子")
+                raise AxisError("一步至少要写 时间 动作 格子（暂停只写 时间 暂停）")
             frame = parse_time(toks[0], prev, ax.tmode)
             ax.raw_times.append(toks[0])
             op = OPS.get(toks[1].lower())
             if op is None:
-                raise AxisError(f"不认识的动作 {toks[1]!r}（部署/技能/撤退）")
+                raise AxisError(f"不认识的动作 {toks[1]!r}（部署/技能/撤退/暂停）")
             rest = toks[2:]
             card = None
             who = ""
@@ -399,7 +418,7 @@ def _engine_dir(d, where, notes):
 
 def _engine_step(o, frame, i, path, notes, extra_note=""):
     op = OPS.get(str(o.get("op", "")).lower())
-    if op is None:
+    if op is None or op == "pause":                       # “暂停”是手写轴的动作；引擎表里的 pause 是什么没核对过，照旧不转
         return None
     for k in ("col", "row"):
         if not isinstance(o.get(k), int):
@@ -635,7 +654,16 @@ def load_table(path, names=None, grid=None, data=None):
                 raise AxisError("第一步没写时间")
             op = OPS.get(g("op").lower())
             if op is None:
-                raise AxisError(f"不认识的动作 {g('op')!r}（部署/技能/撤退）")
+                raise AxisError(f"不认识的动作 {g('op')!r}（部署/技能/撤退/暂停）")
+            if op == "pause":                                     # 暂停：只看时间（和备注），别的列要空着
+                extra = [g(k) for k in ("card", "tile", "col", "row", "dir", "slot") if g(k)]
+                if extra:
+                    raise AxisError(f"暂停只填时间，这一行还填了 {'、'.join(extra)}")
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                ax.steps.append(Step(frame, "pause", None, None, line=i, note=g("note"), when=when))
+                prev = frame
+                continue
             hgt = _stage_height(ax.level_id)
             if g("tile"):
                 tile = parse_tile(g("tile"), ax.grid, hgt)
@@ -707,10 +735,10 @@ def dump_text(ax, names=None, header_note=""):
     prev = None
     for s in ax.steps:
         t = "同帧" if s.frame == prev else str(s.frame)
-        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[s.op]
+        op = OP_CN[s.op]
         card = names.display(s.card) if s.card else ""
         d = DIR_CN.get(s.direction, "")
-        cols = [t.ljust(8), op, card.ljust(6) if card else "", f"{s.col},{s.row}", d,
+        cols = [t.ljust(8), op, card.ljust(6) if card else "", "" if s.op == "pause" else f"{s.col},{s.row}", d,
                 "" if s.slot is None else f"卡位{s.slot + 1}"]
         body = "  ".join(c for c in cols if c != "")
         lines.append(f"{body:<40} # {fmt_time(s.frame)}" + (f" {s.note}" if s.note else ""))

@@ -208,7 +208,8 @@ RUN_SURE_MS = 180.0                  # 按了暂停以后，这么久以后的�
 LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么久才锁定（_wait_battle）
 LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
-RESUME_OCCLUDED_WAIT_S = 1.0        # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
+DRY_PLAYER_S = 1.5                  # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
+RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
 
@@ -650,6 +651,39 @@ class Executor:
         r = self._read()
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
+
+    def _wait_player(self, at):
+        """轴里的“暂停”：游戏停在第 at 帧，程序不按继续，等玩家自己在游戏里继续（看到帧往前走）。
+        和玩家中途自己按暂停一样：等多久都行，急停照样管用；不发任何输入。读不到时钟不算数（窗口最小化、被挡住），
+        只有时钟说不在战斗了连着 5 秒才停（这一局没了）；帧倒退（重开、退出）照旧由 _read 停下。返回明细里记的那一笔。"""
+        self.state = "暂停中"
+        self._status(frame=at)
+        self.log(f"  已暂停在第 {at} 帧：在游戏里按{self._pk()}继续，程序接着往下打")
+        t0 = time.perf_counter()
+        idle_since, faked = None, False
+        while True:
+            self._check_stop()
+            r = self._read()
+            self._status(frame=r.frame, source=r.source)
+            if r.frame is not None and r.frame > at:
+                break
+            if r.source == "fake" and not faked and time.perf_counter() - t0 > DRY_PLAYER_S:   # 离线演练没有玩家：装作玩家停一会儿再继续
+                faked = True                                   # 只拨一次
+                self.log(Detail(f"  离线演练：装作玩家，{DRY_PLAYER_S:g} 秒后继续"))
+                self.clock.toggle_pause()                      # 直接拨假时钟，不是程序发的输入
+                continue
+            if r.frame is None and r.source == "idle":
+                idle_since = idle_since or time.perf_counter()
+                if time.perf_counter() - idle_since > 5:
+                    raise Abort(f"等玩家继续时这一局没了（时钟说不在战斗：{r.note}）", "battle_over")
+            else:
+                idle_since = None
+            time.sleep(0.01)
+        waited = time.perf_counter() - t0
+        self.log(Detail(f"  玩家继续了：时钟读到第 {r.frame} 帧（来源 {r.source}），停了 {waited:.1f} 秒",
+                        brief="  继续了，程序接着往下打"))
+        self._seg = (r.frame, r.t, r.source)                  # 这段运行从玩家继续那一下算（_end_segment 估倍速用）
+        return {"at": at, "resumed_frame": r.frame, "waited_s": round(waited, 1)}
 
     def _wait_occluded_resume(self, f):
         """按了继续以后印章条被挡住、帧没动：最多等 RESUME_OCCLUDED_WAIT_S，看到帧往前走（费用条推的或印章条读回来的），
@@ -1249,6 +1283,13 @@ class Executor:
     def _do(self, st):
         rec = {"line": st.line, "step": self._step_text(st)}
         shown = st.log_line(self.names)
+        if st.op == "pause":                         # 暂停：游戏已经停在这一帧了，不发输入；这一组做完不按继续（run 里 _wait_player）
+            rec.update(result="停在这一帧，等玩家继续", at=self._cur)
+            self.report[-1]["steps"].append(rec)
+            self.log(f"  {shown}")
+            if st.note:
+                self.log(f"    备注：{st.note}")
+            return
         self.state = "执行"
         self._status(doing=self._step_text(st))
         try:
@@ -1437,6 +1478,11 @@ class Executor:
                     self._do(st)
                 cur = self._cur                               # 选中单位时可能走了帧
                 self._save_report()
+                if any(s.op == "pause" for s in steps):       # 轴里的“暂停”：不按继续，等玩家自己继续（用户 2026-12-16）
+                    if gi + 1 < end:                          # 最后一组就不等了：游戏留在暂停，轴到这里结束
+                        rec["player_pause"] = self._wait_player(cur)
+                    paused = False
+                    continue
                 near = max(self.lead + self.s.lead_margin, self.s.near_frames)
                 if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= near:
                     continue                                  # 下一组很近（near_frames 或 提前量 + margin 以内）：不取消暂停，直接步进过去

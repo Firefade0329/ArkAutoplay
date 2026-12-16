@@ -127,6 +127,9 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
         bar.at(f)
         for s in steps:
             n += 1
+            if s.op == "pause":                                   # 没有格子，图上不画
+                lines.append(f"  {n}. 暂停  ← 停在这一帧，等你在游戏里继续")
+                continue
             u, v = pr.tile(s.col, s.row)
             rec = {"n": n, "frame": f, "step": s.text(names), "tile_label": team_label(s.col, s.row), "tile_px": [round(u), round(v)]}
             if s.op == "deploy":

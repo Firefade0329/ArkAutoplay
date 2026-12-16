@@ -234,6 +234,35 @@ class Files(unittest.TestCase):
         self.assertEqual(key(back), key(ax))
         self.assertEqual(back.tokens, ax.tokens)
 
+    def test_pause_action(self):
+        """暂停（简体 / 繁体）只写时间；文本、表格都认，报轴提示“暂停”，检查不拿它查格子和卡栏。"""
+        from arkautoplay.caller import call_lines
+        from arkautoplay.cli import check_axis, load_stage
+        p = self.d / "p.txt"
+        p.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n10秒0帧 暂停  # 看一眼\n同帧 暫停\n+30 技能 4,3\n", encoding="utf-8")
+        ax = AX.load(p, self.names)
+        s = ax.steps
+        self.assertEqual([x.op for x in s], ["deploy", "pause", "pause", "skill"])
+        self.assertEqual((s[1].frame, s[1].col, s[1].note), (300, None, "看一眼"))
+        self.assertEqual(s[1].log_line(self.names), "[3] 10秒0帧 - 暂停")
+        self.assertEqual(s[2].text(), "暂停")
+        self.assertEqual(check_axis(ax, load_stage(ax.level_id), self.names)[0], [])
+        self.assertEqual(call_lines(ax, self.names)[1], (300, ["暂停", "暂停"]))
+        back = self.d / "back.txt"                                                    # 转回文本再读，一样
+        back.write_text(AX.dump_text(ax, self.names), encoding="utf-8")
+        self.assertEqual([(x.frame, x.op) for x in AX.load(back, self.names).steps], [(x.frame, x.op) for x in s])
+        for bad in ("10 暂停 D5\n", "10 暂停 卡位2\n"):
+            p.write_text("卡栏: 伊内丝\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError):
+                AX.load(p, self.names)
+        c = self.d / "p.csv"
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,备注\n6,部署,伊内丝,D5,右,\n300,暂停,,,,看一眼\n", encoding="utf-8")
+        st = AX.load(c, self.names).steps[1]
+        self.assertEqual((st.op, st.frame, st.note, st.log_line()), ("pause", 300, "看一眼", "[4] 300 - 暂停"))
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向\n300,暂停,,D5,\n", encoding="utf-8")
+        with self.assertRaises(AX.AxisError):
+            AX.load(c, self.names)
+
     def test_log_line(self):
         """执行时的日志行：[行号] 时间原文 - 动作 对象 格子原文 - 朝向（没有的部分不写）。"""
         p = self.d / "l.txt"

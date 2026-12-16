@@ -308,6 +308,72 @@ class NearGroups(unittest.TestCase):
         self.assertIn("paused_at", rep["groups"][1])
 
 
+class PlayerPause(unittest.TestCase):
+    """轴里的“暂停”（用户 2026-12-16）：到点停在那一帧，程序不按继续，等玩家自己继续了才接着打。"""
+
+    def player(self, ck, at, hold_s, seen):
+        """假玩家：看到游戏停在第 at 帧以后，确认它一直停着 hold_s 秒（程序没自己继续），再自己按继续。"""
+        t_end = time.time() + 20
+        while time.time() < t_end:
+            r = ck.latest()
+            if r.paused and r.frame == at:
+                break
+            time.sleep(0.003)
+        t0 = time.time()
+        while time.time() - t0 < hold_s:
+            r = ck.latest()
+            if not (r.paused and r.frame == at):
+                seen.append(r)
+                return
+            time.sleep(0.01)
+        ck.toggle_pause()
+
+    def test_waits_for_the_player_then_goes_on(self):
+        ck, seen = FakeClock(speed=6.0), []
+        threading.Thread(target=self.player, args=(ck, 60, 0.6, seen), daemon=True).start()
+        rep, _, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停  # 看一眼血量\n120 技能 D5\n", clock=ck)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(seen, [], "玩家继续之前游戏就不在第 60 帧停着了")
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 60, 120])
+        g = rep["groups"][1]
+        self.assertEqual(g["steps"][0]["result"], "停在这一帧，等玩家继续")
+        self.assertGreaterEqual(g["player_pause"]["waited_s"], 0.5)
+        i = logs.index("  [3] 60 - 暂停")
+        self.assertEqual(logs[i + 1], "    备注：看一眼血量")
+        self.assertIn("已暂停在第 60 帧", logs[i + 2])
+
+    def test_dry_run_plays_the_player(self):
+        """离线演练没有玩家：停一会儿以后装作玩家继续，接着打完。"""
+        rep, _, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n120 技能 D5\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertGreaterEqual(rep["groups"][1]["player_pause"]["waited_s"], 1.4)
+        self.assertEqual(sum("装作玩家" in s for s in logs), 1)
+
+    def test_traditional_spelling_and_last_group_does_not_wait(self):
+        rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暫停\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertNotIn("player_pause", rep["groups"][1])
+        self.assertTrue(ck.latest().paused)                                            # 最后一组：游戏留在暂停
+
+    def test_stop_key_works_while_waiting(self):
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n120 技能 D5\n")
+        ck, stop = FakeClock(speed=6.0), threading.Event()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(), lambda _s: None,
+                      stop_event=stop, size=(1920, 1080))
+
+        def press_stop_while_waiting():
+            t_end = time.time() + 20
+            while ex.state != "暂停中" and time.time() < t_end:
+                time.sleep(0.005)
+            time.sleep(0.3)
+            stop.set()
+        threading.Thread(target=press_stop_while_waiting, daemon=True).start()
+        rep = ex.run()
+        self.assertIn("急停", rep["result"])
+        self.assertEqual(len(rep["groups"]), 2)
+        self.assertEqual(ck.latest().frame, 60)                                        # 等的时候没发输入：游戏还停在那一帧
+
+
 class DroppedKeys(NullInput):
     def __init__(self, ck):
         super().__init__(ck, drop_keys=True)
