@@ -69,6 +69,8 @@ class Step:
     note: str = ""
     slot: int | None = None       # 轴里写的卡位：卡栏右数第几张，从 0 数（文件里写“卡位N”，N = slot + 1）；没写是 None
     cell: str = ""                # 格子在轴里的原文（报轴时照着写，比如 D5）；从引擎 JSON 转来的是空
+    when: str = ""                # 时间在轴里的原文（比如 9秒20帧、同帧、+15）；从引擎 JSON 转来的、表格里没填时间的是空
+    who: str = ""                 # 对象（干员 / 卡）在轴里的原文（比如 可露、可露希尔）；没写、从引擎 JSON 转来的是空
 
     def text(self, names=None):
         nm = names.display(self.card) if (names and self.card) else (self.card or "")
@@ -76,6 +78,20 @@ class Step:
         op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
         tail = "" if self.slot is None else f" 卡位{self.slot + 1}"
         return f"{op} {nm} ({self.col},{self.row}) {d}".replace("  ", " ").strip() + tail
+
+    def log_line(self, names=None):
+        """执行时给人看的一行：`[行号] 时间原文 - 动作 对象 格子 - 朝向`。
+
+        时间、对象、格子照轴里的原文写（方便对回轴文件）；轴里没写对象就不写，没写朝向就不写“- 朝向”。
+        没有原文（引擎 JSON、表格没填时间）：时间写成秒表写法、格子写成 (列,行)、对象写卡的名字。
+        """
+        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
+        nm = self.who or ((names.display(self.card) if names else self.card) if (self.card and not self.cell) else "")
+        where = self.cell or f"({self.col},{self.row})"
+        if self.direction:
+            where += f" - {DIR_CN[self.direction]}"
+        head = f"[{self.line}] {self.when or fmt_time(self.frame)} -"
+        return " ".join(x for x in (head, op, nm, where) if x)
 
 
 @dataclass
@@ -332,10 +348,11 @@ def load_text(path, names=None, grid=None, data=None):
                 raise AxisError(f"不认识的动作 {toks[1]!r}（部署/技能/撤退）")
             rest = toks[2:]
             card = None
+            who = ""
             tile = None
             direction = None
             if op == "deploy":                                # 部署：动作后面第一个词就是卡（M3、A1 这类简称也不会被当成格子；审计 F11）
-                card = names.resolve(rest[0])
+                card, who = names.resolve(rest[0]), rest[0]
                 rest = rest[1:]
             for tk in rest:
                 if tile is None and parse_tile(tk) is not None:
@@ -343,7 +360,7 @@ def load_text(path, names=None, grid=None, data=None):
                 elif tk.lower() in DIRS and tile is not None:
                     direction = DIRS[tk.lower()]
                 elif card is None and tile is None:
-                    card = names.resolve(tk)
+                    card, who = names.resolve(tk), tk
                 else:
                     raise AxisError(f"多出来的 {tk!r}")
             if tile is None:
@@ -354,7 +371,7 @@ def load_text(path, names=None, grid=None, data=None):
                 raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot, cell))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot, cell, toks[0], who))
             prev = frame
         except AxisError as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {raw}") from None
@@ -599,10 +616,13 @@ def load_table(path, names=None, grid=None, data=None):
             continue
         g = lambda k: cells[cols[k]] if k in cols and cols[k] < len(cells) else ""  # noqa: E731
         try:
+            when = ""
             if g("time"):
                 frame = parse_time(g("time"), prev, ax.tmode)
                 ax.raw_times.append(g("time"))
+                when = g("time")
             elif g("sec") or g("min") or g("fr"):                 # 分、秒、帧内只写了一部分：没写的当 0（审计 F11）
+                when = "".join(f"{g(k)}{u}" for k, u in (("min", "分"), ("sec", "秒"), ("fr", "帧")) if g(k))
                 mm, ss = int(g("min") or 0), int(g("sec") or 0)
                 if mm < 0 or ss < 0 or (g("min") and ss >= 60):   # 和一列写法查的一样（只有秒一列时可以超过 59）
                     raise AxisError(f"分 {mm}、秒 {ss} 不对（不能是负数；写了分，秒就不能超过 59）")
@@ -637,7 +657,7 @@ def load_table(path, names=None, grid=None, data=None):
                 raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot, g("tile")))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot, g("tile"), when, g("card")))
             prev = frame
         except (AxisError, ValueError) as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {', '.join(cells)}") from None

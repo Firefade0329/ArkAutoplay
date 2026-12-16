@@ -234,6 +234,27 @@ class Files(unittest.TestCase):
         self.assertEqual(key(back), key(ax))
         self.assertEqual(back.tokens, ax.tokens)
 
+    def test_log_line(self):
+        """执行时的日志行：[行号] 时间原文 - 动作 对象 格子原文 - 朝向（没有的部分不写）。"""
+        p = self.d / "l.txt"
+        p.write_text("卡栏: 伊内丝 可露希尔\n召唤: 指挥中心=可露希尔:1\n别名: 小伊=伊内丝\n\n6 部署 小伊 4,3 右\n9秒20帧 技能 4,3\n"
+                     "00:14:19 部署 可露希尔 D4 上\n同帧 部署 指挥中心 G3\n+15 撤退 G3\n+1 技能 伊内丝 4,3\n", encoding="utf-8")
+        s = AX.load(p, self.names).steps
+        self.assertEqual(s[0].card, "char_4087_ines")
+        self.assertEqual(s[0].log_line(self.names), "[5] 6 - 部署 小伊 4,3 - 右")      # 对象照轴里写的（别名不换成全名）
+        self.assertEqual(s[1].log_line(self.names), "[6] 9秒20帧 - 技能 4,3")          # 轴里没写对象：不写
+        self.assertEqual(s[2].log_line(self.names), "[7] 00:14:19 - 部署 可露希尔 D4 - 上")
+        self.assertEqual(s[3].log_line(self.names), "[8] 同帧 - 部署 指挥中心 G3")
+        self.assertEqual(s[4].log_line(self.names), "[9] +15 - 撤退 G3")
+        self.assertEqual(s[5].log_line(self.names), "[10] +1 - 技能 伊内丝 4,3")
+        c = self.d / "l.csv"                                                          # 表格：分秒帧三列拼回原文
+        c.write_text("卡栏,伊内丝\n分,秒,帧,动作,干员,位置,朝向\n0,14,18,部署,伊内丝,D5,右\n", encoding="utf-8")
+        self.assertEqual(AX.load(c, self.names).steps[0].log_line(self.names), "[3] 0分14秒18帧 - 部署 伊内丝 D5 - 右")
+        st = AX.Step(439, "retreat", 2, 6, line=5)                                    # 引擎 JSON：没有原文，用秒表写法和 (列,行)
+        self.assertEqual(st.log_line(), f"[5] {AX.fmt_time(439)} - 撤退 (2,6)")
+        st = AX.Step(6, "deploy", 4, 3, "char_4087_ines", "right", line=1)           # 对象用卡名
+        self.assertEqual(st.log_line(self.names), f"[1] {AX.fmt_time(6)} - 部署 伊内丝 (4,3) - 右")
+
 
 class CardSlot(unittest.TestCase):
     """部署步可以写“卡位N”（这一步暂停时这张卡在卡栏里从右数第几张，最右边是 1）。可不写。"""

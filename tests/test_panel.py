@@ -38,7 +38,7 @@ class PanelDry(unittest.TestCase):
             text = p.logbox.get("1.0", "end")
             p.close()
         self.assertIn("结果：完成", text)
-        self.assertIn("部署 可露希尔 (3,3) 上", text)
+        self.assertIn("] 00:14:18 - 部署 可露希尔 D4 - 上", text)
 
     def test_runs_the_axis_it_checked_even_if_the_file_changes_before_the_run(self):
         """Dot 2026-12-12：点“开始”时先读轴、检查、等人确认，以前真正开跑时又按路径重读一遍；这中间（确认框开着的时候）
@@ -76,8 +76,8 @@ class PanelDry(unittest.TestCase):
             text = p.logbox.get("1.0", "end")
             p.close()
         self.assertIn("结果：完成", text)
-        self.assertIn("部署 伊内丝 (4,3) 右", text)
-        self.assertNotIn("部署 伊内丝 (4,3) 上", text)
+        self.assertIn("[2] 6 - 部署 伊内丝 4,3 - 右", text)
+        self.assertNotIn("部署 伊内丝 4,3 - 上", text)
 
     def test_stop_key_field(self):
         """面板改急停键：游戏的键（E）不收、退回原来的；K 能用，看门线程换上并记进配置。配置写到临时目录。"""

@@ -14,7 +14,7 @@
      有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
 5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
-日志里只说“已发输入”：游戏有没有真的做成，程序核对不了。
+日志里每步只写一行 `[行号] 时间原文 - 动作 对象 格子 - 朝向`（Step.log_line），意思是“已发输入”：游戏有没有真的做成，程序核对不了。
 
 任何一步出错就停下（游戏多半留在暂停状态，可以手动接着打），停的时候存一张截图和时钟最近的记录。
 只提示、不发输入的“报轴”不走这里，在 caller.py。
@@ -1240,6 +1240,7 @@ class Executor:
 
     def _do(self, st):
         rec = {"line": st.line, "step": self._step_text(st)}
+        shown = st.log_line(self.names)
         self.state = "执行"
         self._status(doing=self._step_text(st))
         try:
@@ -1266,8 +1267,9 @@ class Executor:
         finally:
             self.report[-1]["steps"].append(rec)
         rec["result"] = "已发输入"
-        self.log(f"  已发输入：{self._step_text(st)}" + (f"（卡：{rec.get('card_how')}，侧视：{rec['side']['how']}）" if "side" in rec else "")
-                 + "（游戏有没有真的做成没核对）")
+        self.log(f"  {shown}")                       # 这一行出现 = 输入发出去了；游戏有没有真的做成没核对
+        if "side" in rec:
+            self.log(f"    卡：{rec.get('card_how')}，侧视：{rec['side']['how']}")
 
     # —— 主循环 ——
     def _replay(self, upto):
