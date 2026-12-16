@@ -1276,6 +1276,8 @@ class Executor:
             self.report[-1]["steps"].append(rec)
         rec["result"] = "已发输入"
         self.log(f"  {shown}")                       # 这一行出现 = 输入发出去了；游戏有没有真的做成没核对
+        if st.note:                                  # 轴里这一行的备注（# 后面 / 表格的备注列）：紧跟着单独一行（用户 2026-12-16）
+            self.log(f"    备注：{st.note}")
         if "side" in rec:
             self.log(Detail(f"    卡：{rec.get('card_how')}，侧视：{rec['side']['how']}"))
 

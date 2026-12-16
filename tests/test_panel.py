@@ -45,6 +45,9 @@ class PanelDry(unittest.TestCase):
             self.assertNotIn(detail, text)
             self.assertIn(detail, logged)
         self.assertIn("[组 3/4]\n", text)                               # 组号留着（“从第几组”接着跑要用）
+        lines = [ln.split(" ", 1)[1] for ln in text.splitlines() if " " in ln]  # 去掉时间戳
+        i = lines.index("  [10] 6 - 部署 伊内丝 4,3 - 右")
+        self.assertEqual(lines[i + 1], "    备注：绝对帧")                    # 轴里的备注紧跟在那一步下面（用户 2026-12-16）
         self.assertIn("] 00:14:18 - 部署 可露希尔 D4 - 上", logged)
 
     def test_runs_the_axis_it_checked_even_if_the_file_changes_before_the_run(self):
