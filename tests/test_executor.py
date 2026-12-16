@@ -65,7 +65,9 @@ class DryRun(unittest.TestCase):
         self.assertEqual(inp.records.count(("key", "e")), 1)
         self.assertEqual(inp.records.count(("key", "q")), 1)
         pauses = [e for e in ck.events]
-        self.assertTrue(pauses[-1][0] == "resume")                   # 最后按空格继续
+        self.assertEqual(pauses[-1][0], "pause")                     # 最后一组做完不按继续：游戏留在暂停再报完成（用户 2026-12-16）
+        self.assertTrue(ck.latest().paused)
+        self.assertEqual(ck.latest().frame, 120)
 
     def test_overshoot_logged_when_late(self):
         rep, _, _, logs = run("卡栏: 伊内丝\n10 部署 伊内丝 D5 右\n", start_frame=0, lead=0, speed=30.0)
@@ -864,7 +866,8 @@ class AuditRuntime(unittest.TestCase):
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertEqual(rep["groups"][0]["at"], 40)
         self.assertEqual(ck.events[0], ("resume", 25))           # 第一下空格是步进，不是“暂停”把游戏放开
-        self.assertEqual(ck.events[-1][0], "resume")
+        self.assertEqual(ck.events[-1][0], "pause")                # 轴做完游戏留在暂停（用户 2026-12-16）
+        self.assertTrue(ck.latest().paused)
 
     def test_dropped_keys_stop(self):
         rep, _, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", inp_cls=DroppedKeys)

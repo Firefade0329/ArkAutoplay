@@ -13,6 +13,7 @@
    - 技能 / 撤退：一瞬间“取消暂停—点单位—再暂停”选中单位（select_mode：touch / mouse / click），按技能 / 撤退键；
      有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
 5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
+   最后一组做完不按继续：游戏留在暂停，再报完成。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里每步只写一行 `[行号] 时间原文 - 动作 对象 格子 - 朝向`（Step.log_line），意思是“已发输入”：游戏有没有真的做成，程序核对不了。
 
@@ -1522,13 +1523,16 @@ class Executor:
                     paused = False
                     continue
                 near = max(self.lead + self.s.lead_margin, self.s.near_frames)
-                if gi + 1 < end and self.target_of(self.groups[gi + 1][0]) - cur <= near:
+                if gi + 1 >= end:
+                    continue                                  # 最后一组：做完不按继续，游戏留在暂停再报完成（用户 2026-12-16）
+                if self.target_of(self.groups[gi + 1][0]) - cur <= near:
                     continue                                  # 下一组很近（near_frames 或 提前量 + margin 以内）：不取消暂停，直接步进过去
                 self._resume()
                 paused = False
             self.state = "完成"
             self._status()
-            self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else ""))
+            self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
+                     + ("，游戏停在暂停" if end > start else ""))
         except Abort as e:
             result, self.end = f"停止：{e}", e.code
             self.state = "停止"
