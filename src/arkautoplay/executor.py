@@ -14,8 +14,8 @@
      有截图时，选中前后、按键后各截一张，记下画面变了多少（默认只记日志，分不清菜单和特效）；
 5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
    最后一组做完不按继续：游戏留在暂停，再报完成。
-   这一组最后一步是“拿取”（拿起卡 / 点住单位）：拿着继续，子弹时间；下一组到点先暂停（只看帧停没停），暂停中点空白处
-   放下（take_release_point），再照常步进、做下一组。
+   这一组最后一步是“拿取”（拿起卡 / 点住单位）：拿着继续，子弹时间；下一组到点先暂停（只看帧停没停），拿着在侧视里
+   步进到那一帧，暂停中点空白处放下（take_release_point），直接做下一组。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里每步只写一行 `[行号] 时间原文 - 动作 对象 格子 - 朝向`（Step.log_line），意思是“已发输入”：游戏有没有真的做成，程序核对不了。
 
@@ -35,7 +35,7 @@ import json
 import math
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from arkautoplay import __version__
@@ -673,7 +673,7 @@ class Executor:
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
 
-    # —— 拿取（用户 2026-12-16）：拿起卡 / 点住单位，子弹时间一直到下一组；到了先暂停、点空白处放下，再做下一组 ——
+    # —— 拿取（用户 2026-12-16）：拿起卡 / 点住单位，子弹时间一直到下一组；到了先暂停、拿着步进到帧，点空白处放下，直接做下一组 ——
     # 子弹时间里时钟也说“暂停”（印章条变暗），帧还在慢慢走：这三步都只看帧动没动，不看时钟的暂停标志。
     def _take(self, st, rec):
         """暂停中拿起卡（点一下卡）或选中格子上的单位。之后游戏还停着，run 里按继续进子弹时间。"""
@@ -992,7 +992,21 @@ class Executor:
             self.lead = new
         self.info["lead_now"] = self.lead
 
-    def _step_to(self, target, cur):
+    def _step_to(self, target, cur, slow=False):
+        """slow：拿着卡 / 单位，在侧视子弹时间里步进（用户 2026-12-16：子弹时间就是为了步进更准）。这时时钟一直说“暂停”，
+        “停住”只能看帧不动，所以“帧不变”要连着 TAKE_STILL_S 才算（平时 settle_span_ms）；慢动作里空步多、间隔会被放长，
+        走完把间隔恢复成进来时的，免得带到下一组平常速度的步进里一步走好几帧。"""
+        if not slow:
+            return self._step_loop(target, cur)
+        saved = (self.s, self.gap, self._base_gap, self._empty_run, self._double_run)
+        self.s = replace(self.s, settle_span_ms=int(TAKE_STILL_S * 1000),
+                         settle_ms=max(self.s.settle_ms, int(TAKE_STILL_S * 1000) + self.s.settle_guard_ms + 800))
+        try:
+            return self._step_loop(target, cur)
+        finally:
+            self.s, self.gap, self._base_gap, self._empty_run, self._double_run = saved
+
+    def _step_loop(self, target, cur):
         n = 0
         self.last_advs, self.last_gaps, self.last_keys = [], [], []
         while cur < target:
@@ -1568,7 +1582,7 @@ class Executor:
                 except OSError as e:
                     raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             paused = False
-            taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、点空白处放下，再步进
+            taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、拿着步进到帧，再点空白处放下
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
                 f, steps = self.groups[gi]
@@ -1600,15 +1614,16 @@ class Executor:
                     if self._pressed_pause:                       # 本来就停着（开局、手动暂停）不算延迟
                         base = trigger if seen - trigger <= 2 else seen   # 开始等时已经过了触发点：从读到的帧算
                         self._note_lag(cur - base, tag)
-                if taking:                                    # 暂停中点空白处放下拿着的卡 / 关掉单位面板，再步进、做这一组
-                    cur = self._release_take(cur)
-                    taking = False
                 try:
-                    cur = self._step_to(target, cur)
+                    cur = self._step_to(target, cur, slow=True) if taking else self._step_to(target, cur)   # 拿着：在侧视子弹时间里步进（用户 2026-12-16）
                 finally:                                          # 步进中途停下也要记：查原因正要看这一组（真机 2026-12-14 三次都缺）
                     # gap_ms：这一组最后一步等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
                     rec.update(gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast, step_adv=list(self.last_advs),
                                step_gap=list(self.last_gaps), step_keys=list(self.last_keys), hold_ms=round(self.hold, 1))
+                if taking:                                    # 到了这一组的帧：暂停中点空白处放下拿着的卡 / 关掉单位面板，直接做这一组
+                    rec["stepped_while_holding"] = True
+                    cur = self._release_take(cur)
+                    taking = False
                 self.bar.at(cur)
                 rec.update(at=cur, steps_taken=self.last_steps)
                 late = cur - target
@@ -1641,7 +1656,7 @@ class Executor:
                 if steps[-1].op == "take":                    # 拿取（用户 2026-12-16）：拿着继续，子弹时间一直到下一组
                     taking = True
                     if self.target_of(self.groups[gi + 1][0]) - cur <= near:
-                        continue                              # 下一组很近：不继续，下一组开头直接放下再步进
+                        continue                              # 下一组很近：不继续，拿着直接步进过去，到了再放下
                     self._resume_take(cur)
                     paused = False
                     continue

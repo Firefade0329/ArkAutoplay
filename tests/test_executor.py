@@ -564,6 +564,11 @@ class Take(unittest.TestCase):
         self.assertLess(i, max(k for k, r in enumerate(rec) if r[0] == "down"))        # 放下以后才拖卡部署
         self.assertTrue(any("[2] 40 - 拿取 伊内丝" in s for s in logs))
         self.assertFalse(ck.dim)
+        g = rep["groups"][1]                                                            # 拿着在侧视里步进到帧，到了才放下
+        self.assertTrue(g.get("stepped_while_holding"))
+        self.assertGreater(g["steps_taken"], 0)
+        steps_at = [k for k, r in enumerate(rec) if r[0] == "key_down" and k > rec.index(("down", *take["card_at"]))]
+        self.assertTrue(steps_at and max(steps_at) < i, (steps_at[-3:], i))           # 步进的键都在放下之前
 
     def test_last_step_take_stays_held_and_paused(self):
         rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 卡位1\n")
