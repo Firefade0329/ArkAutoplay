@@ -678,7 +678,11 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         info["capture"] = g.mode
         log(Detail(f"整幅截图用 {g.mode}"))
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
-        shots = work_dir("shots")
+        # 每次实战的截图放自己的文件夹（和日志同名）；收尾时 shots/ 里只留最近 SHOT_RUNS_KEPT 次的（用户 2026-12-16）
+        shots = work_dir("shots") / report_path.stem if report_path is not None else work_dir("shots")
+        if report_path is not None:
+            from arkautoplay.feedback import prune_shots
+            cleanup.append(lambda: prune_shots(shots.parent))  # 收尾时做：这时 ex.run 已经结束，停下截图写完了
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)

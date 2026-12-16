@@ -80,6 +80,36 @@ class PackLogs(unittest.TestCase):
         self.assertIn("第 6 组停下", text)
         self.assertEqual(res["zip"].parent, self.root)
 
+    def test_run_folder_of_shots(self):
+        """实战的截图在 shots/<运行名>/ 里：整个文件夹进包，停下截图（明细里也点了名）不重复放。"""
+        now = time.time()
+        stem = f"run-{stamp(now - 60)}-live"
+        own = self.root / "shots" / stem
+        own.mkdir()
+        stop = own / "120000_stop.png"
+        for p in (own / "115900_card_6.png", own / "115930_select_0.png", stop):
+            self.touch(p, now - 3000)                     # 修改时间不在这次运行里也算：文件夹名说了是哪次
+        js = self.root / "logs" / f"{stem}.json"
+        js.write_text(json.dumps({"result": "停止", "evidence": {"screenshot": str(stop)}}), encoding="utf-8")
+        (self.root / "logs" / f"{stem}.txt").write_text("结果：停止\n", encoding="utf-8")
+        res = feedback.pack(self.root)
+        self.assertEqual(res["runs"], [stem])
+        self.assertEqual([n for n in self.names(res) if n.startswith("shots/")],
+                         [f"shots/{stem}/115900_card_6.png", f"shots/{stem}/115930_select_0.png", f"shots/{stem}/120000_stop.png"])
+
+    def test_prune_keeps_the_latest_five_runs(self):
+        """用户 2026-12-16：截图只留最近 5 次实战的，多的不出声删掉；shots/ 根下的文件、别的文件夹不动。"""
+        shots = self.root / "shots"
+        stems = [f"run-20261216-1{i:02d}000-live" for i in range(8)]
+        for s in stems:
+            (shots / s).mkdir()
+            (shots / s / "x.png").write_bytes(b"png")
+        (shots / "我的截图").mkdir()
+        feedback.prune_shots(shots)
+        self.assertEqual(sorted(p.name for p in shots.iterdir() if p.is_dir()), sorted(stems[3:] + ["我的截图"]))
+        self.assertTrue((shots / "stray.png").is_file())
+        feedback.prune_shots(shots / "没有这个文件夹")     # 文件夹不在：不出错
+
     def test_note_typed_by_the_user_is_scrubbed_too(self):
         """Dot 2026-12-11 B3：面板“打包日志”里人填的那句说明以前原样写进包，贴了路径就带出去了。"""
         res = feedback.pack(self.root, label="第 6 组停下，截图另存在 E:\\私人\\攻略组\\截图.png 了")

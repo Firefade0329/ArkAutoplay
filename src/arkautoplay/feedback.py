@@ -2,7 +2,8 @@
 
 放进去的东西（都从 ArkAutoplay_work 里拿，原文件不动）：
 - `logs/` 里选中的那几次运行的文件（`run-日期-时间-模式.txt` / `.json`，`step-test-*.json` 这类也算一次）；
-- 那次运行期间存的截图和时钟记录（`shots/` 里修改时间落在那次运行里的文件，加上明细里点名的停下截图、时钟记录）；
+- 那次运行存的截图和时钟记录：实战的在 `shots/<运行名>/` 里（整个文件夹放进包）；`shots/` 根下修改时间落在那次运行里的
+  文件（面板截图、旧版本存的）也放；再加上明细里点名的停下截图、时钟记录；
 - 明细里写的轴文件（还在的话；不同文件夹里同名的轴各放各的，第二份起在 `axis/2/`、`axis/3/`……）；
 - ArkAutoplay_work 根下的小文件（侧视标定、面板设置）；
 - 一份 `说明.txt`：打包用的是哪一版程序、打包时间、放了哪些文件；每次运行下面写它自己用的程序版本（明细里的 build），
@@ -19,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import sys
 import time
 import zipfile
@@ -30,6 +32,20 @@ _STAMP = re.compile(r"(\d{8})-(\d{6})")
 SHOT_BEFORE_S = 10.0          # 运行开始前这么多秒内存的截图也算这次的（面板截图、标定）
 SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下时的截图写得慢）
 RUN_MATCH_MAX = 20            # 按名字筛、没说要几次时最多打这么多次（一次带截图几兆，免得打出几百兆）
+SHOT_RUNS_KEPT = 5            # shots/ 里只留最近这么多次实战的截图文件夹（用户 2026-12-16：常用，截图越攒越大）
+_RUN_DIR = re.compile(r"run-\d{8}-\d{6}(-|$)")
+
+
+def prune_shots(shots_root, keep=SHOT_RUNS_KEPT):
+    """shots/ 里每次实战一个文件夹（`run-日期-时间-模式`，和日志同名）。只留最新 keep 个，多的整个删掉，不出声：
+    删不掉（文件正被占用）就留着，下次再删。只认这种名字的文件夹；shots/ 根下的文件（面板“截图”、旧版本存的）不动。"""
+    try:
+        dirs = [p for p in Path(shots_root).iterdir() if p.is_dir() and _RUN_DIR.match(p.name)]
+    except OSError:
+        return
+    dirs.sort(key=lambda p: p.name, reverse=True)         # 名字里的日期时间排在模式前面，按名字排就是按时间排
+    for p in dirs[keep:]:
+        shutil.rmtree(p, ignore_errors=True)
 
 
 def _run_start(stem, fallback):
@@ -157,6 +173,14 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
         return axis_arc[key]
 
     shots_dir = work_root / "shots"
+
+    def shot_arc(p):
+        """截图在包里的名字：shots/ 下面的相对路径（实战的在 shots/<运行名>/ 里，不同次同名的不会撞）。"""
+        try:
+            return "shots/" + Path(p).resolve().relative_to(shots_dir.resolve()).as_posix()
+        except (OSError, ValueError):
+            return f"shots/{Path(p).name}"
+
     for r in picked:
         notes = run_notes.setdefault(r["stem"], [])
         for p in r["files"]:
@@ -195,11 +219,16 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                 if isinstance(v, str) and v:
                     if not shots and Path(v).suffix.lower() in IMAGE_SUFFIXES:
                         continue                          # 说了不放截图：停下那张也不放（时钟记录是文本，照放；第 2 条）
-                    add(v, f"shots/{Path(v).name}")
+                    add(v, shot_arc(v))
         if shots and shots_dir.is_dir():
             for p in shots_dir.iterdir():
                 if p.is_file() and r["start"] - SHOT_BEFORE_S <= p.stat().st_mtime <= r["end"] + SHOT_AFTER_S:
-                    add(p, f"shots/{p.name}")
+                    add(p, shot_arc(p))
+            own = shots_dir / r["stem"]                   # 这次实战自己的截图文件夹
+            if own.is_dir():
+                for p in sorted(own.iterdir()):
+                    if p.is_file():
+                        add(p, shot_arc(p))
     for name in ROOT_FILES:                               # 面板设置、侧视标定。以前工作目录里所有小 .json 都放，
         p = work_root / name                              # 别人放在那里的文件也会被带走（第二次全量审计 C04）
         if p.is_file() and p.stat().st_size < 1_000_000:

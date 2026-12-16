@@ -1069,6 +1069,7 @@ class Executor:
             return None
         try:
             from arkautoplay import imgio
+            self.shots_dir.mkdir(parents=True, exist_ok=True)    # 每次实战一个文件夹，存第一张时才建（没截图的不留空文件夹）
             p = self.shots_dir / f"{time.strftime('%H%M%S')}_{tag}.png"
             imgio.write_png(img, p)
             self.log(Detail(f"  存了截图 {p}"))
@@ -1090,6 +1091,7 @@ class Executor:
         trace = getattr(self.clock, "trace", None)
         if trace is not None and self.shots_dir is not None:
             try:
+                self.shots_dir.mkdir(parents=True, exist_ok=True)
                 p = self.shots_dir / f"{time.strftime('%H%M%S')}_{tag}_clock.json"
                 p.write_text(json.dumps(trace(), ensure_ascii=False, default=str), encoding="utf-8")
                 out["clock_trace"] = str(p)
