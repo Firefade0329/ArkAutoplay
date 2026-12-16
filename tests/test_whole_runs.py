@@ -30,6 +30,7 @@ class WholeRuns(unittest.TestCase):
         self.assertEqual(rep["result"], "完成", (rep["result"], logs[-6:]))
         self.assertEqual(rep["wrong"], [], "程序以为停住的帧和游戏真停住的不一样")
         self.assertFalse([x for x in logs if "补按" in x])
+        self.assertFalse([g["group"] for g in rep["groups"] if g.get("bullet_by_player")], "平常速度被当成了子弹时间")
         return [g["at"] - g["target"] for g in rep["groups"]], ex, logs
 
     def test_every_computer_finishes(self):

@@ -198,6 +198,7 @@ class Settings:
     max_steps: int = 600            # 一组最多步进多少次
     save_shots: bool = False        # 每次拖卡的截图都存下来（排查用）
     stale_s: float = 1.0            # 时钟读数多久没更新算停了
+    bullet_fps_max: float = 15.0    # 游戏在走、每秒不到这么多帧 = 子弹时间（慢动作 0.2 倍约 6 帧，一倍速 30；离线演练按模拟倍速放大）
     max_clock_speed: float = 2.5    # 时钟帧最快每秒涨 30×这个数，再快就当跳变（离线演练按模拟倍速放宽）
     midway_limit: int = 600         # 开始时战斗已经过了这么多帧，又没指定从第几组开始，就不跑
     again: bool = False             # 这次是面板“重开自动接上”开始的：错过了第 1 组就不打，不跳着打
@@ -220,6 +221,9 @@ LOCK_STILL_S = 0.5                  # 开始时游戏停着：读数稳住这么
 LOCK_RUN_S = 0.1                    # 开始时游戏在跑：看它正常走这么久就锁定
 HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（2026-12-12 以前一直按这么久，前两台电脑上没出过按不上）
 TAKE_RESUME_S = 2.0                 # 拿取后按继续：最多等这么久看帧动（子弹时间走得慢）；没动只写日志
+BULLET_WINDOW_S = 1.0               # 子弹时间判定：看最近这么久里帧的变化
+BULLET_MIN_SPAN_S = 0.4             # 最早和最晚一次帧变化至少隔这么久才算数（太短的帧速不准）
+BULLET_RUNNING_S = 0.5              # 最后一次帧变化在这么久以内，才算“游戏在进行”（慢动作约 0.17 秒一帧）
 TAKE_STILL_S = 0.6                  # 子弹时间里按了暂停：帧连着这么久不动才算停住（慢动作里帧本来就隔得久，没实测）
 TAKE_PAUSE_MAX_S = 3.0              # 子弹时间里按了暂停：这么久还停不住就停下
 TAKE_RELEASE_WAIT_MS = 300          # 点空白处放下以后等镜头转回普通视角（没实测）
@@ -293,6 +297,9 @@ class Executor:
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
         self.lags_new = 0                                   # 这一局量到几次暂停延迟（有新的才存，cli.save_lags）
         self._pressed_pause = False
+        self._take_resumed_at = 0.0                         # 拿取以后按继续的时刻（下一组看有没有进子弹时间）
+        self._moves = []                                    # 最近 BULLET_WINDOW_S 里每次帧变化（时刻, 帧）：判子弹时间
+        self.bullet = False                                 # 现在是不是子弹时间（_wait_until 里看帧速判的）
         self._slow = False                                  # 拿着卡 / 单位在子弹时间里：时钟说“暂停”、帧在慢慢走，不算玩家暂停
         self._fast_ready = False                           # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
@@ -440,16 +447,44 @@ class Executor:
                 self.log("注意：涤墨这类关卡本该读印章条，现在退回了费用条——画面分辨率、界面缩放不对时会这样，帧可能不准")
         self._note_seal(r)
 
+    def _watch_bullet(self, r):
+        """子弹时间 = 视角不在正视 + 游戏在进行（用户 2026-12-16）。截图分不出侧视（没有真机侧视截图能标定），
+        用后果判：客户端拿着卡、点中单位时进慢动作，时间倍率 0.2（研究项目读的机器码，见 DEVELOPMENT 依据表），一倍速每秒
+        30 帧、慢动作约 6 帧。所以帧还在走（最后一次变化在 BULLET_RUNNING_S 以内）、最近 BULLET_WINDOW_S 里每秒不到
+        bullet_fps_max 帧，就是子弹时间。时钟的暂停标志不用：慢动作里它读成什么没实测。变了就写一句日志。"""
+        now = time.perf_counter()
+        if r.frame is not None and (not self._moves or r.frame != self._moves[-1][1]):
+            if self._moves and (r.frame < self._moves[-1][1] or now - self._moves[-1][0] > BULLET_RUNNING_S):
+                self._moves = []                              # 帧往回跳（重开、读错），或中间停过（暂停、读不到）：从头量
+            self._moves.append((now, r.frame))
+        while self._moves and now - self._moves[0][0] > BULLET_WINDOW_S:
+            self._moves.pop(0)
+        bt = False
+        if len(self._moves) >= 3 and now - self._moves[-1][0] <= BULLET_RUNNING_S:
+            (t0, f0), (t1, f1) = self._moves[0], self._moves[-1]
+            if t1 - t0 >= BULLET_MIN_SPAN_S:
+                bt = (f1 - f0) / (t1 - t0) < self.s.bullet_fps_max
+        if bt != self.bullet:
+            self.bullet = bt
+            if bt:
+                self.log(Detail(f"  游戏进了子弹时间（第 {r.frame} 帧，帧速每秒不到 {self.s.bullet_fps_max:g} 帧）：拿着卡或点中了单位",
+                                brief=None if self._slow else f"  游戏进了子弹时间（第 {r.frame} 帧）：下一步到点先暂停，侧视里步进过去，再点空白处解除"))
+            else:
+                self.log(Detail(f"  子弹时间结束（第 {r.frame} 帧）"))
+        return bt
+
     def _wait_until(self, frame):
-        """运行中等到时钟读到 frame。到了就把这段运行的帧速记进日志（_end_segment）。"""
+        """运行中等到时钟读到 frame。到了就把这段运行的帧速记进日志（_end_segment）。顺便判子弹时间（_watch_bullet）。"""
+        self._moves, self.bullet = [], False                  # 刚继续：暂停以前的帧变化不算
         last_none = None
         still_f, still_t, said_t = None, time.perf_counter(), None
         while True:
             self._check_stop()
             r = self._read()
+            self._watch_bullet(r)
             # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
             # 只看“说暂停”不够：选中单位的慢动作印章条也变暗，可帧还在慢慢走
-            held = (not self._slow and r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
+            held = (not self._slow and not self.bullet and r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
                     and time.perf_counter() - still_t >= PLAYER_PAUSE_S)
             self._status(frame=r.frame, source=r.source, player_pause=held)
             if r.frame is not None:
@@ -719,6 +754,7 @@ class Executor:
         self.inp.key(self.s.pause_key)
         self._seg = None
         self._slow = True
+        self._take_resumed_at = time.perf_counter()
         t_end = time.perf_counter() + TAKE_RESUME_S
         while time.perf_counter() < t_end:
             self._check_stop()
@@ -1603,11 +1639,17 @@ class Executor:
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
-                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
+                    if (not taking and not self.bullet and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
                     else:
                         seen = self._wait_until(trigger)
+                    if taking and not self.bullet and time.perf_counter() - self._take_resumed_at >= 2 * BULLET_WINDOW_S:
+                        self.log(Detail(f"  上一组拿取以后游戏一直按平常速度在走，没看到子弹时间：可能没拿起来（照样先暂停、点空白处）",
+                                        brief="  拿取以后没看到子弹时间（帧速和平常一样）：可能没拿起来"))
+                    if self.bullet and not taking:                # 玩家自己拿着卡 / 点中了单位：和拿取一样处理（用户 2026-12-16）
+                        rec["bullet_by_player"] = True
+                    taking = taking or self.bullet
                     cur = self._pause_take() if taking else self._pause_now()
                     paused = True
                     rec.update(lead=self.lead, trigger_seen=seen, paused_at=cur)

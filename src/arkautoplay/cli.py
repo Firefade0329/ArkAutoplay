@@ -672,6 +672,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         ck = FakeClock(speed=speed)
         inp = inputs.NullInput(ck, log=log)
         settings.max_clock_speed = max(settings.max_clock_speed, speed * 1.5 + 1)
+        settings.bullet_fps_max = max(settings.bullet_fps_max, 15.0 * speed)   # 模拟时钟快 speed 倍，子弹时间的界限跟着放大
         ex = Executor(ax, stage, ck, inp, None, settings, names, log, status, stop_event, size=(1920, 1080),
                       report_path=report_path, info=info)
         return ex, lambda: None

@@ -544,7 +544,7 @@ class Take(unittest.TestCase):
 
     def go(self, text, **kw):
         ck = DimClock(speed=6.0)
-        return run(text, clock=ck, inp_cls=TakeInput, **kw)
+        return run(text, clock=ck, inp_cls=TakeInput, **{"bullet_fps_max": 90.0, **kw})   # 平常 180 帧/秒，子弹时间 45
 
     def release_point(self, ex_settings=None):
         from arkautoplay.executor import take_release_point
@@ -597,6 +597,31 @@ class Take(unittest.TestCase):
         self.assertEqual(rep["groups"][1]["steps"][0]["take"], "tile")
         self.assertIn(self.release_point(), inp.records)
         self.assertEqual(inp.records.count(("key", "q")), 1)
+
+    def test_player_bullet_time_is_detected_and_handled_like_take(self):
+        """玩家自己点中单位进了子弹时间（帧速慢下来）：下一组到点按暂停、侧视里步进过去、点空白处解除，再做。"""
+        class PlayerClock(DimClock):
+            def latest(self):
+                r = super().latest()
+                if not self.dim and not self._paused and r.frame is not None and 150 <= r.frame < 160:
+                    self.dim, self.speed = True, 1.5
+                return r
+        ck = PlayerClock(speed=6.0)
+        rep, inp, ck, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n400 撤退 D5\n", clock=ck, inp_cls=TakeInput, bullet_fps_max=90.0)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        g = rep["groups"][1]
+        self.assertTrue(g.get("bullet_by_player"), g)
+        self.assertTrue(g.get("stepped_while_holding"))
+        self.assertEqual(g["at"], 400)
+        rec = inp.records
+        self.assertLess(rec.index(self.release_point()), rec.index(("key", "q")))
+        self.assertTrue(any("子弹时间" in str(getattr(s, "brief", s) or "") for s in logs))
+
+    def test_normal_speed_is_not_bullet_time(self):
+        rep, inp, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n200 技能 D5\n400 撤退 D5\n", bullet_fps_max=90.0)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertFalse(any(g.get("bullet_by_player") for g in rep["groups"]))
+        self.assertNotIn(self.release_point(), inp.records)
 
     def test_check_wants_take_last_in_its_frame(self):
         ax = make_axis("卡栏: 伊内丝\n40 拿取 伊内丝\n同帧 部署 伊内丝 D5 右\n")
