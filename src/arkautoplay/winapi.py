@@ -38,7 +38,7 @@ MOVE, LDOWN, LUP, ABSOLUTE, VIRTUALDESK = 0x1, 0x2, 0x4, 0x8000, 0x4000
 KEYUP, EXTENDEDKEY = 0x2, 0x1
 SM_X, SM_Y, SM_W, SM_H = 76, 77, 78, 79
 WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
-TITLES = ("明日方舟", "Arknights")
+TITLES = ("明日方舟", "Arknights", "アークナイツ")   # 国服 / 繁中 / 国际服等；日服客户端标题是“アークナイツ”（用户 2026-12-17）
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -60,7 +60,7 @@ class INPUT(ctypes.Structure):
 
 
 def find_game_window(titles=TITLES):
-    """标题含“明日方舟”或“Arknights”的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。"""
+    """标题含 TITLES 里任一个（明日方舟 / Arknights / アークナイツ）的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)

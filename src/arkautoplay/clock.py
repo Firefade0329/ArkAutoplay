@@ -201,15 +201,29 @@ class SealClock:
         self.error = None
         self.engine = None
 
+    def _window_profile(self):
+        """profile 是 auto、知道窗口时：按窗口客户区大小挑 pc_1440p / pc_1080p（和费用尺 _auto_select_pc_profile 一样的规则）。
+        费用尺自己挑时按标题找窗口，找不到日服窗口就退回看显示器分辨率；这里直接看窗口。挑不出来给 None，交给费用尺。"""
+        if self.profile_name.lower() != "auto" or not self.hwnd:
+            return None
+        try:
+            from arkautoplay.winapi import client_rect
+            size = tuple(client_rect(self.hwnd)[2:])
+        except Exception:  # noqa: BLE001
+            return None
+        return {(2560, 1440): "pc_1440p", (1920, 1080): "pc_1080p"}.get(size)
+
     def _build(self):
         from ark_costruler.capture.registry import create_backend
         from ark_costruler.cli import _auto_select_pc_profile
         from ark_costruler.config import resolve_profile
         from ark_costruler.core.engine import RulerEngine
 
-        name = _auto_select_pc_profile(requested_profile=self.profile_name, hwnd=self.hwnd)
+        from arkautoplay.winapi import TITLES
+        name = self._window_profile() or _auto_select_pc_profile(requested_profile=self.profile_name, hwnd=self.hwnd)
         profile = resolve_profile(name, None)
-        kwargs = {"hwnd": self.hwnd} if self.hwnd else {}
+        # 费用尺的截图后端给了 hwnd 也按标题筛窗口，它默认只认“明日方舟”“Arknights”：把日服的“アークナイツ”一起传进去（不改费用尺）
+        kwargs = {"hwnd": self.hwnd, "title_patterns": TITLES} if self.hwnd else {"title_patterns": TITLES}
         backend = create_backend(self.backend_name, profile=profile, **kwargs)
         backend.start()
         try:

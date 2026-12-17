@@ -260,6 +260,29 @@ class SealClockUsesTheGuard(unittest.TestCase):
             self.assertEqual(engine.clock.costbar.frames_per_dp, 30)
             self.assertEqual(engine.clock.costbar.cost_bar_roi, engine.clock.active_cost_roi)
 
+    def test_jp_window_title_reaches_the_ruler_backend(self):
+        """日服客户端标题是“アークナイツ”（用户 2026-12-17）：费用尺的截图后端给了 hwnd 也按标题筛窗口，要把它传进去；
+        profile 按窗口大小挑，不靠费用尺按标题找窗口。"""
+        class Backend:
+            name = "dummy"
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+        with mock.patch("ark_costruler.capture.registry.create_backend", return_value=Backend()) as cb, \
+                mock.patch("arkautoplay.winapi.client_rect", return_value=(0, 0, 2560, 1440)):
+            profile, _backend, _engine = C.SealClock(hwnd=1234, log=lambda *_: None)._build()
+        kw = cb.call_args.kwargs
+        self.assertEqual(kw["hwnd"], 1234)
+        self.assertIn("アークナイツ", kw["title_patterns"])
+        self.assertIn("明日方舟", kw["title_patterns"])
+        self.assertEqual(profile.name, "pc_1440p")
+        from arkautoplay import capture
+        self.assertIn("アークナイツ", capture.TITLES)
+
 
 if __name__ == "__main__":
     unittest.main()

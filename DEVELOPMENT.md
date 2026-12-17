@@ -128,6 +128,7 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
 - **朝向手势按像素，不按格**（队友真机反馈：高台的可露希尔朝向拖不动，地面的伊内丝正常）：摇杆比的是屏幕像素（主方向过 106.5），按格算的长度随窗口大小、远近变，往上划最短（1280×720 下 1ea436c 的 1.5 格：可露希尔 (3,3) 往上约 99 像素，伊内丝 (4,3) 往右约 119 像素）。cdfd522 试过“终点和起点同一高度、2 格”，1280×720 下最上一行往上仍不够。现在 `executor.direction_swipe` 沿屏幕横竖方向划 `swipe_px`（260，超过半径 213），截到 `SWIPE_MIN_PX`（130）以下就不划；`--save-shots` 时划之前存一张标了按下点和终点的截图。测试 `tests/test_safety.py` 的 `HighlandSwipe` 照客户端判法逐步算悬停方向，两种窗口大小、所有可放格、四个方向都要选中。是不是队友遇到的原因没在真机上验证（推断）。
 - **计划帧不是执行帧**：引擎计划表的 `frame` 是请求帧，`after_prev`、重试会让实际执行晚；执行报告（`settled` / `attempt_log`）才有实际帧。`axis.load_engine_json` 分两种导入。只带 `after_prev`、紧跟同一帧且自己不带条件的上一步，不标【待改】（`axis._plain_same_frame`；分享包的“实际执行帧”计划表里有 3 步这样，以前会被 check 挡住）。
 - **旧包**：第二轮审计发现 dist 里的 exe 还是修急停之前打的。现在打包时把提交号写进 exe，面板标题和 `selftest` 第一行会显示。审计记录在 `audits/`。
+- **日服窗口标题**（用户 2026-12-17）：日服客户端标题是“アークナイツ”，原来只认“明日方舟”“Arknights”，找不到窗口。`winapi.TITLES` 加上它；费用尺的截图后端（bitblt / wgc / dxgi）给了 hwnd 也会按标题重新筛一遍窗口（`find_windows` 后比 hwnd），所以 `capture.Grabber` 和 `clock.SealClock` 都把 `TITLES` 当 `title_patterns` 传进去；费用尺挑 1080p / 1440p 配置时也按标题找窗口，`SealClock._window_profile` 先按窗口客户区大小挑。都在外面包，没改费用尺。
 
 ## 还没做的
 

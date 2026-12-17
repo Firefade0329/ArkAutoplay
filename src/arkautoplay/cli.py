@@ -414,7 +414,7 @@ def _find_window():
     from arkautoplay import winapi
     hwnd = winapi.find_game_window()
     if not hwnd:
-        raise SystemExit("没找到游戏窗口（标题含“明日方舟”或“Arknights”）。先打开游戏。")
+        raise SystemExit("没找到游戏窗口（标题含“明日方舟”“Arknights”或“アークナイツ”）。先打开游戏。")
     return hwnd
 
 
