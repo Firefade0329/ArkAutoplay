@@ -15,7 +15,7 @@
 5. 下一组离得很近（near_frames 帧以内，或 提前量 + lead_margin 以内）就不取消暂停，直接接着步进；否则按暂停键继续，看到时钟在走才算数。
    最后一组做完不按继续：游戏留在暂停，再报完成。
    这一组最后一步是“拿取”（拿起卡 / 点住单位）：拿着继续，子弹时间；下一组到点先暂停（只看帧停没停），拿着在侧视里
-   步进到那一帧，暂停中点空白处放下（take_release_point），直接做下一组。
+   步进到那一帧，暂停中放下（卡再点一下那张卡，场上单位点空白处 take_release_point），直接做下一组。
 每发一个新输入前都核对：时钟读数有效、新鲜、在战斗中，需要暂停的动作还要求游戏停在原来那一帧；不满足就停，不发。
 日志里每步只写一行 `[行号] 时间原文 - 动作 对象 格子 - 朝向`（Step.log_line），意思是“已发输入”：游戏有没有真的做成，程序核对不了。
 
@@ -222,7 +222,7 @@ HOLD_MAX_MS = 30.0                  # 步进时暂停键最多按住这么久（
 TAKE_RESUME_S = 2.0                 # 拿取后按继续：最多等这么久看帧动（子弹时间走得慢）；没动只写日志
 TAKE_STILL_S = 0.6                  # 子弹时间里按了暂停：帧连着这么久不动才算停住（慢动作里帧本来就隔得久，没实测）
 TAKE_PAUSE_MAX_S = 3.0              # 子弹时间里按了暂停：这么久还停不住就停下
-TAKE_RELEASE_WAIT_MS = 300          # 点空白处放下以后等镜头转回普通视角（没实测）
+TAKE_RELEASE_WAIT_MS = 300          # 放下以后等镜头转回普通视角（没实测）
 PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
@@ -293,6 +293,7 @@ class Executor:
         self._lags = []                                     # 最近几次暂停：停住的帧 − 触发暂停的帧
         self.lags_new = 0                                   # 这一局量到几次暂停延迟（有新的才存，cli.save_lags）
         self._pressed_pause = False
+        self._take_card_at = None                           # 拿取拿的是卡栏的卡：点的位置（放下时再点一下这里）；场上单位是 None
         self._slow = False                                  # 拿着卡 / 单位在子弹时间里：时钟说“暂停”、帧在慢慢走，不算玩家暂停
         self._fast_ready = False                           # 快速拖卡：侧视标定已经试过（过没过都算）
         self._target = None
@@ -673,7 +674,7 @@ class Executor:
         if r.frame is not None:
             self._seg = (r.frame, r.t, r.source)
 
-    # —— 拿取（用户 2026-12-16）：拿起卡 / 点住单位，子弹时间一直到下一组；到了先暂停、拿着步进到帧，点空白处放下，直接做下一组 ——
+    # —— 拿取（用户 2026-12-16）：拿起卡 / 点住单位，子弹时间一直到下一组；到了先暂停、拿着步进到帧，放下（卡再点一下卡，单位点空白处），直接做下一组 ——
     # 子弹时间里时钟也说“暂停”（印章条变暗），帧还在慢慢走：这三步都只看帧动没动，不看时钟的暂停标志。
     def _take(self, st, rec):
         """暂停中拿起卡（点一下卡）或选中格子上的单位。之后游戏还停着，run 里按继续进子弹时间。"""
@@ -681,6 +682,7 @@ class Executor:
         hud = self._hud(w, h)
         kind = st.take_kind()
         rec["take"] = kind
+        self._take_card_at = None
         if kind == "tile":                                    # 场上的单位：和技能 / 撤退一样一瞬间取消暂停去点（暂停中点不中）
             p = CAM.Projector(self.stage, w, h).tile(st.col, st.row)
             f = self._select_unit(p)
@@ -692,6 +694,7 @@ class Executor:
                     self._cur = f
                     if 0 <= self.s.max_late < f - self._target:
                         raise Abort(f"选中单位后已经超过目标帧 {f - self._target} 帧，停下", "late")
+            self._check_taken(rec)
             return
         img = self._shot()
         self.bar.at(self._cur)
@@ -709,8 +712,28 @@ class Executor:
         self.inp.down(*a)
         self.inp.up(*a)                                       # 点一下：卡拿在手上，镜头转侧视（不拖，不会放下）
         self._sleep(self.s.hold_wait_ms)
+        self._take_card_at = a
         rec.update(card_slot=slot, card_how=how, card_at=[round(a[0]), round(a[1])],
                    card_width=None if cw is None else round(float(cw), 1))
+        self._check_taken(rec)
+
+    def _side_view(self):
+        """现在是不是侧视（拿着卡、点住单位）：侧视时右上角倍速键不显示（用户 2026-12-17 截图，vision.speed_shown）。
+        没有截图（离线演练）返回 None。"""
+        img = self._shot()
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        shown, _ = V.speed_shown(img, self._hud(w, h))
+        return not shown
+
+    def _check_taken(self, rec):
+        """拿完看一眼：倍速键还在 = 没进侧视，可能没拿起来。只提醒，不停（用户 2026-12-17 同意）。"""
+        sv = self._side_view()
+        rec["take_side_view"] = sv
+        if sv is False:
+            self.log(Detail("  拿取以后右上角倍速键还在（没进侧视）：可能没拿起来，照样接着跑",
+                            brief="  拿取以后没看到侧视：可能没拿起来"))
 
     def _resume_take(self, cur):
         """拿着继续：按一下暂停键，游戏进子弹时间。等最多 TAKE_RESUME_S 看到帧往前走；没看到只写日志、接着等下一组
@@ -751,17 +774,42 @@ class Executor:
         raise Abort(f"拿着到点按了{self._pk()}，{TAKE_PAUSE_MAX_S:g} 秒里帧一直在动（第 {last_f} 帧），游戏没停住，停下")
 
     def _release_take(self, cur):
-        """暂停中点空白处：放下拿着的卡、关掉单位面板，镜头回到普通视角。点在右边贴边、卡栏两倍高的地方
-        （TAKE_RELEASE_AT 的说明）。暂停中点场上单位选不中，所以点到单位上也不会选中它。返回点完以后停在第几帧。"""
+        """暂停中解除拿取，镜头回到普通视角（用户 2026-12-17 实测）。是不是还在侧视看右上角倍速键（_side_view）：
+        - 拿的是卡栏的卡：点空白处放不下，要再点一下卡。点拿卡时的位置：卡栏没变就是同一张，一下放下；拿着期间卡栏变了
+          （单位撤退、阵亡，卡插进来），那个位置换成了别的卡，点一下变成拿着它（冷却中的卡也拿得起来，用户截图），
+          倍速键还没回来就在同一处再点一下；
+        - 点住的是场上单位：点空白处关掉单位面板，点在右边贴边、卡栏两倍高的地方（take_release_point 的说明）。
+          暂停中点场上单位选不中，所以点到单位上也不会选中它。
+        点完还在侧视就停下（游戏留在暂停）：拿着东西接着部署、开技能会点错。没有截图（离线演练）就不核对。
+        返回点完以后停在第几帧。"""
         self._slow = False
-        w, h = self._wh()
-        hud = self._hud(w, h)
-        p = take_release_point(hud)
+        a, self._take_card_at = self._take_card_at, None
         self._gate("放下拿着的", paused_at=cur)
-        self.inp.click(*p)
-        self._sleep(TAKE_RELEASE_WAIT_MS)
+        if a is not None:
+            what = f"点一下拿卡的位置 ({round(a[0])},{round(a[1])})"
+            for n in (1, 2):
+                self.inp.move(*a)
+                self._sleep(30)
+                self.inp.down(*a)
+                self.inp.up(*a)
+                self._sleep(TAKE_RELEASE_WAIT_MS)
+                sv = self._side_view()
+                if sv is not True:
+                    break
+                if n == 1:
+                    self.log(Detail("  点了一下还在侧视：卡栏变过，这个位置换成了别的卡，再点一下"))
+                    what = f"点了两下拿卡的位置 ({round(a[0])},{round(a[1])})"
+        else:
+            w, h = self._wh()
+            p = take_release_point(self._hud(w, h))
+            self.inp.click(*p)
+            self._sleep(TAKE_RELEASE_WAIT_MS)
+            sv = self._side_view()
+            what = f"点空白处 ({round(p[0])},{round(p[1])})"
+        if sv is True:
+            raise StepError(f"{what}以后还在侧视（右上角倍速键没出来），没放下拿着的东西")
         r = self._gate("放下以后", paused_at=cur)
-        self.log(Detail(f"  点空白处 ({round(p[0])},{round(p[1])}) 放下拿着的，停在第 {r.frame} 帧"))
+        self.log(Detail(f"  {what}放下" + ("（没截图，没核对）" if sv is None else "") + f"，停在第 {r.frame} 帧"))
         return r.frame
 
     def _wait_player(self, at):
@@ -1582,7 +1630,7 @@ class Executor:
                 except OSError as e:
                     raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             paused = False
-            taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、拿着步进到帧，再点空白处放下
+            taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、拿着步进到帧，再放下
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
                 f, steps = self.groups[gi]
@@ -1621,7 +1669,7 @@ class Executor:
                     # gap_ms：这一组最后一步等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
                     rec.update(gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast, step_adv=list(self.last_advs),
                                step_gap=list(self.last_gaps), step_keys=list(self.last_keys), hold_ms=round(self.hold, 1))
-                if taking:                                    # 到了这一组的帧：暂停中点空白处放下拿着的卡 / 关掉单位面板，直接做这一组
+                if taking:                                    # 到了这一组的帧：暂停中再点一下拿着的卡 / 点空白处关掉单位面板，直接做这一组
                     rec["stepped_while_holding"] = True
                     cur = self._release_take(cur)
                     taking, released = False, True

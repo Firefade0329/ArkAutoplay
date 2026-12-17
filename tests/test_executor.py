@@ -508,11 +508,21 @@ class DimClock(FakeClock):
 
 
 class TakeInput(NullInput):
-    """点一下卡（原地 down+up）、点住单位（触摸点格子）就进子弹时间；点空白处（click）放下、按技能 / 撤退键就出来。
-    拖卡部署（down 和 up 不在一处）不算。"""
+    """点一下卡（原地 down+up）、点住单位（触摸点格子）就进子弹时间。出来（用户 2026-12-17 实测）：拿着卡要在原处再点
+    一下那张卡，点空白处没用；点住单位的点空白处（click）或按技能 / 撤退键。拖卡部署（down 和 up 不在一处）不算。"""
+    _held = None                                              # "card" / "unit" / None
+    _card = None
+    shifted = False                                           # 拿着期间卡栏变了：拿卡的位置换成了别的卡（点一下变成拿着它）
+    stuck = False                                             # 怎么点都放不下
+
     def _slow(self, on):
         self.fake.dim = on
         self.fake.speed = 1.5 if on else 6.0                 # 子弹时间走得慢
+
+    def _release(self, x, y):
+        self._held = self._card = None
+        self._slow(False)
+        self.records.append(("released_at", round(x), round(y)))
 
     def down(self, x, y, force=False):
         super().down(x, y, force)
@@ -520,31 +530,54 @@ class TakeInput(NullInput):
 
     def up(self, x, y):
         super().up(x, y)
-        if getattr(self, "_at", None) == (round(x), round(y)):
-            self._slow(True)
+        at = (round(x), round(y))
+        if getattr(self, "_at", None) == at and not getattr(self, "_clicking", False):
+            if self._held == "card" and self._card == at:
+                if self.stuck:
+                    return
+                if self.shifted:                              # 这个位置现在是别的卡：换成拿着它，还在侧视
+                    self.shifted = False
+                    return
+                self._release(x, y)
+            else:
+                self._held, self._card = "card", at
+                self._slow(True)
 
     def touch_tap(self, x, y, toggles_pause=False, force=False):
         super().touch_tap(x, y, toggles_pause, force)
         if not toggles_pause:
+            self._held = "unit"
             self._slow(True)
 
     def key(self, name, hold_ms=30, force=False):
         super().key(name, hold_ms, force)
         if name in ("e", "q"):
+            self._held = self._card = None
             self._slow(False)
 
     def click(self, x, y, hold_ms=40):
-        super().click(x, y, hold_ms)
-        self._slow(False)
-        self.records.append(("released_at", round(x), round(y)))
+        held, self._at = self._held, None
+        self._clicking = True                                # NullInput.click 走 down / up：别当成点卡
+        try:
+            super().click(x, y, hold_ms)
+        finally:
+            self._clicking = False
+        self._held = held
+        if held == "unit":
+            self._release(x, y)
 
 
 class Take(unittest.TestCase):
-    """拿取（用户 2026-12-16）：到点拿起卡 / 点住单位，继续进子弹时间；到下一组先暂停、点空白处放下，再做下一组。"""
+    """拿取（用户 2026-12-16）：到点拿起卡 / 点住单位，继续进子弹时间；到下一组先暂停、放下（卡再点一下卡，单位点空白处），再做下一组。"""
 
-    def go(self, text, **kw):
+    def go(self, text, shifted=False, stuck=False, **kw):
         ck = DimClock(speed=6.0)
-        return run(text, clock=ck, inp_cls=TakeInput, **kw)
+
+        class Inp(TakeInput):
+            pass
+        Inp.shifted, Inp.stuck = shifted, stuck
+        with mock.patch.object(Executor, "_side_view", lambda ex: bool(ex.clock.dim)):   # 倍速键不显示 = 侧视
+            return run(text, clock=ck, inp_cls=Inp, **kw)
 
     def release_point(self, ex_settings=None):
         from arkautoplay.executor import take_release_point
@@ -559,7 +592,7 @@ class Take(unittest.TestCase):
         take = rep["groups"][0]["steps"][0]
         self.assertEqual((take["take"], take["card_slot"]), ("card", 1))               # 伊内丝在右数第 2 张
         rec = inp.records
-        i = rec.index(self.release_point())
+        i = rec.index(("released_at", *take["card_at"]))                               # 再点一下同一张卡放下（用户 2026-12-17）
         self.assertGreater(i, rec.index(("down", *take["card_at"])))                    # 先拿卡
         self.assertLess(i, max(k for k, r in enumerate(rec) if r[0] == "down"))        # 放下以后才拖卡部署
         self.assertTrue(any("[2] 40 - 拿取 伊内丝" in s for s in logs))
@@ -575,25 +608,59 @@ class Take(unittest.TestCase):
         self.assertEqual((len(enter), len(leave)), (1, 1), logs)
         self.assertTrue(deploy and enter[0] < deploy[0] < leave[0], logs)
 
+    def test_card_bar_changed_while_holding_taps_twice(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", shifted=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        at = tuple(rep["groups"][0]["steps"][0]["card_at"])
+        self.assertEqual(inp.records.count(("up", *at)), 3)                             # 拿一下、点一下换卡、再点一下放下
+        self.assertIn(("released_at", *at), inp.records)
+        self.assertFalse(ck.dim)
+
+    def test_still_held_after_release_stops_paused(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", stuck=True)
+        self.assertIn("没放下", rep["result"])
+        self.assertTrue(rep["result"].startswith("出错停下"), rep["result"])
+        at = tuple(rep["groups"][0]["steps"][0]["card_at"])
+        self.assertEqual(inp.records.count(("up", *at)), 3)                             # 点两下就不再点
+        self.assertNotIn("steps", [k for k, v in rep["groups"][1].items() if v])         # 下一组没做
+        self.assertTrue(ck._paused)
+
+    def test_take_not_seen_is_only_a_warning(self):
+        with mock.patch.object(Executor, "_side_view", lambda ex: False):
+            rep, inp, ck, logs = run("卡栏: 伊内丝\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", clock=DimClock(speed=6.0), inp_cls=TakeInput)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("可能没拿起来" in t for t in logs), logs)
+
+    def test_speed_button_tells_side_view(self):
+        from arkautoplay import vision as V
+        from arkautoplay.hud import Hud
+        for ui in (90, 100):
+            hud = Hud(1920, 1080, ui)
+            img = np.zeros((1080, 1920, 3), np.uint8)
+            self.assertEqual(V.speed_shown(img, hud), (False, 0))                      # 侧视：倍速键不显示
+            cx, cy = (round(v) for v in hud.speed_button)
+            img[cy - 15:cy + 15, cx - 25:cx + 25] = 255                                 # 1X 图标（真机截图约 770 亮像素）
+            self.assertTrue(V.speed_shown(img, hud)[0])
+
     def test_last_step_take_stays_held_and_paused(self):
         rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 卡位1\n")
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertTrue(ck.latest().paused and ck._paused)
         self.assertTrue(ck.dim)                                                         # 还拿着
-        self.assertNotIn(self.release_point(), inp.records)
+        self.assertFalse([r for r in inp.records if r[0] == "released_at"])
         self.assertFalse(any("解除子弹时间" in t for t in _), _)
 
     def test_next_step_near_releases_without_resuming(self):
         rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n44 部署 伊内丝 D5 右\n", lead=2)
         self.assertEqual(rep["result"], "完成", rep["result"])
-        self.assertIn(self.release_point(), inp.records)
+        self.assertIn(("released_at", *rep["groups"][0]["steps"][0]["card_at"]), inp.records)
         self.assertEqual(rep["groups"][1]["at"], 44)
         self.assertNotIn("paused_at", rep["groups"][1])                                 # 没继续再暂停
 
     def test_take_then_pause_waits_for_the_player_after_releasing(self):
         rep, inp, ck, logs = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n160 暂停\n220 部署 伊内丝 D5 右\n")
         self.assertEqual(rep["result"], "完成", rep["result"])
-        self.assertIn(self.release_point(), inp.records)
+        self.assertIn(("released_at", *rep["groups"][0]["steps"][0]["card_at"]), inp.records)
         self.assertIn("player_pause", rep["groups"][1])
         self.assertEqual([g["at"] for g in rep["groups"]], [40, 160, 220])
 
@@ -601,7 +668,7 @@ class Take(unittest.TestCase):
         rep, inp, _, _ = self.go("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n100 拿取 D5\n200 撤退 D5\n")
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertEqual(rep["groups"][1]["steps"][0]["take"], "tile")
-        self.assertIn(self.release_point(), inp.records)
+        self.assertIn(self.release_point(), inp.records)                               # 场上单位：点空白处
         self.assertEqual(inp.records.count(("key", "q")), 1)
 
     def test_check_wants_take_last_in_its_frame(self):
