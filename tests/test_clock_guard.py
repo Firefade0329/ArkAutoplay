@@ -240,6 +240,36 @@ class SealBarCovered(unittest.TestCase):
         self.assertGreater(self.biggest_jump(guarded), 50)
 
 
+class CardDraggedOverTheCostBar(unittest.TestCase):
+    """停着拖卡盖住费用条（clock.guarded_clock 第 3 条）。读数剪自队友真机 2026-12-17 的停下时钟记录（1920×1080）：
+    pause_drag_*：三局都在第 3216 帧停住、部署最右边那张卡，费用条被拖着的卡盖住又露出来，费用尺补成 3217，程序停在
+    “部署前游戏不在暂停”；step_pause_assist：同一天另一局，步进停住的那一下（停住后 0.016 秒）费用尺补的 1 帧是真的。"""
+
+    def setUp(self):
+        self.scenes = json.loads((Path(__file__).parent / "data" / "clock_scenes.json").read_text(encoding="utf-8"))
+
+    def play(self, name, make):
+        sc = self.scenes[name]
+        return feed(sc["rows"], sc["height"], make, sc["cycle"], sc["direction"]), [r[6] for r in sc["rows"] for _ in range(r[2])]
+
+    def test_a_card_dragged_over_the_cost_bar_while_paused_is_not_a_frame(self):
+        for name in ("pause_drag_a", "pause_drag_b", "pause_drag_c"):
+            plain, recorded = self.play(name, plain_clock)
+            self.assertEqual([x[0] for x in plain], recorded, name)              # 回放没走样：和真机读到的逐点一样
+            self.assertEqual(recorded[-1], 3217, name)
+            guarded = [x[0] for x in self.play(name, C.guarded_clock)[0]]
+            self.assertEqual(guarded[-1], 3216, name)                            # 包了一层：还停在 3216
+            self.assertEqual(guarded, [min(f, 3216) for f in recorded], name)    # 别的地方一帧不差
+            self.assertIn("costbar_plateau_paused_ignored", [x[1] for x in self.play(name, C.guarded_clock)[0]], name)
+
+    def test_the_frame_a_step_ends_on_is_still_counted(self):
+        plain, recorded = self.play("step_pause_assist", plain_clock)
+        self.assertEqual([x[0] for x in plain], recorded)
+        guarded, _ = self.play("step_pause_assist", C.guarded_clock)
+        self.assertEqual([x[0] for x in guarded], recorded)
+        self.assertIn("costbar_assist_plateau", [x[1] for x in guarded])        # 停住那一下费用尺补的 1 帧照留
+
+
 class SealClockUsesTheGuard(unittest.TestCase):
     def test_build_swaps_in_the_guarded_reader(self):
         class Backend:

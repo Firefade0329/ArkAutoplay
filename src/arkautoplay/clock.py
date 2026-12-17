@@ -83,6 +83,7 @@ REANCHOR_AHEAD = 6                                        # 印章条重新对�
 REANCHOR_AHEAD_RATIO = 0.25                               # 再加上被挡住期间数了的帧的这个比例（费用涨得慢时费用条会少数几帧）
 BAR_STILL_S = 0.25                                        # 费用条这么久没动（费用满了、也被挡住了）就不拿它当依据
 REANCHOR_INSIST_S = 1.0                                   # 同一个“超前”的位置这么久以后还在：不是一闪而过的数字，照费用尺的认
+PAUSED_ASSIST_S = 0.25                                    # 停住超过这么久，费用条再“走”也不是游戏走了（真机：真走的那一下在停住后 0.02 秒内）
 
 
 def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
@@ -95,7 +96,12 @@ def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
        数字的动画照样在飘），那一段走的不算数。
     2. 被挡住时少数（GuardedClock.tick）：游戏走一帧同时停住，画面上已经是暂停，费用尺就不数费用条的这一下。步进每次都是
        这样停的，所以爆炸盖住印章条时时钟落后 1～2 帧，程序多步进，实际做晚了（而且日志里看不出来）。现在：上一次取样
-       还在跑、这一次刚停住时，费用条走了的照数。一直停着时费用条变了（界面盖住又回来）仍然不数。"""
+       还在跑、这一次刚停住时，费用条走了的照数。一直停着时费用条变了（界面盖住又回来）仍然不数。
+    3. 停着时拖卡盖住费用条，多数 1 帧（GuardedClock.tick）：印章条停在几帧长得一样的位置时，费用尺看费用条往前走了
+       就补 1 帧（costbar_assist_plateau），停着也补。队友真机 2026-12-17（1920×1080）连着三局在第 3216 帧停住部署
+       最右边那张卡，拖卡经过费用条，白条被盖住又露出来，时钟读成 3217，程序停在“部署前游戏不在暂停”；印章条一直没动、
+       停下截图里游戏也停着。现在：停住超过 PAUSED_ASSIST_S 以后这样补的 1 帧退掉。步进停住的那一下照补（真机那次是停住后
+       0.016 秒）。"""
     from dataclasses import replace
 
     from ark_costruler.core.clock import OrangeClock
@@ -155,6 +161,7 @@ def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
     class GuardedClock(OrangeClock):
         _was_running = False
         _wrap = None                                          # 停住那一下按“费用条回零”数了几帧：（回零前的长度, 几帧）
+        _run_t = None                                         # 最近一次读到“在跑”的取样时间（秒）
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
@@ -163,6 +170,15 @@ def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
         def tick(self, frame):
             before, self.costbar.last_step, self.costbar.wrap_from = self.latest_frame, 0, None
             r = super().tick(frame)
+            held = self._run_t is None or frame.timestamp_s - self._run_t > PAUSED_ASSIST_S
+            if r.note == "costbar_assist_plateau" and r.is_paused and held and r.total_frame is not None:
+                self.latest_frame -= 1                         # 停了一阵子了：费用条是被盖住又露出来，不是走了一帧
+                self._secondary_assist_frames -= 1
+                self._plateau_assist_frames -= 1
+                r = replace(r, total_frame=self.latest_frame, subframe_offset=r.subframe_offset - 1,
+                            oc=None if r.oc is None else (r.oc - 1) % self.lut.period_frames, note="costbar_plateau_paused_ignored")
+            if r.is_paused is False:
+                self._run_t = frame.timestamp_s
             if self._wrap is not None and r.costbar_px:        # 又看得见费用条了
                 px, n = self._wrap
                 self._wrap = None
