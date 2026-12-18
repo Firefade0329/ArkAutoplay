@@ -52,6 +52,20 @@ class TakeGuard(unittest.TestCase):
         self.ex.grab = None                       # 纯离线演练不依赖截图
         self.assertEqual(self.ex._release_take(40), 40)
 
+    def test_a_tap_on_a_card_is_held(self):
+        """按下和松开挨着发会落在同一个渲染帧里（60 帧一帧 17 毫秒）：拿起、放下都要按住一会儿。"""
+        at = []
+        down, up = self.ex.inp.down, self.ex.inp.up
+        self.ex.inp.down = lambda *a, **k: (at.append(("down", time.perf_counter())), down(*a, **k))
+        self.ex.inp.up = lambda *a, **k: (at.append(("up", time.perf_counter())), up(*a, **k))
+        self.ex.grab = None
+        self.ex._written_slot = lambda st, img: (0, None, "轴里写的")
+        self.ex._take(self.step, {})                           # 拿起
+        self.ex._release_take(40)                              # 放下
+        self.assertEqual([k for k, _ in at], ["down", "up"] * 2)
+        for (_, a), (_, b) in zip(at[::2], at[1::2]):
+            self.assertGreaterEqual(b - a, 0.035)
+
     def test_second_tap_rechecks_pause(self):
         self.ex._take_card_at = (1840, 997)
         self.ex.grab = lambda: np.zeros((1080, 1920, 3), np.uint8)

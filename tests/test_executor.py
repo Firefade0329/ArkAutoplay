@@ -422,15 +422,16 @@ class PlayerPause(unittest.TestCase):
 
 
 class LastPause(unittest.TestCase):
-    """异常补暂停只在仍有操作许可、读数和截图都说在跑时尝试一次。"""
+    """打轴途中停下（急停也算）：截图和时钟都说在跑才按一次暂停；越过急停和甩角，不越过前台。"""
 
     def stop_while_waiting(self, button="running", *, code="", blocked=None, paused=False,
-                           interrupted=False, stop_on_shot=False, recovered=False, no_image=False):
+                           interrupted=False, stop_on_shot=False, recovered=False, no_image=False, jumped=False, pressed_p=False):
         from arkautoplay.inputs import Abort
         ax = make_axis("卡栏: 伊内丝\n300 部署 伊内丝 D5 右\n")
         clock = FakeClock(start_frame=20)
         inp = NullInput(clock)
-        inp.blocked = lambda force=False: blocked if not force else None
+        # 和 PcInput.blocked 一样：force 越过急停和甩角，不越过前台
+        inp.blocked = lambda force=False: blocked if blocked == "失焦" or not force else None
         img = np.zeros((1080, 1920, 3), np.uint8)
 
         def shot():
@@ -453,6 +454,11 @@ class LastPause(unittest.TestCase):
                 clock.toggle_pause()  # 模拟补键没有生效
             if interrupted:
                 raise KeyboardInterrupt
+            if pressed_p:
+                ex.stop_event.set()
+            if jumped:                                        # 时钟帧跳了：_read 会一直报同一个错
+                ex._read = mock.Mock(side_effect=Abort("时钟帧跳了"))
+                ex._read()
             raise Abort("停止", code)
 
         ex._wait_until = fail
@@ -469,14 +475,26 @@ class LastPause(unittest.TestCase):
         self.assertEqual(rec, [("shot",), ("key", "space")])
         self.assertTrue(info["stop_pause_pressed"])
 
-    def test_no_new_press_after_manual_stop_or_lost_permission(self):
-        for code in ("user", "focus", "input", "missed", "battle_over"):
+    def test_manual_stop_and_crash_also_leave_the_game_paused(self):
+        press = [("shot",), ("key", "space")]
+        self.assertEqual(self.stop_while_waiting(code="user", blocked="急停", pressed_p=True)[0], press)
+        self.assertEqual(self.stop_while_waiting(code="user", blocked="鼠标甩到了屏幕左上角")[0], press)
+        self.assertEqual(self.stop_while_waiting(stop_on_shot=True)[0], press)
+        self.assertEqual(self.stop_while_waiting(interrupted=True)[0], press)
+
+    def test_a_clock_jump_still_gets_the_press(self):
+        rec, info = self.stop_while_waiting(jumped=True)
+        self.assertEqual(rec, [("shot",), ("key", "space")])
+        self.assertTrue(info["stop_pause_pressed"])
+
+    def test_no_press_without_a_battle_or_the_window(self):
+        for code in ("focus", "input", "missed", "battle_over"):
             with self.subTest(code=code):
                 self.assertEqual(self.stop_while_waiting(code=code)[0], [("shot",)])
-        self.assertEqual(self.stop_while_waiting(interrupted=True)[0], [("shot",)])
 
-    def test_neither_stale_permission_nor_one_visual_hint_is_enough(self):
-        for reason in [dict(stop_on_shot=True), dict(paused=True), dict(blocked="失焦"),
+    def test_one_hint_alone_is_not_enough(self):
+        for reason in [dict(paused=True), dict(blocked="失焦"), dict(blocked="失焦", code="user"),
+                       dict(paused=True, code="user", pressed_p=True),       # 人按完急停自己又按了暂停
                        dict(button="unknown"), dict(button="paused"), dict(no_image=True)]:
             with self.subTest(**reason):
                 self.assertEqual(self.stop_while_waiting(**reason)[0], [("shot",)])

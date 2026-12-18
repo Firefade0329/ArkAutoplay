@@ -212,6 +212,7 @@ class StepError(RuntimeError):
     pass
 
 
+LAST_PAUSE = ("", "step", "late", "user", "crash")     # 这样停下的，游戏还在跑就试着暂停一次（_last_pause）
 GO_ON = ("done", "battle_over", "late", "missed")   # 这样结束的，面板可以接着等下一局（Abort.code；done 是轴做完了）。别的都要人再点一次“开始”
 OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚要在第几帧露出来（真机 8 次开局都是第 0～2 帧）
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
@@ -224,6 +225,7 @@ TAKE_RESUME_S = 2.0                 # 拿取后按继续：最多等这么久看
 TAKE_STILL_S = 0.6                  # 子弹时间里按了暂停：帧连着这么久不动才算停住（慢动作里帧本来就隔得久，没实测）
 TAKE_PAUSE_MAX_S = 3.0              # 子弹时间里按了暂停：这么久还停不住就停下
 TAKE_RELEASE_WAIT_MS = 300          # 放下以后等镜头转回普通视角（没实测）
+TAP_HOLD_S = 0.04                   # 原地点一下卡按住多久（和 InputBackend.click 的默认一样）
 PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
@@ -720,13 +722,19 @@ class Executor:
         self.inp.move(*a)
         self._sleep(30)
         self._gate("拿卡", paused_at=self._cur)
-        self.inp.down(*a)
-        self.inp.up(*a)                                       # 点一下：卡拿在手上，镜头转侧视（不拖，不会放下）
+        self._tap_card(a)                                     # 点一下：卡拿在手上，镜头转侧视（不拖，不会放下）
         self._sleep(self.s.hold_wait_ms)
         self._take_card_at = a
         rec.update(card_slot=slot, card_how=how, card_at=[round(a[0]), round(a[1])],
                    card_width=None if cw is None else round(float(cw), 1))
         self._check_taken(rec)
+
+    def _tap_card(self, a):
+        """原地点一下卡：按住 TAP_HOLD_S 再松开。按下和松开挨着发会落在游戏的同一个渲染帧里，
+        按键在这种情况下已知会漏（DEVELOPMENT.md“按键怎么被游戏读到”），鼠标没有证据说不会，和别处的点击一样按住。"""
+        self.inp.down(*a)
+        time.sleep(TAP_HOLD_S)                                # 这时游戏停着，多按一会儿不占帧；急停由下面的 up 处理
+        self.inp.up(*a)
 
     def _side_view(self):
         """现在是不是侧视（拿着卡、点住单位）：侧视时右上角倍速键不显示（用户 2026-12-17 截图，vision.speed_shown）。
@@ -813,8 +821,7 @@ class Executor:
                     self._gate("再次放下拿着的卡", paused_at=cur)
                 self.inp.move(*a)
                 self._sleep(30)
-                self.inp.down(*a)
-                self.inp.up(*a)
+                self._tap_card(a)
                 self._sleep(TAKE_RELEASE_WAIT_MS)
                 sv = self._side_view()
                 if sv is not True:
@@ -1320,9 +1327,11 @@ class Executor:
             return None
 
     def _last_pause(self, img, captured_at):
-        """执行中出错时，在原有操作许可内尽力保局。画面和战斗读数必须同时确认在跑。"""
-        if (not self._may_pause_on_error or self.end not in ("", "step", "late")
-                or self.stop_event.is_set() or self._slow or "loss_at" in self.info.get("checkpoints", {})):
+        """打轴途中停下（急停、甩角、出错、超帧都算）以后最后试一次暂停，免得游戏没人管地跑下去。
+        只按一次，按完不核对。停下那一刻的截图（右上角是暂停键）和时钟（新鲜、在战斗、在跑）都说在跑才按；越过急停和甩角，
+        不越过前台（和 _pause_if_running 一样的规矩，第三轮审计）：切走了窗口、系统拒绝输入、这一局已经没了、正在点重开都不按。"""
+        if (not self._may_pause_on_error or self.end not in LAST_PAUSE
+                or self._slow or "loss_at" in self.info.get("checkpoints", {})):
             return
         self._may_pause_on_error = False
         try:
@@ -1340,15 +1349,18 @@ class Executor:
                          f"没按{self._pk()}——请看一眼游戏是不是还在跑")
                 return
             blocked = getattr(self.inp, "blocked", None)
-            why = blocked() if blocked is not None else None
+            why = blocked(force=True) if blocked is not None else None
             if why:
                 self.log(f"  停下时游戏在跑，可{why}，没按{self._pk()}——请手动暂停")
                 return
-            r = self._gate("异常补暂停")
-            if r.paused is not False or r.source == "orange_frozen" or time.perf_counter() - captured_at > self.s.fresh_s:
-                self.log("  截图与运行状态无法核对，请手动确认暂停")
+            # 截图到现在人可能自己按了暂停：按之前再看一眼时钟。直接取读数，不走 _read：因为“时钟帧跳了”停下时，
+            # _read 会把同一个错再报一遍，可这正是最常见的意外停下，游戏真的在跑。
+            r, now = self.clock.latest(), time.perf_counter()
+            if (r.frame is None or not r.in_battle or r.paused is not False or r.source == "orange_frozen"
+                    or now - r.t > self.s.fresh_s or now - captured_at > self.s.fresh_s):
+                self.log(f"  停下时截图里游戏在跑，时钟没跟着确认，没按{self._pk()}——请看一眼游戏是不是还在跑")
                 return
-            self.inp.key(self.s.pause_key)
+            self.inp.key(self.s.pause_key, force=True)
             self.info["stop_pause_pressed"] = True
             self.log(f"  停下时游戏在跑，按了一次{self._pk()}")
         except Exception as e:  # noqa: BLE001              # 收尾不能再出新的错
