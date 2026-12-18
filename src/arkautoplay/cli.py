@@ -860,16 +860,6 @@ def cmd_restart(a):
         cleanup.append(g.stop)
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
         winapi.bring_to_front(hwnd)
-        t_end, said = time.monotonic() + 15, False          # 系统不一定让后台程序把窗口拉到前台：等一会儿，不行就请人点一下
-        while winapi.foreground() != hwnd:
-            if stop.is_set():
-                raise inputs.Abort("急停", "user")
-            if time.monotonic() > t_end:
-                raise inputs.Abort("游戏窗口一直不在前台（15 秒），什么都没点", "focus")
-            if not said and time.monotonic() > t_end - 13:
-                log("请点一下游戏窗口（游戏要在前台才发输入）")
-                said = True
-            time.sleep(0.05)
         time.sleep(0.3)
         from arkautoplay import imgio
         trace_dir = work_dir("restart", f"trace-{stamp}") if a.save_shots else None
