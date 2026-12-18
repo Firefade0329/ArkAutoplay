@@ -154,7 +154,7 @@
 
 ## 致谢
 
-- 计时用的是队友的“印章费用尺”（ark-dimo-costruler），作者同意在本工具里使用、修改并随仓库公开。它基于 ZeroAd-06/ArknightsCostBarRuler（MIT 许可），许可证原文在源码仓库的 `ark-dimo-costruler/LICENSE-ArknightsCostBarRuler`，exe 压缩包里是 `LICENSE-ArknightsCostBarRuler.txt`。
+- 计时用的是队友的“印章费用尺”（ark-dimo-costruler），基于 ZeroAd-06/ArknightsCostBarRuler。两份许可证见源码目录 `ark-dimo-costruler/` 下的 `LICENSE` 和 `LICENSE-ArknightsCostBarRuler`。打包时分别附上 `LICENSE-ark-dimo-costruler.txt` 和 `LICENSE-ArknightsCostBarRuler.txt`。
 - 步进按法、暂停中选中单位的做法、游戏设置在注册表里的位置，参考了开源工具“明日方舟帧操小助手”（CloudTracey/arknights-frame-assistant，GPL-3.0）。本工具只借鉴了做法，没有复制它的代码。
 
 ## 自己改代码

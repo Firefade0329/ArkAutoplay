@@ -67,6 +67,12 @@ def build(name, script, windowed, info):
     subprocess.run(cmd, cwd=str(ROOT), check=True)
 
 
+def copy_licenses(out):
+    """费用尺及其上游的许可声明都随副本分发。"""
+    shutil.copy2(RULER / "LICENSE", out / "LICENSE-ark-dimo-costruler.txt")
+    shutil.copy2(RULER / "LICENSE-ArknightsCostBarRuler", out / "LICENSE-ArknightsCostBarRuler.txt")
+
+
 def main():
     for s in (sys.stdout, sys.stderr):                       # 输出重定向到文件时按 UTF-8 写中文
         if (s.encoding or "").lower().replace("-", "") != "utf8":
@@ -79,7 +85,7 @@ def main():
     build("ArkAutoplay", panel, windowed=True, info=info)
     build("ArkAutoplay-cli", cli, windowed=False, info=info)
     shutil.copy2(ROOT / "README.md", OUT / "README.md")
-    shutil.copy2(ROOT / "ark-dimo-costruler" / "LICENSE-ArknightsCostBarRuler", OUT / "LICENSE-ArknightsCostBarRuler.txt")  # MIT：随副本附许可声明
+    copy_licenses(OUT)
     shutil.copytree(ROOT / "docs", OUT / "docs")
     (OUT / "examples").mkdir()
     for p in (SRC / "arkautoplay" / "data" / "examples").glob("*"):      # 只放写法示例；仓库 examples/ 里的真轴不随包发
