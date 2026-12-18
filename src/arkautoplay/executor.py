@@ -1645,7 +1645,7 @@ class Executor:
                 "info": self.info, "settings": asdict(self.s), "groups": self.report}
 
     def run(self, count=None):
-        """count：只做几组（从开始那组数），做完按暂停键继续、结束。"""
+        """count 限制从起始组算起的执行组数。最后一组做完保留暂停，等人接手。"""
         self.t_start = time.time()
         result, self.end = "完成", "done"
         evidence = {}
