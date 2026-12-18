@@ -287,6 +287,7 @@ class Executor:
         self.state = "准备"
         self.idx = 0
         self.groups = axis.groups()
+        self._may_pause_on_error = False
         self.checkpoints = None  # 仅由面板在确认后安装，报轴、演练和普通实战都不装
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
         self._armed = False
@@ -615,6 +616,7 @@ class Executor:
         """成对动作（取消暂停 → 再暂停）做到一半停下以后：只有游戏窗口还在前台、刚读到新鲜的战斗读数、明确在跑时，
         才补按一次暂停键（越过急停和甩角，不越过前台），再确认结果；否则不发任何新输入（输入层已经松开按着的键），
         日志如实写状态。"""
+        self._may_pause_on_error = False  # 成对动作自行收尾，异常处理不能再按一次
         blocked = getattr(self.inp, "blocked", None)
         why = blocked(force=True) if blocked is not None else None
         if why:
@@ -1291,11 +1293,12 @@ class Executor:
             self.log(Detail(f"  截图没存上：{e}"))
             return None
 
-    def _last_pause(self, img):
-        """意外停下（急停、出错、Ctrl+C 都算）以后最后试一次暂停（用户 2026-12-16）：只看停下那一刻截图右上角的暂停键——
-        两竖条（在跑）才按一次暂停键，三角（停着）、认不出（结算画面、菜单盖着、没有截图）都不按。先截图再按；按完不核对、
-        不按第二次（意外停下可能就是暂停键不起作用，用户 2026-12-16）。越过急停和甩角，不越过前台：游戏不在前台就不按（按键会发到别的窗口）。
-        时钟读数不参考：印章条被挡住时它会把停着读成在跑，见 DEVELOPMENT.md。"""
+    def _last_pause(self, img, captured_at):
+        """执行中出错时，在原有操作许可内尽力保局。画面和战斗读数必须同时确认在跑。"""
+        if (not self._may_pause_on_error or self.end not in ("", "step", "late")
+                or self.stop_event.is_set() or self._slow or "loss_at" in self.info.get("checkpoints", {})):
+            return
+        self._may_pause_on_error = False
         try:
             if img is None:
                 self.log(Detail("  停下时没有截图，没试着暂停"))
@@ -1311,23 +1314,27 @@ class Executor:
                          f"没按{self._pk()}——请看一眼游戏是不是还在跑")
                 return
             blocked = getattr(self.inp, "blocked", None)
-            why = blocked(force=True) if blocked is not None else None
+            why = blocked() if blocked is not None else None
             if why:
                 self.log(f"  停下时游戏在跑，可{why}，没按{self._pk()}——请手动暂停")
                 return
-            self.inp.key(self.s.pause_key, force=True)
+            r = self._gate("异常补暂停")
+            if r.paused is not False or r.source == "orange_frozen" or time.perf_counter() - captured_at > self.s.fresh_s:
+                self.log("  截图与运行状态无法核对，请手动确认暂停")
+                return
+            self.inp.key(self.s.pause_key)
             self.info["stop_pause_pressed"] = True
             self.log(f"  停下时游戏在跑，按了一次{self._pk()}")
         except Exception as e:  # noqa: BLE001              # 收尾不能再出新的错
             self.log(f"  停下时试着暂停没成功（{e}）：游戏可能还在跑，请手动暂停")
 
     def _evidence(self, tag):
-        """停下 / 出错时留证据：一张当前画面、时钟最近的记录。截到的画面记在 _stop_img，给 _last_pause 看暂停键。"""
+        """先用刚截的画面核对，再保存截图和时钟记录。写文件的耗时不可控。"""
         out = {}
-        self._stop_img = None
         try:
+            captured_at = time.perf_counter()
             img = self._shot()
-            self._stop_img = img
+            self._last_pause(img, captured_at)
             if img is not None:
                 p = self._save(img, tag)
                 out["screenshot"] = str(p) if p else None
@@ -1657,6 +1664,7 @@ class Executor:
                         self._wait_opening()
                     if gi == start:
                         self._wait_foreground(trigger)
+                        self._may_pause_on_error = True
                     r0 = self._read()
                     if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
@@ -1733,27 +1741,22 @@ class Executor:
             self.state = "停止"
             self.log(result)
             evidence = self._evidence("stop")
-            if self.end != "battle_over":
-                self._last_pause(self._stop_img)
         except StepError as e:
             result = f"出错停下（游戏留在暂停，可以手动接着打；从下一组接着跑用“从第几组”）：{e}"
             self.end = "step"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
-            self._last_pause(self._stop_img)
         except OSError as e:                                  # 系统拒绝了某个输入（以前这里不接，明细就不落盘了；审计 C02）
             result, self.end = f"出错停下：系统拒绝了输入（{e}）。游戏停没停、键有没有按着看下面的日志", "input"
             self.state = "出错"
             self.log(result)
             evidence = self._evidence("error")
-            self._last_pause(self._stop_img)
         except BaseException:                                 # Ctrl+C、没料到的错：照原样往外抛，下面收尾时把明细存下来
             result, self.end = "中断：Ctrl+C 或程序出错，没正常收尾", "crash"
-            try:                                              # 也最后试一次暂停；这里再出什么事都不能盖掉原来那个错
+            try:                                              # 只留证据；这里再出什么事都不能盖掉原来那个错
                 self.log(result)
                 self._evidence("crash")
-                self._last_pause(self._stop_img)
             except BaseException:  # noqa: BLE001
                 pass
             raise
