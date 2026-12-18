@@ -145,6 +145,86 @@ class GuardFlow(unittest.TestCase):
         self.assertEqual(self.input.records, [])
         self.assertIsNone(self.clock.life_probe)
 
+    def test_pending_pause_takes_priority_even_before_last_checkpoint(self):
+        # 下一组目标 98，提前 3 帧在 95 按暂停，最后检查点却在 198。
+        self.ex.grab = mock.Mock(return_value=None)
+        self.guard.allowed = mock.Mock(return_value=True)
+        self.ex._read = mock.Mock(side_effect=[self.read(1, f) for f in (83, 94, 95, 96)])
+        self.assertEqual(self.ex._wait_until(95), 95)
+        self.assertEqual(self.ex._wait_until(95), 96)
+        self.ex.grab.assert_not_called()
+        self.guard.allowed.assert_not_called()
+        self.assertFalse(self.clicks)
+
+    def test_old_sample_does_not_leave_room_for_a_screenshot(self):
+        # 读数尚未过期，但 0.1 秒内游戏可能已经向前走了好几帧。
+        older = Reading(80, False, True, "orange_seal", time.perf_counter() - 0.1, life=1)
+        self.ex._read = mock.Mock(side_effect=[older, self.read(1, 95)])
+        self.ex.grab = mock.Mock(return_value=None)
+        self.assertEqual(self.ex._wait_until(95), 95)
+        self.ex.grab.assert_not_called()
+
+    def test_review_can_start_early_but_must_not_click_if_the_pause_is_due(self):
+        self.ex.grab = mock.Mock(side_effect=self.grab)
+        self.ex._read = mock.Mock(side_effect=[self.read(1, f) for f in (72, 94, 95)])
+        self.assertEqual(self.ex._wait_until(95), 95)
+        self.ex.grab.assert_called_once()
+        self.assertFalse(self.clicks)
+
+    def test_occlusion_retries_slow_down_and_resume_after_the_group(self):
+        self.ex.grab = mock.Mock(return_value=None)
+        frames = iter([(0, 30), (0.25, 38), (0.5, 45), (0.75, 53), (1, 60), (1.5, 75),
+                       (2.17, 95), (2.4, 102), (5.5, 195)])
+
+        def read():
+            elapsed, f = next(frames)
+            clock.perf_counter.return_value = 100 + elapsed
+            return Reading(f, False, True, "orange_seal", 100 + elapsed, life=1)
+
+        self.ex._read = read
+        with mock.patch("arkautoplay.checkpoints.time") as clock:
+            self.assertEqual(self.ex._wait_until(95), 95)
+            self.assertEqual(self.ex.grab.call_count, 3)
+            self.assertEqual(self.ex._wait_until(195), 195)
+            self.assertEqual(self.ex.grab.call_count, 4)
+        self.assertFalse(self.clicks)
+
+    def test_retry_delay_is_bounded_and_only_applies_to_the_same_loss_and_group(self):
+        self.ex.grab = mock.Mock(return_value=None)
+        with mock.patch("arkautoplay.checkpoints.time") as clock:
+            def see(t, life=2, trigger=150):
+                clock.perf_counter.return_value = 100 + t
+                r = Reading(30 + int(30 * t), False, True, "orange_seal", 100 + t, life=life)
+                self.guard.observe(r, trigger=trigger)
+
+            for t in (0, 0.25, 0.75, 1.75, 2.75):
+                see(t)
+            self.assertEqual(self.ex.grab.call_count, 5)
+            see(2.875, 1)  # 即使耐久变了，仍遵守 0.25 秒的最小间隔
+            self.assertEqual(self.ex.grab.call_count, 5)
+            see(3, 1)
+            see(3.25, 1)
+            self.assertEqual(self.ex.grab.call_count, 7)
+            see(3.5, 1, trigger=195)
+            self.assertEqual(self.ex.grab.call_count, 8)
+
+    def test_full_life_can_still_be_observed_right_before_a_pause(self):
+        self.guard.full_at = None
+        self.ex.grab = mock.Mock(return_value=None)
+        self.ex._read = mock.Mock(side_effect=[self.read(3, 94), self.read(1, 95)])
+        self.assertEqual(self.ex._wait_until(95), 95)
+        self.assertEqual(self.guard.full_at, 94)
+        self.ex.grab.assert_not_called()
+
+    def test_full_life_breaks_the_previous_occlusion_streak(self):
+        self.ex.grab = mock.Mock(return_value=None)
+        with mock.patch("arkautoplay.checkpoints.time") as clock:
+            for i, life in enumerate((1, 1, 1, 1, 3, 1)):
+                t = 100 + 0.25 * i
+                clock.perf_counter.return_value = t
+                self.guard.observe(Reading(30 + i * 7, False, True, "orange_seal", t, life=life))
+        self.assertEqual(self.ex.grab.call_count, 4)
+
     def test_no_click_when_ambiguous_or_no_permission(self):
         for r in [self.read(None), self.read(1, 198), self.read(1, 201),
                   Reading(45, False, True, "orange_frozen", time.perf_counter(), life=1),

@@ -13,6 +13,8 @@ from arkautoplay.paths import setup_ruler_path
 setup_ruler_path()
 
 DIMO = "level_crisis_v2_05-01"
+REVIEW_MARGIN = 12  # 距执行器按暂停的触发点至少留出这些游戏帧。二倍速时 12 帧约 200 毫秒。
+REVIEW_GAP_S = 0.25
 
 
 def parse_groups(text, count):
@@ -129,6 +131,8 @@ class Checkpoints:
         self.full_at = None
         self.last_sample = None
         self.next_review = 0.0
+        self._failed_key = None
+        self._retry_at = self._retry_gap = 0.0
         self.detail = ex.info["checkpoints"] = dict(attempt=attempt, until=self.until, reached=[])
 
     def start(self, start):
@@ -164,7 +168,12 @@ class Checkpoints:
         return (r.in_battle and r.source == "orange_seal" and r.frame is not None
                 and 0 <= r.frame < self.until and time.perf_counter() - r.t <= self.ex.s.fresh_s)
 
-    def observe(self, r):
+    def _room(self, r, trigger):
+        # 读数是截图时的。按执行器允许的最高帧速折算已经过去的时间。
+        age = max(0.0, time.perf_counter() - r.t)
+        return trigger - r.frame > REVIEW_MARGIN + age * 30 * self.ex.s.max_clock_speed
+
+    def observe(self, r, *, trigger=None):
         ex = self.ex
         if self.probe is None or r.t == self.last_sample or not self._usable(r):
             return
@@ -175,27 +184,38 @@ class Checkpoints:
             self.full_at = None
             return
         if r.life == 3:
+            self._failed_key = None
             if self.full_at is None:
                 self.full_at = self.detail["full_at"] = r.frame
                 ex.log(f"第 {r.frame} 帧，读到耐久 3，开始判漏")
             return
         if self.full_at is None or r.life not in (1, 2) or r.frame <= self.full_at:
             return
-        # 重开前再独立截整图确认。时钟闪一下、遮挡或手动暂停都不要抢操作。
-        if r.paused is not False or r.t < self.next_review:
+        # 提前量已算进 trigger。临近暂停仍收耐久 3，但不核对轴文件、截整图或点齿轮。
+        trigger = self.until if trigger is None else min(trigger, self.until)
+        if r.paused is not False or r.t < self.next_review or not self._room(r, trigger):
+            return
+        key = (trigger, r.life)
+        if self._failed_key == key and r.t < self._retry_at:
             return
         t = time.perf_counter()
-        self.next_review = t + 0.25
-        if not self.allowed():
+        self.next_review = t + REVIEW_GAP_S
+        if not self.allowed() or not self._room(r, trigger):
             return
         img = ex._shot()
         ui = ex.s.ui_percent
         if self.probe.read(img) != r.life or not gear_visible(img, ui):
+            # 同一段一直看不清才降到每秒一次。下一组或耐久又变了只受最小间隔限制。
+            self._retry_gap = min(1.0, self._retry_gap * 2) if self._failed_key == key else REVIEW_GAP_S
+            self._failed_key = key
+            self._retry_at = t + self._retry_gap
             return
+        self._failed_key = None
         if not self.allowed():
             return
         current = ex._gate("重开前核对战场")
         if (not self._usable(current) or current.life != r.life or current.paused is not False
+                or not self._room(current, trigger)
                 or time.perf_counter() - t > ex.s.fresh_s):
             return
         self.detail.update(loss_at=current.frame, life=r.life)

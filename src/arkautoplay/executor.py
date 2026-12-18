@@ -457,7 +457,7 @@ class Executor:
                     and time.perf_counter() - still_t >= PLAYER_PAUSE_S)
             self._status(frame=r.frame, source=r.source, player_pause=held)
             if self.checkpoints and not self._slow:
-                self.checkpoints.observe(r)
+                self.checkpoints.observe(r, trigger=frame)
             if r.frame is not None:
                 last_none = None
                 if self._seg is None and r.frame >= 1 and r.paused is False and r.source.startswith("orange"):
