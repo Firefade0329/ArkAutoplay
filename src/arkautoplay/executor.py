@@ -1766,15 +1766,17 @@ class Executor:
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
+                    # 第 0 帧：开局时是开局动画（不按、不步进）；从中间的组接着打时是印章条一圈的开头，和别的帧一样
+                    # （真机 2026-12-19：读到 0，离下一组还远时没按继续、离下一组近时没步进，两次都干等到人手动继续）
+                    lo = 0 if (gi == start and gi > 0 and self.s.resume_paused) else 1
                     if (gi == start and self.s.resume_paused and not taking and r0.paused is True and r0.frame is not None
-                            and (1 if gi == 0 else 0) <= r0.frame < target - self.s.paused_step_max):
-                        # 第 0 帧：开局时是开局动画（不按）；从中间的组接着打时是印章条一圈的开头（真机 2026-12-19 读到 0 没按继续，干等）
+                            and lo <= r0.frame < target - self.s.paused_step_max):
                         # 本机实验：接着关键点往下打。游戏停在上一个关键点，离这一组还远，没有玩家来按继续：程序自己按
                         self.log(f"游戏停在第 {r0.frame} 帧，离第 {gi + 1} 组（第 {target} 帧）还远：按{self._pk()}继续")
                         self._cur = r0.frame
                         self._resume()
                         r0 = self._read()
-                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
+                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= lo   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
                     else:

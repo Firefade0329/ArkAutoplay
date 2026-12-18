@@ -246,6 +246,22 @@ class CheckpointFile(unittest.TestCase):
         self.assertEqual(rep2["result"], "完成", (rep2["result"], logs2[-6:]))
         self.assertTrue(any("按空格继续" in str(x) or "继续" in str(x) and "还远" in str(x) for x in logs2), logs2[:12])
 
+    def test_resume_at_lap_start_near_next_group_steps(self):
+        """停在整圈上（新时钟读 0）、下一组就在十几帧后：直接步进过去，不干等（真机 2026-12-19 04:48）。"""
+        p = self.dir / "整圈近.txt"
+        p.write_text("卡栏: 伊内丝 望\n90 部署 伊内丝 D5 右\n2300 技能 D5\n2400 暂停\n2414 技能 D5\n2700 技能 D5\n", encoding="utf-8")
+        t = Table(p, seed=12)
+        rep, _, logs = t.run(resume_file=self.cp, exit_at_pause=True)
+        f0 = rep["info"]["checkpoint"]["frame"]
+        self.assertEqual(f0 % 1200, 0, (rep["result"], logs[-4:]))
+        self.wrap(t, f0 // 1200)
+        t0 = t.vt.now
+        rep2, _, logs2 = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertEqual(rep2["result"], "完成", (rep2["result"], logs2[-6:]))
+        self.assertLess(rep2["groups"][0]["at"] - rep2["groups"][0]["target"], 1)
+        self.assertFalse(any("已经 10 秒" in str(x) for x in logs2), logs2[:12])
+        self.assertLess(t.vt.now - t0, 30)
+
     def test_other_axis_is_not_used(self):
         t = Table(self.path, seed=7)
         self.first(t)
