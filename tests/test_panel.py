@@ -670,6 +670,14 @@ class NextRound(unittest.TestCase):
         self.assertEqual(len(self.started), 1)
         self.assertIn("区服", self.log())
 
+    def test_requested_restart_is_not_a_failure_dialog(self):
+        self.rep = {"result": "停止：已点重新开始", "end": "battle_over",
+                    "info": {"checkpoints": {"restart_clicked": True}}}
+        self.play()
+        self.assertFalse(self.p.aborted)
+        self.assertNotIn("要把这次的日志发回来", self.log())
+        self.assertIsNotNone(self.p.grant)
+
     def test_keys_must_be_the_ones_the_player_confirmed(self):
         self.info = {}                                        # 没读到游戏设置、用的默认键：这一局照打，不自动接下一局
         self.play()

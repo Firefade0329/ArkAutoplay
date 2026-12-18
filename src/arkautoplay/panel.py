@@ -910,7 +910,8 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
-        self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing   # 急停、出错、超帧……没打完的都算
+        restarting = rep.get("end") == "battle_over" and (rep.get("info") or {}).get("checkpoints", {}).get("restart_clicked")
+        self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing and not restarting
         if self.aborted:
             self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
