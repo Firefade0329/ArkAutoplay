@@ -1566,6 +1566,16 @@ class Executor:
                 raise Abort(f"轴只有 {n} 组，没有第 {start + 1} 组")
             prev_t = self.target_of(self.groups[start - 1][0])
             tgt = self.target_of(self.groups[start][0])
+            if cur < prev_t - 30 and self.s.resume_paused:
+                # 本机实验（接着关键点打）：新开的时钟中途接上只知道印章条一圈里的第几帧（一圈 1200 帧），比真的少 1200 的整数倍
+                # （真机 2026-12-19：停在第 4093 帧，接着打时读到 493）。只有一种整圈数能落在上一组和这一组之间时才补上，补不准就照旧停下
+                ks = [k for k in range(1, 23) if prev_t - 30 <= cur + 1200 * k <= tgt]
+                if len(ks) == 1:
+                    shift = 1200 * ks[0]
+                    self.s.frame_offset -= shift
+                    prev_t, tgt = prev_t - shift, tgt - shift
+                    self.info["clock_wrap_shift"] = shift
+                    self.log(f"时钟中途接上读到第 {cur} 帧，按少了 {ks[0]} 圈印章条（{shift} 帧）算：第 {start + 1} 组在时钟的第 {tgt} 帧")
             if cur < prev_t - 30:
                 raise Abort(f"时钟读到第 {cur} 帧，可第 {start + 1} 组之前那组在第 {prev_t} 帧：时钟可能差了 1200 帧的整数倍"
                             "（中途接上时会这样），或者组号写错了。停下")

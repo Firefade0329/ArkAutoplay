@@ -106,6 +106,38 @@ class Checkpoints(unittest.TestCase):
         self.assertTrue(rep2["groups"][0]["steps"])
         self.assertEqual(rep2["info"]["checkpoint"]["next_group"], 6)
 
+    def test_resume_after_the_seal_wrapped(self):
+        """接着打时新开的时钟只知道印章条一圈里的第几帧（真机 2026-12-19：停在 4093，读到 493）：补上整圈再打。"""
+        p = self.path.with_name("长.txt")
+        p.write_text("卡栏: 伊内丝 望\n90 部署 伊内丝 D5 右\n2500 技能 D5\n2600 暂停\n2700 技能 D5\n3000 部署 望 E4 上\n",
+                     encoding="utf-8")
+        t = Table(p, seed=4)
+        rep, _, logs = t.run(exit_at_pause=True)
+        self.assertEqual(rep["info"]["checkpoint"]["next_group"], 4, (rep["result"], logs[-4:]))
+        real = t.g.latest
+
+        def wrapped():                                              # 新开的时钟：少了两圈
+            r = real()
+            return r if r.frame is None else Reading(r.frame - 2400, r.paused, r.in_battle, r.source, r.t, r.note)
+        t.g.latest = wrapped
+        rep2, ex, logs2 = t.run(start_group=3, resume_paused=True)
+        self.assertEqual(rep2["result"], "完成", (rep2["result"], logs2[-6:]))
+        self.assertEqual(rep2["info"]["clock_wrap_shift"], 2400)
+        f, _ = t.frame_now()
+        self.assertLessEqual(abs(int(f) - 3000), 2)                # 真的帧：最后一组做在 3000
+        self.assertLessEqual(max(g["at"] - g["target"] for g in rep2["groups"]), 2)
+
+    def test_wrap_is_not_guessed_without_resume(self):
+        p = self.path.with_name("长.txt")
+        p.write_text("卡栏: 伊内丝 望\n90 部署 伊内丝 D5 右\n2500 技能 D5\n2600 暂停\n2700 技能 D5\n", encoding="utf-8")
+        t = Table(p, seed=5)
+        t.run(exit_at_pause=True)
+        real = t.g.latest
+        t.g.latest = lambda: (lambda r: r if r.frame is None else Reading(r.frame - 2400, r.paused, r.in_battle, r.source,
+                                                                          r.t, r.note))(real())
+        rep2, _, _ = t.run(start_group=3)
+        self.assertIn("1200 帧的整数倍", rep2["result"])
+
     def test_pause_in_axis_still_waits_for_the_player_without_the_flag(self):
         """不加 --exit-at-pause：照旧等玩家继续（这里没人继续，急停把它停下）。"""
         t = Table(self.path, seed=3)
