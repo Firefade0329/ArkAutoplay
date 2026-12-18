@@ -10,7 +10,7 @@
 |---|---|
 | `src/arkautoplay/` | 本产品的代码 |
 | `src/arkautoplay/data/` | 内置数据：`names.json`（卡名 ↔ id、部署位置）、`stages/`（关卡几何）、`examples/`（写法示例） |
-| `ark-dimo-costruler/` | 队友的印章费用尺完整源码（队友授权随意使用和修改；模块清单和队友 exe 里恢复出的一致，只多 `__main__.py`）。**原样保留，不在这里改**；要改的地方在本产品里包一层。真要改它，照它自己的 `AGENTS.md`：`core/` 里不引入 Windows API / ADB / Qt，算法改动补单元测试，核心测试只用标准库（加可选 PyYAML）能跑 |
+| `ark-dimo-costruler/` | 队友的印章费用尺完整源码（队友授权随意使用和修改）：费用尺仓库 v0.3.0（208cb72）原样，只多了 `LICENSE-ArknightsCostBarRuler`（2026-12-18 逐个文件比对过）。**费用尺只有一个版本**：不在这里改，费用尺的问题交给费用尺那边修，修好后用 `git archive` 整份覆盖同步。`clock.py` 里现有的防护在同步前先留着 |
 | `tests/` | 单元测试（标准库 unittest）；`test_safety.py` 是历次审计和队友真机反馈的回归测试（真的 `PcInput` + 假 winapi） |
 | `audits/` | 外部审计的逐条裁定（不随包发）。审计原文和复现脚本留在本机的 `work/audit/`，不进 git |
 | `examples/` | 仓库里的真轴（不随包发） |
