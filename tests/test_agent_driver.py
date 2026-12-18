@@ -1,0 +1,342 @@
+"""本机实验（Claude 用命令行自动打）：停止文件、关键点（--exit-at-pause / --stop-at）、接着打（--resume）、重开（restart）。"""
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
+import json
+import random
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sim_game as S  # noqa: E402
+from arkautoplay import axis as AX  # noqa: E402
+from arkautoplay import cli  # noqa: E402
+from arkautoplay import executor as E  # noqa: E402
+from arkautoplay import imgio  # noqa: E402
+from arkautoplay import inputs as I  # noqa: E402
+from arkautoplay import restart as RS  # noqa: E402
+from arkautoplay import winapi  # noqa: E402
+from arkautoplay.cli import load_stage  # noqa: E402
+from arkautoplay.clock import Reading  # noqa: E402
+from arkautoplay.names import Names  # noqa: E402
+
+M = S.MACHINES["1-2-4 普通 120 帧"]
+
+
+def axis_text():
+    """十来组，第 5 组是轴里的暂停，后面还有几组（离暂停有远有近）。"""
+    return "\n".join(["卡栏: 伊内丝 望", "90 部署 伊内丝 D5 右", "282 技能 D5", "428 部署 望 E4 上", "622 技能 E4",
+                      "700 暂停", "760 技能 D5", "1100 技能 E4", "1105 技能 D5", "1400 技能 E4"]) + "\n"
+
+
+class Table:
+    """同一局游戏上接连跑几次执行器（先停在关键点，再接着打）。"""
+
+    def __init__(self, path, seed=1):
+        self.vt = S.VT()
+        self.ax_path = path
+        self.g = S.Game(self.vt, M, random.Random(seed))
+
+    def run(self, **kw):
+        names = Names.default()
+        ax = AX.load(self.ax_path, names)
+        stage = load_stage(ax.level_id)
+        E.time = I.time = self.vt
+        logs = []
+        try:
+            s = E.Settings(fast_drag=True, min_gap_ms=9.0, save_shots=False, **kw)
+            ex = E.Executor(ax, stage, self.g, S.SimInput(self.g), None, s, names, logs.append, size=(1920, 1080))
+            rep = ex.run()
+        finally:
+            E.time = I.time = S.REAL
+        return rep, ex, logs
+
+    def frame_now(self):
+        return self.g._frame_at(self.vt.now)
+
+
+class Checkpoints(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = Path(d.name) / "轴.txt"
+        self.path.write_text(axis_text(), encoding="utf-8")
+
+    def test_exit_at_pause_then_resume(self):
+        t = Table(self.path)
+        rep, _, logs = t.run(exit_at_pause=True)
+        self.assertEqual(rep["end"], "checkpoint", (rep["result"], logs[-5:]))
+        cp = rep["info"]["checkpoint"]
+        self.assertEqual(cp["next_group"], 6)                       # 第 5 组是暂停，下一次从第 6 组打
+        f, paused = t.frame_now()
+        self.assertTrue(paused)
+        self.assertEqual(int(f), cp["frame"])
+        self.assertLessEqual(abs(cp["frame"] - 700), 2)
+        self.assertIn("--from 6 --resume", rep["result"])
+        t.vt.sleep(5)                                               # 回报、等人决定：游戏一直停着
+        rep2, _, logs2 = t.run(start_group=5, resume_paused=True)
+        self.assertEqual(rep2["result"], "完成", (rep2["result"], logs2[-6:]))
+        self.assertTrue(any("按" in x and "继续" in x and "还远" in x for x in logs2))
+        self.assertEqual([g["group"] for g in rep2["groups"]], [6, 7, 8, 9])
+        self.assertLessEqual(max(g["at"] - g["target"] for g in rep2["groups"]), 2)
+
+    def test_stop_at_a_group_leaves_it_undone(self):
+        t = Table(self.path, seed=2)
+        rep, _, logs = t.run(stop_at=3)                             # 第 4 组（622）
+        self.assertEqual(rep["end"], "checkpoint", (rep["result"], logs[-5:]))
+        self.assertEqual(rep["info"]["checkpoint"]["next_group"], 4)
+        last = rep["groups"][-1]
+        self.assertEqual(last["group"], 4)
+        self.assertTrue(last["checkpoint"])
+        self.assertEqual(last["steps"], [])                         # 这一组没做
+        f, paused = t.frame_now()
+        self.assertTrue(paused)
+        self.assertLessEqual(abs(int(f) - 622), 2)
+        # 停在这一组的帧上：不用按继续，直接做；再往下到轴里的暂停又停
+        rep2, _, logs2 = t.run(start_group=3, resume_paused=True, exit_at_pause=True)
+        self.assertEqual(rep2["end"], "checkpoint", (rep2["result"], logs2[-6:]))
+        self.assertFalse(any("还远" in x for x in logs2))
+        self.assertEqual(rep2["groups"][0]["group"], 4)
+        self.assertTrue(rep2["groups"][0]["steps"])
+        self.assertEqual(rep2["info"]["checkpoint"]["next_group"], 6)
+
+    def test_pause_in_axis_still_waits_for_the_player_without_the_flag(self):
+        """不加 --exit-at-pause：照旧等玩家继续（这里没人继续，急停把它停下）。"""
+        t = Table(self.path, seed=3)
+        stop = threading.Event()
+        orig = E.Executor._wait_player
+
+        def wait_then_stop(ex, at):
+            stop.set()
+            return orig(ex, at)
+        with mock.patch.object(E.Executor, "_wait_player", wait_then_stop):
+            names = Names.default()
+            ax = AX.load(self.path, names)
+            E.time = I.time = t.vt
+            try:
+                ex = E.Executor(ax, load_stage(ax.level_id), t.g, S.SimInput(t.g), None,
+                                E.Settings(fast_drag=True, min_gap_ms=9.0), names, lambda *_: None, stop_event=stop,
+                                size=(1920, 1080))
+                rep = ex.run()
+            finally:
+                E.time = I.time = S.REAL
+        self.assertEqual(rep["end"], "user")
+        self.assertNotIn("checkpoint", rep["info"])
+
+
+class CommandLine(unittest.TestCase):
+    def args(self, argv):
+        got = []
+        with mock.patch.object(cli, "cmd_run", side_effect=lambda a: got.append(a) or 0):
+            cli.main(argv)
+        return got[0]
+
+    def test_flags_reach_the_settings(self):
+        a = self.args(["run", "x.txt", "--live", "--exit-at-pause", "--resume", "--from", "3", "--stop-at", "9", "--stop-file"])
+        s = cli.settings_from(a)
+        self.assertTrue(s.exit_at_pause and s.resume_paused)
+        self.assertEqual((s.start_group, s.stop_at), (2, 8))
+        self.assertEqual(a.stop_file, "")
+        with mock.patch.object(cli, "work_dir", lambda *_a: Path("W")):
+            self.assertEqual(cli.stop_file_path(a.stop_file), Path("W") / "STOP")
+        self.assertIsNone(cli.stop_file_path(None))
+        self.assertEqual(cli.stop_file_path("C:/x/stop.txt"), Path("C:/x/stop.txt"))
+
+    def test_defaults_change_nothing(self):
+        s = cli.settings_from(self.args(["run", "x.txt"]))
+        self.assertEqual((s.exit_at_pause, s.resume_paused, s.stop_at), (False, False, -1))
+
+    def test_stop_at_must_be_after_the_start(self):
+        for argv in (["--stop-at", "3", "--from", "3"], ["--stop-at", "1"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                cli.settings_from(self.args(["run", "x.txt"] + argv))
+
+    def test_checkpoint_exit_code(self):
+        rep = {"result": "关键点：…", "end": "checkpoint"}
+        fake = SimpleNamespace(s=SimpleNamespace(), run=lambda count=None: rep, inp=SimpleNamespace(hwnd=1))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda *_a: Path(d)), \
+                mock.patch.object(cli, "build_run", return_value=(fake, lambda: None)), \
+                mock.patch("builtins.print"):
+            self.assertEqual(cli.main(["run", "x.txt", "--dry", "--exit-at-pause"]), 3)
+
+    def test_restart_needs_live(self):
+        with mock.patch("builtins.print"):
+            self.assertEqual(cli.main(["restart"]), 2)
+
+
+class StopFile(unittest.TestCase):
+    def test_file_appearing_is_an_emergency_stop(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(winapi, "cursor_in_corner", return_value=False), \
+                mock.patch.object(winapi, "key_pressed", return_value=False):
+            f = Path(d) / "STOP"
+            w = winapi.StopWatcher(threading.Event(), key="p", stop_file=f)
+            self.assertEqual(w.check(), "")
+            f.write_text("", encoding="utf-8")
+            self.assertIn("停止文件", w.check())
+            self.assertEqual(winapi.StopWatcher(threading.Event(), key="p").check(), "")   # 没给路径：不看文件
+
+    def test_stale_file_is_removed_at_start(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(winapi.StopWatcher, "start"), \
+                mock.patch.object(winapi, "console_window", return_value=None):
+            f = Path(d) / "STOP"
+            f.write_text("", encoding="utf-8")
+            logs = []
+            w = cli.start_stop_watcher(threading.Event(), E.Settings(), 1, logs.append, f)
+            self.assertFalse(f.exists())
+            self.assertEqual(w.stop_file, f)
+            self.assertTrue(any("停止文件" in str(x) or "也会停" in str(x) for x in logs))
+
+
+def screen(button=False, forbid=False):
+    """1920×1080 的假画面：带纹理的底，button / forbid 时在固定位置画上那块图案。"""
+    rng = np.random.default_rng(0)
+    img = (rng.random((1080, 1920, 3)) * 60).astype(np.uint8)
+    if button:
+        img[500:560, 860:1060] = BUTTON
+    if forbid:
+        img[300:340, 700:900] = FORBID
+    return img
+
+
+BUTTON = (np.random.default_rng(1).random((60, 200, 3)) * 255).astype(np.uint8)
+FORBID = (np.random.default_rng(2).random((40, 200, 3)) * 255).astype(np.uint8)
+
+
+def write_config(d, steps, forbid=("sanity",), size=(1920, 1080)):
+    imgio.write_png(BUTTON, Path(d) / "restart.png")
+    imgio.write_png(FORBID, Path(d) / "sanity.png")
+    (Path(d) / RS.CONFIG).write_text(json.dumps({
+        "size": list(size),
+        "templates": {"restart": {"png": "restart.png", "box": [860, 500, 1060, 560]},
+                      "sanity": {"png": "sanity.png", "box": [700, 300, 900, 340]}},
+        "forbid": list(forbid), "steps": steps, "battle_wait_s": 10}), encoding="utf-8")
+    return RS.load_config(d)
+
+
+class FakeGame:
+    """按了 esc 菜单出来（按钮可见）；点中按钮以后时钟先不在战斗，再从第 0 帧开局。"""
+
+    def __init__(self, forbid=False, button_after_key=True):
+        self.t = 0.0
+        self.menu = not button_after_key
+        self.clicked = []
+        self.keys = []
+        self.forbid = forbid
+        self.after = None
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+    def grab(self):
+        return screen(button=self.menu, forbid=self.forbid)
+
+    def key(self, name, hold_ms=30, force=False):
+        self.keys.append(name)
+        if name == "esc":
+            self.menu = True
+
+    def click(self, x, y, hold_ms=40):
+        self.clicked.append((x, y))
+        if 860 <= x < 1060 and 500 <= y < 560 and self.menu:
+            self.after = self.t
+
+    def latest(self):
+        if self.after is None:
+            return Reading(812, True, True, "orange_seal", self.t, "")
+        dt = self.t - self.after
+        if dt < 1:
+            return Reading(None, False, False, "idle", self.t, "out_of_battle")
+        return Reading(0, True, True, "costbar_fallback", self.t, "")
+
+
+STEPS = [{"name": "打开菜单", "do": "key", "key": "esc"},
+         {"name": "重新开始", "do": "click", "see": "restart", "wait_s": 3}]
+
+
+class Restart(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.d = d.name
+
+    def make(self, game, cfg=None):
+        cfg = cfg or write_config(self.d, STEPS)
+        return RS.Restarter(cfg, game.grab, game, game, threading.Event(), lambda *_: None, sleep=game.sleep, now=game.now)
+
+    def test_match_finds_the_button_near_its_place(self):
+        img = screen(button=False)
+        img[507:567, 851:1051] = BUTTON                             # 挪了几个像素
+        score, box = RS.match(img, BUTTON, (860, 500, 1060, 560))
+        self.assertGreater(score, 0.95)
+        self.assertLessEqual(abs(box[0] - 851) + abs(box[1] - 507), 2)
+        score, _ = RS.match(screen(), BUTTON, (860, 500, 1060, 560))
+        self.assertLess(score, 0.5)
+
+    def test_restart_presses_clicks_and_waits_for_the_new_battle(self):
+        g = FakeGame()
+        self.assertEqual(self.make(g).run(), 0)
+        self.assertEqual(g.keys, ["esc"])
+        self.assertEqual(len(g.clicked), 1)
+        x, y = g.clicked[0]
+        self.assertTrue(abs(x - 960) <= 2 and abs(y - 530) <= 2)
+
+    def test_forbidden_screen_stops_before_anything(self):
+        g = FakeGame(forbid=True)
+        with self.assertRaises(I.Abort) as cm:
+            self.make(g).run()
+        self.assertIn("sanity", str(cm.exception))
+        self.assertEqual((g.keys, g.clicked), ([], []))
+
+    def test_button_never_seen_means_no_click(self):
+        g = FakeGame()
+        cfg = write_config(self.d, [{"do": "click", "see": "restart", "wait_s": 2}])   # 没按 esc，菜单不出来
+        with self.assertRaises(I.Abort) as cm:
+            self.make(g, cfg).run()
+        self.assertIn("没看到 restart", str(cm.exception))
+        self.assertEqual(g.clicked, [])
+
+    def test_not_in_battle_does_nothing(self):
+        g = FakeGame()
+        g.after = -100.0                                            # 时钟读数从一开始就是新的一局第 0 帧以外……
+        g.latest = lambda: Reading(None, False, False, "idle", 0.0, "out_of_battle")
+        with self.assertRaises(I.Abort):
+            self.make(g).run()
+        self.assertEqual((g.keys, g.clicked), ([], []))
+
+    def test_menu_closed_without_restart_times_out(self):
+        g = FakeGame()
+        g.click = lambda x, y, hold_ms=40: g.clicked.append((x, y))   # 点了没反应：一直是原来那一局
+        with self.assertRaises(I.Abort) as cm:
+            self.make(g).run()
+        self.assertIn("没看到新的一局", str(cm.exception))
+
+    def test_window_size_must_match(self):
+        g = FakeGame()
+        cfg = write_config(self.d, STEPS, size=(2560, 1440))
+        with self.assertRaises(I.Abort) as cm:
+            self.make(g, cfg).run()
+        self.assertIn("1920×1080", str(cm.exception))
+        self.assertEqual(g.keys, [])
+
+    def test_config_problems_are_reported(self):
+        with self.assertRaises(I.Abort) as cm:
+            RS.load_config(self.d)
+        self.assertIn("还没有重开的画面设置", str(cm.exception))
+        for steps, word in (([{"do": "key", "key": "p"}], "只能按"), ([{"do": "click", "see": "x"}], "没有模板"),
+                            ([{"do": "drag"}], "do 只能是"), ([], "没有 steps")):
+            with self.subTest(word=word), self.assertRaises(I.Abort) as cm:
+                write_config(self.d, steps)
+            self.assertIn(word, str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

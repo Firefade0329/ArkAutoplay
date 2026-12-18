@@ -617,13 +617,25 @@ def _apply_game_keys(settings, g, log, info):
                                  "vsync": g["vsync"]}
 
 
-def start_stop_watcher(stop, settings, hwnd, log):
-    """命令行用的急停看门：急停键只在游戏窗口（或老式命令行窗口）在前台时算数；鼠标甩到左上角随时算。"""
+def stop_file_path(arg):
+    """--stop-file：没给是 None；只写了 --stop-file 不带路径，用工作文件夹里的 STOP。"""
+    if arg is None:
+        return None
+    return Path(arg) if arg else work_dir() / "STOP"
+
+
+def start_stop_watcher(stop, settings, hwnd, log, stop_file=None):
+    """命令行用的急停看门：急停键只在游戏窗口（或老式命令行窗口）在前台时算数；鼠标甩到左上角随时算。
+    stop_file（本机实验）：这个文件一出现就急停。开始时已经有了就先删掉——它是上一次要停的，不该让这一次一开始就停。"""
     from arkautoplay import winapi
+    if stop_file is not None and stop_file.exists():
+        stop_file.unlink()
+        log(Detail(f"删掉了上次留下的停止文件 {stop_file}"))
     con = winapi.console_window()
-    w = winapi.StopWatcher(stop, key=settings.stop_key, log=log, focus=lambda: {hwnd, con})
+    w = winapi.StopWatcher(stop, key=settings.stop_key, log=log, focus=lambda: {hwnd, con}, stop_file=stop_file)
     w.start()
-    log(f"急停：游戏在前台时按 {settings.stop_key.upper()}，或把鼠标甩到主屏幕左上角；命令行里也可以 Ctrl+C")
+    log(f"急停：游戏在前台时按 {settings.stop_key.upper()}，或把鼠标甩到主屏幕左上角；命令行里也可以 Ctrl+C"
+        + (f"；建文件 {stop_file} 也会停" if stop_file is not None else ""))
     return w
 
 
@@ -743,6 +755,13 @@ def settings_from(a):
     if getattr(a, "simple", False):
         from arkautoplay.executor import simple_mode
         simple_mode(s)
+    s.exit_at_pause = bool(getattr(a, "exit_at_pause", False))       # 本机实验（关键点）
+    s.resume_paused = bool(getattr(a, "resume", False))
+    stop_at = getattr(a, "stop_at", None)
+    if stop_at is not None:
+        if stop_at <= (a.from_group or 1):
+            raise SystemExit(f"--stop-at {stop_at} 要比开始的那组（第 {a.from_group or 1} 组）大")
+        s.stop_at = stop_at - 1
     return s
 
 
@@ -784,7 +803,7 @@ def _run_body(a, mode, log, logf, rp, stop):
         ex, done = build_run(a.axis, mode, settings_from(a), log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp)
         if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
-            watcher = start_stop_watcher(stop, ex.s, hwnd, log)
+            watcher = start_stop_watcher(stop, ex.s, hwnd, log, stop_file_path(getattr(a, "stop_file", None)))
         if mode == "live":
             from arkautoplay import winapi
             winapi.bring_to_front(ex.inp.hwnd)
@@ -799,7 +818,67 @@ def _run_body(a, mode, log, logf, rp, stop):
             watcher.stop()
     log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
     logf.close()
+    if rep.get("end") == "checkpoint":                    # 本机实验：到了关键点，游戏停着等人决定
+        return 3
     return 0 if rep.get("result") in ("完成", "停止报轴") else 1
+
+
+def cmd_restart(a):
+    """本机实验：按暂停菜单中间的“重新开始”重开这一关（restart.py）。成功退出码 0，没重开成 1。"""
+    if not a.live:
+        print("这一步会对游戏按键、点暂停菜单里的“重新开始”，要加 --live 才会做。")
+        return 2
+    from arkautoplay import inputs, winapi
+    from arkautoplay import restart as RS
+    from arkautoplay.capture import Grabber
+    from arkautoplay.executor import Settings
+    logs = work_dir("logs")
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    logf = (logs / f"restart-{stamp}.txt").open("w", encoding="utf-8")
+
+    def log(s):
+        line = f"{time.strftime('%H:%M:%S')} {s}"
+        print(line, flush=True)
+        logf.write(line + "\n")
+        logf.flush()
+
+    from arkautoplay import build_label
+    log(f"ArkAutoplay {build_label()}")
+    log("重开这一关（会发键鼠）")
+    stop = threading.Event()
+    cleanup, watcher, inp, result = [], None, None, "没开始"
+    try:
+        cfg = RS.load_config(work_dir("restart"))
+        hwnd = _find_window()
+        s = Settings(stop_key=a.stop_key or saved_stop_key(), server=chosen_server())
+        apply_game_settings(s, hwnd, log)                       # 核对急停键能用（和游戏的键不撞）
+        watcher = start_stop_watcher(stop, s, hwnd, log, stop_file_path(a.stop_file))
+        ck = make_clock(a.clock, hwnd, a.fpd, log)
+        ck.start()
+        cleanup.append(ck.stop)
+        g = Grabber(hwnd).start()
+        cleanup.append(g.stop)
+        inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
+        winapi.bring_to_front(hwnd)
+        time.sleep(0.3)
+        f = RS.Restarter(cfg, g.grab, inp, ck, stop, log).run()
+        result = f"重开了：新的一局第 {f} 帧"
+    except inputs.Abort as e:
+        result = f"没重开成：{e}"
+    except KeyboardInterrupt:
+        stop.set()
+        result = "Ctrl+C 停止"
+    finally:
+        if inp is not None:
+            left = inp._release()                              # 收尾：按着的键和鼠标都松开
+            if left:
+                log(f"注意：{'、'.join(left)} 没松开成，请手动各按一下")
+        if watcher is not None:
+            watcher.stop()
+        _run_all(cleanup)
+        log(f"结果：{result}；日志 {logf.name}")
+        logf.close()
+    return 0 if result.startswith("重开了") else 1
 
 
 def cmd_step_test(a):
@@ -1102,6 +1181,17 @@ def main(argv=None):
                    help="步进按法：two_keys = ESC 取消暂停、暂停键再暂停（默认）；same_key = 暂停键按两下")
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
+    # —— 本机实验：Claude 用命令行自动打，到关键点停下回报（退出码 3 = 停在关键点）——
+    p.add_argument("--exit-at-pause", action="store_true", help="轴里的“暂停”：游戏留在暂停，程序退出（不等玩家继续）")
+    p.add_argument("--stop-at", type=int, help="跑到第几组的帧就停住、不做这一组、退出（从 1 数，要比 --from 大）")
+    p.add_argument("--resume", action="store_true", help="开始时游戏停着、离开始那组还远：自己按暂停键继续（接着关键点往下打）")
+    p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
+    p = sub.add_parser("restart", help="本机实验：按暂停菜单里的“重新开始”重开这一关（要加 --live）")
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
+    p.add_argument("--clock", default="seal", choices=("seal", "http"))
+    p.add_argument("--fpd", type=int)
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")
@@ -1121,7 +1211,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
-          "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
+          "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test,
+          "restart": cmd_restart}[a.cmd]
     try:
         return fn(a)
     except AX.AxisError as e:

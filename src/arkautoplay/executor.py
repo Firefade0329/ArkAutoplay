@@ -205,6 +205,18 @@ class Settings:
     menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
     menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
     fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
+    # —— 本机实验（Claude 用命令行自动打，到关键点停下回报）——
+    exit_at_pause: bool = False     # 轴里的“暂停”：不等玩家继续，游戏留在暂停、程序退出（命令行 --exit-at-pause）
+    stop_at: int = -1               # 跑到这一组（从 0 数）的帧就停住、不做这一组、退出（命令行 --stop-at 从 1 数）；-1 = 不停
+    resume_paused: bool = False     # 开始时游戏停着、离第一组还远：自己按暂停键继续（命令行 --resume；接着关键点往下打用）
+
+
+class Checkpoint(Exception):
+    """到了关键点（本机实验）：游戏停在暂停，这次运行到此为止。next_group 从 0 数：下一次从它接着打。"""
+
+    def __init__(self, next_group, frame, why):
+        super().__init__(why)
+        self.next_group, self.frame, self.why = next_group, frame, why
 
 
 class StepError(RuntimeError):
@@ -1652,6 +1664,13 @@ class Executor:
                     if gi == start:
                         self._wait_foreground(trigger)
                     r0 = self._read()
+                    if (gi == start and self.s.resume_paused and not taking and r0.paused is True and r0.frame is not None
+                            and 1 <= r0.frame < target - self.s.paused_step_max):
+                        # 本机实验：接着关键点往下打。游戏停在上一个关键点，离这一组还远，没有玩家来按继续：程序自己按
+                        self.log(f"游戏停在第 {r0.frame} 帧，离第 {gi + 1} 组（第 {target} 帧）还远：按{self._pk()}继续")
+                        self._cur = r0.frame
+                        self._resume()
+                        r0 = self._read()
                     if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
@@ -1682,6 +1701,9 @@ class Executor:
                     self.log(Detail(msg, brief=msg if too_late else None))   # 不停的话视窗里并进下面的组标题；要停就在这里说是哪一组
                     if too_late:
                         raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
+                if gi == self.s.stop_at and gi != start:          # 本机实验：停在这一组的帧上，这一组不做
+                    rec["checkpoint"] = True
+                    raise Checkpoint(gi, cur, f"到了第 {gi + 1} 组（--stop-at），这一组没做")
                 if not self.learned and any(s.op == "deploy" or (s.op == "take" and s.take_kind() == "card") for s in steps):
                     self._learn_cards()
                 # 视窗里只留组号（“从第几组”接着跑要用）和超了几帧；帧、步进次数、间隔写日志文件（用户 2026-12-16）
@@ -1698,6 +1720,8 @@ class Executor:
                 self._save_report()
                 if any(s.op == "pause" for s in steps):       # 轴里的“暂停”：不按继续，等玩家自己继续（用户 2026-12-16）
                     if gi + 1 < end:                          # 最后一组就不等了：游戏留在暂停，轴到这里结束
+                        if self.s.exit_at_pause:              # 本机实验：不等玩家，游戏留在暂停、退出
+                            raise Checkpoint(gi + 1, cur, f"第 {gi + 1} 组是轴里的暂停（--exit-at-pause），这一组做完了")
                         rec["player_pause"] = self._wait_player(cur)
                     paused = False
                     continue
@@ -1720,6 +1744,12 @@ class Executor:
             self._status()
             self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
                      + ("，游戏停在暂停" if end > start else ""))
+        except Checkpoint as e:                               # 本机实验：到了关键点。游戏停着，不截图、不补按暂停
+            self.state = "关键点"
+            self.end = "checkpoint"
+            self.info["checkpoint"] = {"next_group": e.next_group + 1, "frame": e.frame, "why": e.why}
+            result = f"关键点：{e.why}；游戏停在第 {e.frame} 帧。接着打：--from {e.next_group + 1} --resume"
+            self.log(result)
         except Abort as e:
             result, self.end = f"停止：{e}", e.code
             self.state = "停止"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import os
 import threading
 import time
 
@@ -353,14 +354,17 @@ class StopWatcher:
       所以急停键不能和程序要按的键、游戏绑的键相同（cli.stop_key_problem 查）。
     - armed：返回 False 时什么都不管（面板空闲时不响应，也不刷日志）。
     - focus：返回一组窗口句柄；急停键只在这些窗口在前台时算数（切到别的窗口打字不会误停）。鼠标甩到左上角不看前台。
+    - stop_file：给了路径时，这个文件一出现就算急停（本机实验：Claude 在命令行外面要停下正在跑的命令，不直接杀进程——
+      杀在拖卡中间鼠标会卡在按下；建这个文件走的是和急停键一样的收尾）。
     按键在真游戏前台时能不能读到没实测，docs/真机测试步骤.md 里有一步专门试。"""
 
-    def __init__(self, event, key="p", log=None, armed=None, focus=None):
+    def __init__(self, event, key="p", log=None, armed=None, focus=None, stop_file=None):
         self.event = event
         self.key = key
         self.log = log
         self.armed = armed
         self.focus = focus
+        self.stop_file = stop_file
         self.reason = ""
         self._quit = threading.Event()
         self.thread = threading.Thread(target=self._run, name="stop-watcher", daemon=True)
@@ -369,6 +373,8 @@ class StopWatcher:
         """看一次，返回急停的原因；没事给空串。"""
         if self.armed is not None and not self.armed():
             return ""
+        if self.stop_file is not None and os.path.exists(self.stop_file):
+            return f"出现了停止文件 {os.path.basename(str(self.stop_file))}"
         corner = cursor_in_corner()
         if corner is None:
             return "读不到鼠标位置（可能切到了安全桌面或锁屏）"
