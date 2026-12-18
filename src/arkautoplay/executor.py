@@ -685,7 +685,6 @@ class Executor:
     def _take(self, st, rec):
         """暂停中拿起卡（点一下卡）或选中格子上的单位。之后游戏还停着，run 里按继续进子弹时间。"""
         w, h = self._wh()
-        hud = self._hud(w, h)
         kind = st.take_kind()
         rec["take"] = kind
         self._take_card_at = None
@@ -703,6 +702,9 @@ class Executor:
             self._check_taken(rec)
             return
         img = self._shot()
+        if img is None and self.grab is not None:
+            raise StepError("拿取前没截到卡栏，无法核对卡位")
+        hud = self._hud(*self._wh())
         self.bar.at(self._cur)
         if kind == "slot":
             slot, cw, how = self._written_slot(st, img)
@@ -713,8 +715,11 @@ class Executor:
         if slot is None:
             raise StepError(f"卡栏上找不到 {self._name(st.card)}（召唤物用完、主人还没上场，或者“卡栏:”写得不对）")
         a = hud.card_center(slot, cw)
+        if not (0 <= a[0] < hud.w and 0 <= a[1] < hud.h):
+            raise StepError(f"第 {st.line} 行要拿的卡在画面外，没按卡")
         self.inp.move(*a)
         self._sleep(30)
+        self._gate("拿卡", paused_at=self._cur)
         self.inp.down(*a)
         self.inp.up(*a)                                       # 点一下：卡拿在手上，镜头转侧视（不拖，不会放下）
         self._sleep(self.s.hold_wait_ms)
@@ -765,19 +770,23 @@ class Executor:
         self.inp.key(self.s.pause_key)
         self._pressed_pause = False
         t0 = time.perf_counter()
-        last_f, since = None, None
+        last_f, since, last_t = None, None, None
         while time.perf_counter() - t0 < TAKE_PAUSE_MAX_S:
             self._check_stop()
             r = self._read()
-            now = time.perf_counter()
-            if r.frame is not None and now - t0 >= self.s.settle_guard_ms / 1000.0:
-                if r.frame != last_f:
-                    last_f, since = r.frame, now
-                elif now - since >= TAKE_STILL_S:
+            # 用不同截图的取样时刻计时。长时间卡在同一张图上，不能说明游戏停住了。
+            if (r.frame is None or not r.in_battle or r.t < t0 + self.s.settle_guard_ms / 1000.0
+                    or time.perf_counter() - r.t > self.s.fresh_s):
+                last_t = None
+            elif r.t != last_t:
+                if last_t is None or not 0 < r.t - last_t <= self.s.fresh_s or r.frame != last_f:
+                    last_f, since = r.frame, r.t
+                elif r.t - since >= TAKE_STILL_S:
                     self._slow = False
                     return r.frame
+                last_t = r.t
             time.sleep(0.01)
-        raise Abort(f"拿着到点按了{self._pk()}，{TAKE_PAUSE_MAX_S:g} 秒里帧一直在动（第 {last_f} 帧），游戏没停住，停下")
+        raise Abort(f"拿着到点按了{self._pk()}，{TAKE_PAUSE_MAX_S:g} 秒内没确认游戏停住，停下")
 
     def _release_take(self, cur):
         """暂停中解除拿取，镜头回到普通视角（用户 2026-12-17 实测）。是不是还在侧视看右上角倍速键（_side_view）：
@@ -790,10 +799,18 @@ class Executor:
         返回点完以后停在第几帧。"""
         self._slow = False
         a, self._take_card_at = self._take_card_at, None
+        size = self._wh()
+        if self.grab is not None and self._shot() is None:
+            raise StepError("放下前没截到图，无法核对位置")
         self._gate("放下拿着的", paused_at=cur)
         if a is not None:
             what = f"点一下拿卡的位置 ({round(a[0])},{round(a[1])})"
             for n in (1, 2):
+                # 两步之间可能经过很久。第一次点之前和重试之前都按最新画面核对原来的落点。
+                if self._wh() != size or not (0 <= a[0] < size[0] and 0 <= a[1] < size[1]):
+                    raise StepError("拿卡期间画面大小变了，无法按原位置放下")
+                if n == 2:
+                    self._gate("再次放下拿着的卡", paused_at=cur)
                 self.inp.move(*a)
                 self._sleep(30)
                 self.inp.down(*a)
@@ -812,6 +829,8 @@ class Executor:
             self._sleep(TAKE_RELEASE_WAIT_MS)
             sv = self._side_view()
             what = f"点空白处 ({round(p[0])},{round(p[1])})"
+        if sv is None and self.grab is not None:
+            raise StepError(f"{what}以后没截到图，无法确认是否已放下")
         if sv is True:
             raise StepError(f"{what}以后还在侧视（右上角倍速键没出来），没放下拿着的东西")
         r = self._gate("放下以后", paused_at=cur)
@@ -830,7 +849,10 @@ class Executor:
         while True:
             self._check_stop()
             r = self._read()
-            moved = r.frame is not None and r.frame > at
+            # 暂停中尺子修正一帧，或者印章被挡住、临时退回费用条，都不能当成玩家按了继续。
+            moved = (r.frame is not None and r.frame > at and r.paused is False and r.in_battle
+                     and time.perf_counter() - r.t <= self.s.fresh_s and r.source != "orange_frozen"
+                     and not ((self._src0 or "").startswith("orange") and r.source == "costbar_fallback"))
             self._status(frame=r.frame, source=r.source, player_pause=not moved)
             if moved:
                 break
@@ -1236,6 +1258,10 @@ class Executor:
         if exp is not None and exp != slot:
             self.log(Detail(f"  卡 {self._name(st.card)}：轴里写的是卡位 {slot + 1}，记账算的是右数第 {exp + 1} 张；照轴里写的拖"))
         if img is None:
+            # 拿不到图时按默认卡宽推算，仍要检查落点，不能把卡点到窗口外。
+            hud = self._hud(*self._wh())
+            if hud.card_center(slot)[0] < 0:
+                raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 按默认卡宽算在画面外，没按卡")
             return slot, None, how
         h, w = img.shape[:2]
         hud = self._hud(w, h)

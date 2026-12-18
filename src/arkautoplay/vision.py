@@ -319,8 +319,8 @@ def speed_shown(img, hud):
     """右上角倍速键（1X / 2X）在不在：侧视（拿着卡、点住单位）时它不显示（用户 2026-12-17 截图）。
     数倍速键周围（半边约 40 像素）三个通道都过 SPEED_BRIGHT 的像素，按界面比例换算后过 SPEED_MIN_PX 就算在。返回 (在不在, 像素数)。"""
     cx, cy = hud.speed_button
-    f = hud.k * hud.s / 0.9
-    half = 45.0 * hud.k * hud.s
+    f = hud.k / 0.9                 # k 已经包含分辨率和界面缩放
+    half = 45.0 * hud.k
     sub = img[max(0, int(cy - half)):max(0, int(cy + half)), max(0, int(cx - half)):max(0, int(cx + half))].astype(int)
     if sub.size == 0:
         return False, 0
