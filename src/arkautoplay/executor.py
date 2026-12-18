@@ -1603,10 +1603,19 @@ class Executor:
         elif d.get("next_group") != start:
             why = f"存的是从第 {d.get('next_group', -1) + 1} 组接着打，这次指定第 {start + 1} 组"
         else:
-            shift = self.s.frame_offset - (cur - d["true_frame"])     # 新时钟比真的少了几帧
-            if shift < 0 or shift % 1200:
+            diff = self.s.frame_offset - (cur - d["true_frame"])      # 新时钟比真的少了几帧
+            laps = round(diff / 1200)
+            off = diff - 1200 * laps
+            # 停着时新开的时钟只认得出印章条那一格像素盖住的几帧里最早的一帧（真机 2026-12-19：停在 6001，新时钟读 0，
+            # 一圈里其实是第 1 帧）；游戏一走、像素换格就对上。差 2 帧以内照整圈算，时钟自己会补上
+            if laps < 0 or abs(off) > 2:
                 why = (f"时钟读到第 {cur} 帧，和存档停住的那一帧（轴里第 {d['true_frame'] - self.axis.offset} 帧）差的不是 1200 的整数倍："
                        "游戏可能被动过")
+            else:
+                shift = 1200 * laps
+                if off:
+                    self.log(Detail(f"时钟读到第 {cur} 帧，按存档应是一圈里的第 {cur + off} 帧（差 {off} 帧：停着时印章条一格像素"
+                                    "盖几帧，只认得出最早的一帧；走起来就对上）"))
         if why:
             self.log(f"注意：关键点存档不用：{why}。卡栏模板接手时重新学（卡在冷却中时学的模板可能认错卡）")
             return None
@@ -1758,7 +1767,8 @@ class Executor:
                         self._wait_foreground(trigger)
                     r0 = self._read()
                     if (gi == start and self.s.resume_paused and not taking and r0.paused is True and r0.frame is not None
-                            and 1 <= r0.frame < target - self.s.paused_step_max):
+                            and (1 if gi == 0 else 0) <= r0.frame < target - self.s.paused_step_max):
+                        # 第 0 帧：开局时是开局动画（不按）；从中间的组接着打时是印章条一圈的开头（真机 2026-12-19 读到 0 没按继续，干等）
                         # 本机实验：接着关键点往下打。游戏停在上一个关键点，离这一组还远，没有玩家来按继续：程序自己按
                         self.log(f"游戏停在第 {r0.frame} 帧，离第 {gi + 1} 组（第 {target} 帧）还远：按{self._pk()}继续")
                         self._cur = r0.frame

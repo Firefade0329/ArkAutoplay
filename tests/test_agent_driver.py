@@ -213,6 +213,39 @@ class CheckpointFile(unittest.TestCase):
         self.assertTrue(any("读回关键点存档" in str(x) for x in logs))
         self.assertLessEqual(max(g["at"] - g["target"] for g in rep["groups"]), 2)
 
+    def test_clock_one_frame_low_while_paused(self):
+        """停着时新时钟读的是印章条一格像素里最早的一帧（真机：停在 6001 读到 0）：差 1 帧照整圈读回。"""
+        t = Table(self.path, seed=10)
+        self.first(t)
+        real = t.g.latest
+        state = {"n": 0}
+
+        def low():                                                  # 停着那几次少 1 帧，走起来对上
+            r = real()
+            if r.frame is None:
+                return r
+            d = 1 if r.paused and state["n"] < 30 else 0
+            state["n"] += 1
+            return Reading(r.frame - 2400 - d, r.paused, r.in_battle, r.source, r.t, r.note)
+        t.g.latest = low
+        rep, ex, logs = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertEqual(rep["result"], "完成", (rep["result"], logs[-6:]))
+        self.assertEqual(rep["info"]["clock_wrap_shift"], 2400)
+        self.assertTrue(ex.side_accepted)
+
+    def test_resume_at_lap_start_presses_continue(self):
+        """停在整圈上（新时钟读 0）：照样按继续，不当成开局动画干等。"""
+        p = self.dir / "整圈.txt"
+        p.write_text("卡栏: 伊内丝 望\n90 部署 伊内丝 D5 右\n2300 技能 D5\n2400 暂停\n2700 技能 D5\n", encoding="utf-8")
+        t = Table(p, seed=11)
+        rep, _, logs = t.run(resume_file=self.cp, exit_at_pause=True)
+        self.assertEqual(rep["info"]["checkpoint"]["next_group"], 4, (rep["result"], logs[-4:]))
+        f0 = rep["info"]["checkpoint"]["frame"]
+        self.wrap(t, f0 // 1200)
+        rep2, _, logs2 = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertEqual(rep2["result"], "完成", (rep2["result"], logs2[-6:]))
+        self.assertTrue(any("按空格继续" in str(x) or "继续" in str(x) and "还远" in str(x) for x in logs2), logs2[:12])
+
     def test_other_axis_is_not_used(self):
         t = Table(self.path, seed=7)
         self.first(t)
