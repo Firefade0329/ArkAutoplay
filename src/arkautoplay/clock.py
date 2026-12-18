@@ -31,85 +31,6 @@ class Reading:
     note: str = ""
 
 
-def guarded_costbar(roi, frames_per_dp=30):
-    """队友费用尺的费用条读取器，外面包一层：费用条整条看不见、再原样回来时，不把它当成“往前走了一小段”。
-
-    队友真机（2026-12-09，1920×1080，界面缩放 100%）：暂停中部署，收尾时画面暗了约半秒，印章条和费用条都读不到
-    （费用条读成 0 像素）；恢复后两条都和之前一模一样，可费用条从 0 变回 1～5 像素，费用尺按“被挡住时费用条走了”
-    给帧数加了 1（时钟记录里标的是 costbar_assist_occlusion）。游戏没动，程序却读到帧变了，停在“继续前游戏不在暂停”。
-    只在费用条很短时出（开局头几帧、每点费用刚回零的头几帧）：长的时候 0 → 几十像素跳得太大，费用尺自己不认。
-    这里只拦一种情况：白条从没满的长度直接变成 0（真的费用条只会从接近满的地方回零），之后回来时长度和消失前一样。
-    回来时长度不一样（消失期间游戏真的在走）照原样交给费用尺。"""
-    from dataclasses import replace
-
-    from ark_costruler.core.costbar import CostBarFallback
-
-    class GuardedCostBar(CostBarFallback):
-        _gone_from = None                                     # 白条消失前的长度（像素）；没在“消失中”为 None
-
-        def reset(self):
-            super().reset()
-            self._gone_from = None
-
-        def observe_step(self, frame, *, master_committed_delta=0):
-            prev = self._last_white_px
-            r = super().observe_step(frame, master_committed_delta=master_committed_delta)
-            if r.total_px <= 0:
-                return r
-            if r.white_px == 0:
-                if self._gone_from is None and prev and prev < int(r.total_px * 0.80):
-                    self._gone_from = prev
-                return r
-            came_back_same = self._gone_from is not None and r.white_px == self._gone_from
-            self._gone_from = None
-            if came_back_same and r.step_frames > 0:
-                r = replace(r, step_frames=0)
-            return r
-
-    return GuardedCostBar(roi, frames_per_dp=frames_per_dp)
-
-
-PAUSED_ASSIST_S = 0.25                                    # 停住超过这么久，费用条再“走”也不是游戏走了（真机：真走的那一下在停住后 0.02 秒内）
-
-
-def guarded_clock(profile, lut=None, alt_lut=None, frames_per_dp=30):
-    """队友的 OrangeClock 外面包一层，在下游补几处读数（费用尺源码没动）。费用尺自己的判断说了算：这里只改它已经给出的帧，
-    不替它决定认不认印章条。费用尺的问题交给费用尺那边修，修好同步以后这几条逐条看还要不要。
-
-    1. 原来还有一条 GuardedSolver（重新对准时比费用条数出来的超前太多就先不认），2026-12-18 拿掉了：费用尺自己的判断
-       说了算，这层只在下游补。它在国际服二倍速时把真的印章条也挡了 7 秒，帧少算 70 后一下跳回，程序停在“时钟帧跳了”；
-       它要防的“橙色伤害数字被当成印章条”交给费用尺那边修（见 DEVELOPMENT.md）。
-    2. 原来还有一条“被挡住时游戏走一帧同时停住，费用尺不数这一下”的补法（停住那一下把费用条走的照数，审计 A06 的回零
-       也在这里），2026-12-18 跟着拿掉：它直接改费用尺内部的帧，费用尺再拿这个帧去判断要不要重新对准，爆炸盖住印章条那段
-       真机读数（blast_1080p）会认错位置、最后多 2 帧，比不补还糟。少数的那 1～2 帧交给费用尺那边修。
-    3. 停着时拖卡盖住费用条，多数 1 帧（GuardedClock.tick）：印章条停在几帧长得一样的位置时，费用尺看费用条往前走了
-       就补 1 帧（costbar_assist_plateau），停着也补。队友真机 2026-12-17（1920×1080）连着三局在第 3216 帧停住部署
-       最右边那张卡，拖卡经过费用条，白条被盖住又露出来，时钟读成 3217，程序停在“部署前游戏不在暂停”；印章条一直没动、
-       停下截图里游戏也停着。现在：停住超过 PAUSED_ASSIST_S 以后这样补的 1 帧退掉。步进停住的那一下照补（真机那次是停住后
-       0.016 秒）。"""
-    from dataclasses import replace
-
-    from ark_costruler.core.clock import OrangeClock
-
-    class GuardedClock(OrangeClock):
-        _run_t = None                                         # 最近一次读到“在跑”的取样时间（秒）
-
-        def tick(self, frame):
-            r = super().tick(frame)
-            held = self._run_t is None or frame.timestamp_s - self._run_t > PAUSED_ASSIST_S
-            if r.note == "costbar_assist_plateau" and r.is_paused and held and r.total_frame is not None:
-                self.latest_frame -= 1                         # 停了一阵子了：费用条是被盖住又露出来，不是走了一帧
-                self._secondary_assist_frames -= 1
-                self._plateau_assist_frames -= 1
-                r = replace(r, total_frame=self.latest_frame, subframe_offset=r.subframe_offset - 1,
-                            oc=None if r.oc is None else (r.oc - 1) % self.lut.period_frames, note="costbar_plateau_paused_ignored")
-            if r.is_paused is False:
-                self._run_t = frame.timestamp_s
-            return r
-
-    return GuardedClock(profile, lut=lut, alt_lut=alt_lut, costbar=guarded_costbar(profile.cost_bar_roi, frames_per_dp=frames_per_dp))
-
-
 class SealClock:
     """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。"""
 
@@ -143,6 +64,7 @@ class SealClock:
         from ark_costruler.capture.registry import create_backend
         from ark_costruler.cli import _auto_select_pc_profile
         from ark_costruler.config import resolve_profile
+        from ark_costruler.core.clock import OrangeClock
         from ark_costruler.core.engine import RulerEngine
 
         from arkautoplay.winapi import TITLES
@@ -154,8 +76,9 @@ class SealClock:
         backend.start()
         try:
             lut, alt = RulerEngine._load_profile_luts(profile)
-            clock = guarded_clock(profile, lut, alt, frames_per_dp=int(self.frames_per_dp or 30))   # 不改费用尺，外面包一层
-            engine = RulerEngine(profile=profile, backend=backend, clock=clock)
+            from ark_costruler.core.costbar import CostBarFallback
+            costbar = CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp or 30))
+            engine = RulerEngine(profile=profile, backend=backend, clock=OrangeClock(profile, lut=lut, alt_lut=alt, costbar=costbar))
         except Exception:
             try:
                 backend.stop()                                # 已经开了的截图后端要关掉（审计 F18）

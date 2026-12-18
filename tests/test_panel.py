@@ -1,4 +1,5 @@
 """面板：隐藏窗口里载入示例轴、用“离线演练”跑完（不连游戏、不发输入）。"""
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import time
 import unittest
@@ -150,6 +151,40 @@ class PanelDry(unittest.TestCase):
             self.assertEqual((p.v_stop.get(), p.hotkey.key), ("K", "k"))
             self.assertEqual(json.loads((Path(d) / "panel.json").read_text(encoding="utf-8"))["stop_key"], "k")
             p.close()
+
+    def test_server_box_reads_and_writes_the_rulers_record(self):
+        """区服只记一份，在费用尺那里（用户 2026-12-18）：面板显示它、改的也是它，不再存进 panel.json；命令行没有 --server。"""
+        import io
+        import json
+        import os
+        import tempfile
+        from contextlib import redirect_stderr
+        from unittest import mock
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except Exception as e:  # noqa: BLE001
+            self.skipTest(f"没有图形界面：{e}")
+        root.withdraw()
+        from arkautoplay import cli
+        from arkautoplay import gamesettings as G
+        from arkautoplay import panel as P
+        Path(os.environ["ARK_COSTRULER_SETTINGS"]).unlink(missing_ok=True)
+        G.choose_server("en")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", lambda *_a: Path(d)):
+            p = P.Panel(root)
+            self.assertEqual(p.v_server.get(), "国际服")                     # 费用尺里选的
+            p.v_server.set("日服")
+            p.choose_server()
+            self.assertEqual(G.chosen_server(), "jp")                        # 写回费用尺那份
+            G.choose_server("kr")                                            # 费用尺悬浮窗里改了
+            self.assertEqual(p._server(), "kr")
+            self.assertEqual(p.v_server.get(), "韩服")
+            p._save_cfg()
+            self.assertNotIn("server", json.loads((Path(d) / "panel.json").read_text(encoding="utf-8")))
+            p.close()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(["check", "x.txt", "--server", "tc"])
 
     def test_fast_drag_is_default_even_with_old_settings(self):
         """快速拖卡是默认（用户 2026-12-13 定）。旧版存下的 "fast_drag": false 只是那时的默认值，不照用；新的“慢速拖卡”记得住。"""

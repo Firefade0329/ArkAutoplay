@@ -23,6 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from arkautoplay import axis as AX
+from arkautoplay import gamesettings
 from arkautoplay.caller import left_text, time_text
 from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
@@ -107,8 +108,7 @@ class Panel:
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
         self.v_stop = tk.StringVar(value=self.stop_key.upper())
-        srv = cfg.get("server")
-        self.v_server = tk.StringVar(value=next((t for k, t in SERVER_CHOICES if k == srv), SERVER_CHOICES[0][1]))
+        self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server()))   # 费用尺记的那一份（不存 panel.json）
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
@@ -136,7 +136,9 @@ class Panel:
         ttk.Label(r, text="界面缩放").pack(side="left")
         ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="区服").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly").pack(side="left", padx=(2, 10))
+        cb = ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly")
+        cb.pack(side="left", padx=(2, 10))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_server())
         ttk.Label(r, text="偏移(帧)").pack(side="left")
         ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="从第几组").pack(side="left")
@@ -257,7 +259,7 @@ class Panel:
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
-             "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode(),
+             "stop_key": self.stop_key, "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -268,7 +270,27 @@ class Panel:
         return next((k for k, t in MENU_MODES if t == self.v_menu_check.get()), "warn")
 
     def _server(self):
-        return next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        """区服：每次都读费用尺记的那一份（费用尺悬浮窗里改了也跟着变），顺手把面板上显示的对齐。"""
+        sid = gamesettings.chosen_server()
+        if self.v_server.get() != self._server_label(sid):
+            self.v_server.set(self._server_label(sid))
+        return sid
+
+    @staticmethod
+    def _server_label(sid):
+        return next((t for k, t in SERVER_CHOICES if k == sid), SERVER_CHOICES[0][1])
+
+    def choose_server(self):
+        """面板上选了区服：记到费用尺那里（只记这一份，用户 2026-12-18）。"""
+        sid = next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        try:
+            gamesettings.choose_server(sid)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"区服没记下来（{type(e).__name__}: {e}）")
+            self._server()
+            return
+        self._revoke("改了区服")
+        self.log(f"区服：{self.v_server.get()}（和费用尺记的是同一份）")
 
     @staticmethod
     def _num(var, default):

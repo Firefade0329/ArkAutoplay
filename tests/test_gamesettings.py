@@ -1,4 +1,5 @@
 """游戏设置（注册表里的 PlayerPrefs）解析：按键 keyId → 键名、帧率。用样例文本，不读本机注册表。"""
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import unittest
 from pathlib import Path
@@ -143,6 +144,43 @@ class NoShadowing(unittest.TestCase):
                         bad.append(f"{p.name}: {node.name}（第 {seen[node.name]} 行和第 {node.lineno} 行）")
                     seen[node.name] = node.lineno
         self.assertEqual(bad, [])
+
+
+class ServerFromTheRuler(unittest.TestCase):
+    """区服只记一份，记在费用尺那里（用户 2026-12-18）：面板“区服”读写的、命令行跑的，都是费用尺 settings.json 里那一份。"""
+
+    def setUp(self):
+        import os
+        self.path = Path(os.environ["ARK_COSTRULER_SETTINGS"])
+        self.path.unlink(missing_ok=True)
+
+    def test_not_chosen_is_auto(self):
+        self.assertEqual(G.chosen_server(), "auto")
+        self.path.write_text("not json", encoding="utf-8")
+        self.assertEqual(G.chosen_server(), "auto")
+
+    def test_chosen_in_the_ruler_is_used(self):
+        import json
+        for sid in G.SERVER_IDS:
+            G.choose_server(sid)
+            self.assertEqual(G.chosen_server(), sid)
+            self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["server"], sid)   # 写的就是费用尺那份
+        G.choose_server("auto")
+        self.assertEqual(G.chosen_server(), "auto")
+        self.assertIsNone(json.loads(self.path.read_text(encoding="utf-8"))["server"])
+
+    def test_every_server_here_can_be_chosen_in_the_ruler(self):
+        from ark_costruler.server import SERVER_IDS
+        self.assertEqual(set(G.SERVER_IDS), set(SERVER_IDS))
+
+    def test_window_of_another_server_is_warned_about(self):
+        from unittest import mock
+        with mock.patch.object(winapi, "window_title", return_value="アークナイツ"):
+            self.assertIn("日服", G.window_server_warning("en", 1))
+            self.assertIsNone(G.window_server_warning("jp", 1))
+        with mock.patch.object(winapi, "window_title", return_value="明日方舟"):
+            self.assertIsNone(G.window_server_warning("en", 1))           # 认不出是哪个区服：不说
+        self.assertIsNone(G.window_server_warning("en", None))
 
 
 if __name__ == "__main__":

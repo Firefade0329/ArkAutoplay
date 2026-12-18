@@ -1,6 +1,7 @@
 """打包日志（pack-logs）：只拿选中的那几次运行、那段时间的截图、明细里点名的轴和停下证据；文本里的本机路径换成占位符。"""
 import json
 import os
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import time

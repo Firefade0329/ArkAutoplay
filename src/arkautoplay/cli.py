@@ -480,8 +480,6 @@ STOP_KEY_HELP = ("急停键（默认 p；面板里设过的会记住，命令行
                  "不能和游戏绑的键、程序要按的键（暂停、ESC、技能、撤退）相同")
 
 
-SERVER_HELP = ("读哪个区服的游戏按键设置：auto（默认；面板里选过的会记住）/ cn 国服·B服 / tc 繁中 / jp 日服 / kr 韩服 / en 国际服。"
-               "电脑上装了几个区服、键位又不一样时要指定")
 MENU_HELP = ("技能 / 撤退时截图看单位菜单开了、按键后关了：warn 只记日志（默认）；stop 觉得不对就停；off 不截图。"
              "这个判断分不清菜单和特效、敌人移动，界限是估的，所以默认只记日志")
 
@@ -539,13 +537,10 @@ def saved_stop_key():
     return str(k or STOP_KEY_DEFAULT).strip().lower()
 
 
-def saved_server():
-    """面板里选过的区服（cn / tc / jp / kr / en，没选过是 auto）。命令行 --server 优先。"""
-    try:
-        v = json.loads((work_dir() / "panel.json").read_text(encoding="utf-8")).get("server")
-    except (OSError, ValueError, AttributeError):
-        v = None
-    return v or "auto"
+def chosen_server():
+    """区服：费用尺记下的那一份（面板“区服”改的也是它）；没选过是 auto。"""
+    from arkautoplay.gamesettings import chosen_server as ruler_choice
+    return ruler_choice()
 
 
 def apply_game_settings(settings, hwnd, log, info=None, strict=True):
@@ -553,6 +548,11 @@ def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     要按的三个键（暂停、技能、撤退）没绑、认不出、互相重复，或者几个区服键位不一样又没指定区服，都不跑。
     最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（报轴，不发输入）时这些只写进日志、照样跑。"""
     from arkautoplay import gamesettings
+    if settings.server == "auto":
+        log("注意：还没选区服，按注册表自动挑。在面板的“区服”里选（和费用尺记的是同一份）")
+    warn = gamesettings.window_server_warning(settings.server, hwnd)
+    if warn:
+        log(f"注意：{warn}。到面板的“区服”里改")
     try:
         g = gamesettings.read(hwnd, settings.server)
     except Exception as e:  # noqa: BLE001
@@ -582,8 +582,8 @@ def _apply_game_keys(settings, g, log, info):
     if g.get("ambiguous"):
         lines = "；".join(f"{label}（{sid}）暂停 {k[0] or '未绑定'} / 技能 {k[1] or '未绑定'} / 撤退 {k[2] or '未绑定'}"
                          for sid, label, k in g["ambiguous"])
-        raise SystemExit(f"注册表里有几个区服的按键设置，键位不一样：{lines}。程序分不清你在玩哪个区服：命令行加 --server "
-                         f"（{' / '.join(gamesettings.SERVER_IDS)}），面板在“区服”里选；或者在游戏里把这几个区服的键设成一样")
+        raise SystemExit(f"注册表里有几个区服的按键设置，键位不一样：{lines}。程序分不清你在玩哪个区服：在面板的“区服”里选"
+                         "（和费用尺记的是同一份）；或者在游戏里把这几个区服的键设成一样")
     log(gamesettings.describe(g))
     for n in g["notes"]:
         log("注意：" + n)
@@ -731,7 +731,7 @@ def settings_from(a):
     from arkautoplay.executor import Settings
     s = Settings(ui_percent=a.ui, lead=a.lead, frame_offset=a.offset, max_late=a.max_late,
                  start_group=max(0, (a.from_group or 1) - 1), select_mode=a.select, step_mode=a.step_mode,
-                 stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
+                 stop_key=a.stop_key or saved_stop_key(), server=chosen_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
     if getattr(a, "slow_drag", False):
@@ -811,7 +811,7 @@ def cmd_step_test(a):
     from arkautoplay.executor import Executor, Settings
     hwnd = _find_window()
     stop = threading.Event()
-    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server())
+    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     print(f"步进按法 {s.step_mode}，间隔下限 {s.min_gap_ms:g} 毫秒")
@@ -909,7 +909,7 @@ def cmd_select_test(a):
         return 2
     stop = threading.Event()
     s = Settings(select_mode=a.select, ui_percent=a.ui, stop_key=a.stop_key or saved_stop_key(),
-                 server=a.server or saved_server())
+                 server=chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     ck = make_clock(a.clock, hwnd, None)
@@ -1101,7 +1101,6 @@ def main(argv=None):
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys",
                    help="步进按法：two_keys = ESC 取消暂停、暂停键再暂停（默认）；same_key = 暂停键按两下")
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
@@ -1111,7 +1110,6 @@ def main(argv=None):
     p.add_argument("--ui", type=float, default=90)
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     p = sub.add_parser("step-test", help="量一次步进走几帧（只按暂停键和 ESC，要加 --live）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys")
@@ -1120,7 +1118,6 @@ def main(argv=None):
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     a = ap.parse_args(argv)
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,

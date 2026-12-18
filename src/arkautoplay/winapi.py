@@ -331,6 +331,14 @@ def set_click_through(hwnd, on, alpha=0.8, alpha_off=1.0):
     return bool(get(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == bool(on)
 
 
+def window_title(hwnd):
+    """窗口标题；窗口没了给空串。"""
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
+
+
 def window_pid(hwnd):
     """窗口属于哪个进程；窗口没了给 None。"""
     pid = wt.DWORD(0)
