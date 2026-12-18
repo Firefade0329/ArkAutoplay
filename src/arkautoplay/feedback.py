@@ -2,8 +2,8 @@
 
 放进去的东西（都从 ArkAutoplay_work 里拿，原文件不动）：
 - `logs/` 里选中的那几次运行的文件（`run-日期-时间-模式.txt` / `.json`，`step-test-*.json` 这类也算一次）；
-- 那次运行存的截图和时钟记录：实战的在 `shots/<运行名>/` 里（整个文件夹放进包）；`shots/` 根下修改时间落在那次运行里的
-  文件（面板截图、旧版本存的）也放；再加上明细里点名的停下截图、时钟记录；
+- 那次运行存的截图和时钟记录。实战的在 `shots/<运行名>/` 里，另收 `shots/` 根下的面板截图、旧版记录。
+  只认程序生成的文件名，明细里点名的证据也要核对位置和文件名；
 - 明细里写的轴文件（还在的话；不同文件夹里同名的轴各放各的，第二份起在 `axis/2/`、`axis/3/`……）；
 - ArkAutoplay_work 根下的小文件（侧视标定、面板设置）；
 - 一份 `说明.txt`：打包用的是哪一版程序、打包时间、放了哪些文件；每次运行下面写它自己用的程序版本（明细里的 build），
@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
+import stat
 import sys
 import time
 import zipfile
@@ -33,19 +33,49 @@ SHOT_BEFORE_S = 10.0          # 运行开始前这么多秒内存的截图也算
 SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下时的截图写得慢）
 RUN_MATCH_MAX = 20            # 按名字筛、没说要几次时最多打这么多次（一次带截图几兆，免得打出几百兆）
 SHOT_RUNS_KEPT = 5            # shots/ 里只留最近这么多次实战的截图文件夹（用户 2026-12-16：常用，截图越攒越大）
-_RUN_DIR = re.compile(r"run-\d{8}-\d{6}(-|$)")
+_RUN_DIR = re.compile(r"run-[0-9]{8}-[0-9]{6}-live")
+# Executor._save / _evidence。加新图时先在这里登记，未知文件一律不收、不清。
+_SHOT = re.compile(r"[0-9]{6}_(?:(?:cardbar|side|(?:card|swipe)_[0-9]+|(?:select|menu)_[01])\.png"
+                   r"|(?:stop|error|crash)(?:\.png|_clock\.json))")
+_ROOT_SHOT = re.compile(r"(?:shot_[0-9]{6}|calib_[0-9]{6}(?:_grid)?|[0-9]{6}_select_(?:touch|mouse|click))\.png")
+
+
+def _plain(p, *, directory=False):
+    """不跟随符号链接、Windows 目录联接等重解析点，也不碰有多个硬链接的文件。"""
+    try:
+        info = p.lstat()
+    except OSError:
+        return False
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def prune_shots(shots_root, keep=SHOT_RUNS_KEPT):
-    """shots/ 里每次实战一个文件夹（`run-日期-时间-模式`，和日志同名）。只留最新 keep 个，多的整个删掉，不出声：
-    删不掉（文件正被占用）就留着，下次再删。只认这种名字的文件夹；shots/ 根下的文件（面板“截图”、旧版本存的）不动。"""
+    """只清理有同名实战明细的旧截图目录。混有其他文件、子目录或链接的整份保留。"""
+    root = Path(shots_root)
+    logs = root.parent / "logs"
+    if not (_plain(root.parent, directory=True) and _plain(root, directory=True) and _plain(logs, directory=True)):
+        return
     try:
-        dirs = [p for p in Path(shots_root).iterdir() if p.is_dir() and _RUN_DIR.match(p.name)]
+        dirs = sorted(root.iterdir(), key=lambda p: p.name, reverse=True)
     except OSError:
         return
-    dirs.sort(key=lambda p: p.name, reverse=True)         # 名字里的日期时间排在模式前面，按名字排就是按时间排
-    for p in dirs[keep:]:
-        shutil.rmtree(p, ignore_errors=True)
+    for folder in dirs:
+        if not (_RUN_DIR.fullmatch(folder.name) and _plain(folder, directory=True) and _plain(logs / (folder.name + ".json"))):
+            continue
+        try:
+            files = list(folder.iterdir())
+            if not files or not all(_SHOT.fullmatch(p.name) and _plain(p) for p in files):
+                continue
+            if keep > 0:
+                keep -= 1
+                continue
+            for p in files:
+                p.unlink()
+            folder.rmdir()                            # 只删空目录，运行中添了文件就留下
+        except OSError:                               # 文件被占用等，下次再试
+            continue
 
 
 def _run_start(stem, fallback):
@@ -172,14 +202,20 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                 axis_arc[key] = arc
         return axis_arc[key]
 
-    shots_dir = work_root / "shots"
+    shots_dir = (work_root / "shots").absolute()
 
-    def shot_arc(p):
-        """截图在包里的名字：shots/ 下面的相对路径（实战的在 shots/<运行名>/ 里，不同次同名的不会撞）。"""
-        try:
-            return "shots/" + Path(p).resolve().relative_to(shots_dir.resolve()).as_posix()
-        except (OSError, ValueError):
-            return f"shots/{Path(p).name}"
+    def add_shot(p, stem):
+        """明细里的路径只能指向本次实战目录或旧版截图根目录，不能借链接带进别处的文件。"""
+        if p.parent == shots_dir:
+            if not (_SHOT.fullmatch(p.name) or _ROOT_SHOT.fullmatch(p.name)
+                    or re.fullmatch(re.escape(stem) + r"_card_[0-9]+\.png", p.name)):
+                return
+        elif not (_RUN_DIR.fullmatch(stem) and p.parent == shots_dir / stem and _SHOT.fullmatch(p.name)):
+            return
+        if _plain(shots_dir, directory=True) and _plain(p.parent, directory=True) and _plain(p):
+            add(p, "shots/" + p.relative_to(shots_dir).as_posix())
+        elif str(p) not in missing:
+            missing.append(str(p))
 
     for r in picked:
         notes = run_notes.setdefault(r["stem"], [])
@@ -217,18 +253,17 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
             for k in ("screenshot", "clock_trace"):
                 v = ev.get(k)
                 if isinstance(v, str) and v:
-                    if not shots and Path(v).suffix.lower() in IMAGE_SUFFIXES:
+                    if not shots and (k == "screenshot" or Path(v).suffix.lower() in IMAGE_SUFFIXES):
                         continue                          # 说了不放截图：停下那张也不放（时钟记录是文本，照放；第 2 条）
-                    add(v, shot_arc(v))
-        if shots and shots_dir.is_dir():
+                    add_shot(Path(v).absolute(), r["stem"])
+        if shots and _plain(shots_dir, directory=True):
             for p in shots_dir.iterdir():
-                if p.is_file() and r["start"] - SHOT_BEFORE_S <= p.stat().st_mtime <= r["end"] + SHOT_AFTER_S:
-                    add(p, shot_arc(p))
+                if _plain(p) and r["start"] - SHOT_BEFORE_S <= p.stat().st_mtime <= r["end"] + SHOT_AFTER_S:
+                    add_shot(p, r["stem"])
             own = shots_dir / r["stem"]                   # 这次实战自己的截图文件夹
-            if own.is_dir():
+            if _RUN_DIR.fullmatch(r["stem"]) and _plain(own, directory=True):
                 for p in sorted(own.iterdir()):
-                    if p.is_file():
-                        add(p, shot_arc(p))
+                    add_shot(p, r["stem"])
     for name in ROOT_FILES:                               # 面板设置、侧视标定。以前工作目录里所有小 .json 都放，
         p = work_root / name                              # 别人放在那里的文件也会被带走（第二次全量审计 C04）
         if p.is_file() and p.stat().st_size < 1_000_000:
