@@ -222,8 +222,10 @@ def write_config(d, steps, forbid=("sanity",), size=(1920, 1080)):
 class FakeGame:
     """按了 esc 菜单出来（按钮可见）；点中按钮以后时钟先不在战斗，再从第 0 帧开局。"""
 
-    def __init__(self, forbid=False, button_after_key=True):
+    def __init__(self, forbid=False, button_after_key=True, runs_after_key=False):
         self.t = 0.0
+        self.runs = None                                            # 开始跑起来的时刻（按了键游戏没出菜单、反而跑了）
+        self.runs_after_key = runs_after_key
         self.menu = not button_after_key
         self.clicked = []
         self.keys = []
@@ -241,7 +243,9 @@ class FakeGame:
 
     def key(self, name, hold_ms=30, force=False):
         self.keys.append(name)
-        if name == "esc":
+        if name == "esc" and self.runs_after_key:
+            self.runs = self.t
+        elif name == "esc":
             self.menu = True
 
     def click(self, x, y, hold_ms=40):
@@ -250,6 +254,8 @@ class FakeGame:
             self.after = self.t
 
     def latest(self):
+        if self.after is None and self.runs is not None:
+            return Reading(812 + int((self.t - self.runs) * 30), False, True, "orange_seal", self.t, "")
         if self.after is None:
             return Reading(812, True, True, "orange_seal", self.t, "")
         dt = self.t - self.after
@@ -258,8 +264,8 @@ class FakeGame:
         return Reading(0, True, True, "costbar_fallback", self.t, "")
 
 
-STEPS = [{"name": "打开菜单", "do": "key", "key": "esc"},
-         {"name": "重新开始", "do": "click", "see": "restart", "wait_s": 3}]
+STEPS = [{"name": "打开菜单", "do": "key", "key": "esc", "skip_if": "restart"},
+         {"name": "重新开始", "do": "click", "see": "restart", "wait_s": 3, "restart": True}]
 
 
 class Restart(unittest.TestCase):
@@ -268,9 +274,10 @@ class Restart(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.d = d.name
 
-    def make(self, game, cfg=None):
+    def make(self, game, cfg=None, **kw):
         cfg = cfg or write_config(self.d, STEPS)
-        return RS.Restarter(cfg, game.grab, game, game, threading.Event(), lambda *_: None, sleep=game.sleep, now=game.now)
+        return RS.Restarter(cfg, game.grab, game, game, threading.Event(), lambda *_: None, sleep=game.sleep, now=game.now,
+                            **kw)
 
     def test_match_finds_the_button_near_its_place(self):
         img = screen(button=False)
@@ -288,6 +295,31 @@ class Restart(unittest.TestCase):
         self.assertEqual(len(g.clicked), 1)
         x, y = g.clicked[0]
         self.assertTrue(abs(x - 960) <= 2 and abs(y - 530) <= 2)
+
+    def test_game_starting_to_run_stops_and_pauses_once(self):
+        """开始时停着，按了开菜单的键游戏却跑起来了（真机 2026-12-19 点设置钮就是这样）：停下、补按一次暂停，不点重新开始。"""
+        g = FakeGame(runs_after_key=True)
+        with self.assertRaises(I.Abort) as cm:
+            self.make(g, pause_key="space").run()
+        self.assertIn("跑起来了", str(cm.exception))
+        self.assertEqual(g.keys, ["esc", "space"])
+        self.assertEqual(g.clicked, [])
+
+    def test_menu_already_open_skips_opening_it(self):
+        g = FakeGame(button_after_key=False)                       # 菜单已经开着
+        self.assertEqual(self.make(g).run(), 0)
+        self.assertEqual(g.keys, [])
+        self.assertEqual(len(g.clicked), 1)
+
+    def test_screens_and_readings_are_kept(self):
+        saved = []
+        g = FakeGame()
+        rs = self.make(g, trace_dir=self.d, save=lambda img, p: saved.append(p.name))
+        rs.run()
+        self.assertTrue(saved and saved[0].startswith("000_"))
+        self.assertEqual(len(saved), len(rs.trace))
+        self.assertEqual(rs.trace[0]["frame"], 812)
+        self.assertIn("score", next(x for x in rs.trace if x["tag"] == "restart"))
 
     def test_forbidden_screen_stops_before_anything(self):
         g = FakeGame(forbid=True)
@@ -332,7 +364,8 @@ class Restart(unittest.TestCase):
             RS.load_config(self.d)
         self.assertIn("还没有重开的画面设置", str(cm.exception))
         for steps, word in (([{"do": "key", "key": "p"}], "只能按"), ([{"do": "click", "see": "x"}], "没有模板"),
-                            ([{"do": "drag"}], "do 只能是"), ([], "没有 steps")):
+                            ([{"do": "drag"}], "do 只能是"), ([], "没有 steps"),
+                            ([{"do": "key", "key": "esc", "skip_if": "x"}], "skip_if")):
             with self.subTest(word=word), self.assertRaises(I.Abort) as cm:
                 write_config(self.d, steps)
             self.assertIn(word, str(cm.exception))

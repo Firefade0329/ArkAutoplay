@@ -861,7 +861,15 @@ def cmd_restart(a):
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
         winapi.bring_to_front(hwnd)
         time.sleep(0.3)
-        f = RS.Restarter(cfg, g.grab, inp, ck, stop, log).run()
+        from arkautoplay import imgio
+        trace_dir = work_dir("restart", f"trace-{stamp}") if a.save_shots else None
+        rs = RS.Restarter(cfg, g.grab, inp, ck, stop, log, pause_key=s.pause_key, trace_dir=trace_dir,
+                          save=imgio.write_png)
+        try:
+            f = rs.run()
+        finally:
+            (logs / f"restart-{stamp}.json").write_text(json.dumps({"done": rs.done, "trace": rs.trace}, ensure_ascii=False,
+                                                                   indent=1), encoding="utf-8")
         result = f"重开了：新的一局第 {f} 帧"
     except inputs.Abort as e:
         result = f"没重开成：{e}"
@@ -1188,6 +1196,7 @@ def main(argv=None):
     p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
     p = sub.add_parser("restart", help="本机实验：按暂停菜单里的“重新开始”重开这一关（要加 --live）")
     p.add_argument("--live", action="store_true")
+    p.add_argument("--save-shots", action="store_true", help="每张截图都存到 restart/trace-时间/（查问题用，会慢一点）")
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
     p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
