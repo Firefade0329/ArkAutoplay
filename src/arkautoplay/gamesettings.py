@@ -7,6 +7,9 @@
 位置、值名前缀、字段名、keyId 的写法参考了“明日方舟帧操小助手”（CloudTracey/arknights-frame-assistant，GPL-3.0）
 的说明和代码，这里是自己写的实现，没有复制它的代码。值名后缀（_h 后面的数字）会随游戏版本变，所以按前缀找。
 各区服注册表位置不同（SERVERS）。几个区服都有设置、键位又不一样时分不清在玩哪个，要人指定（server 参数）。
+
+区服只记一份，记在费用尺那里（ark_costruler.server，用户 2026-12-18）：面板的“区服”和费用尺悬浮窗、费用尺命令行改的是同一份，
+ArkAutoplay 不另外存，命令行也没有 --server。没选过就按注册表自动挑（chosen_server 给 "auto"）。
 """
 from __future__ import annotations
 
@@ -253,6 +256,45 @@ def read(hwnd=None, server="auto"):
         else:
             pick["ambiguous"] = [(i["id"], i["server"], used_keys(i)) for i in found]
     return pick
+
+
+def _ruler_server():
+    from arkautoplay.paths import setup_ruler_path
+    setup_ruler_path()
+    from ark_costruler import server
+    return server
+
+
+def shared_server():
+    """只有还没有共享记录时才允许沿用旧面板选择。明确选过自动和读不到记录都不恢复旧值。"""
+    try:
+        ruler = _ruler_server()
+        if not ruler.settings_path().exists():
+            return None
+        sid = ruler.load_server()
+    except Exception:  # noqa: BLE001
+        sid = None
+    return sid if sid in SERVER_IDS else "auto"
+
+
+def chosen_server(legacy=None):
+    return shared_server() or (legacy if legacy in SERVER_IDS else "auto")
+
+
+def choose_server(sid):
+    """把区服记到费用尺那里（"auto" 或 None 是清掉，回到按注册表自动挑）。"""
+    _ruler_server().save_server(None if sid in (None, "auto") else sid)
+
+
+def window_server_warning(sid, hwnd):
+    """游戏窗口肯定是别的区服时给一句提醒，不然 None（判断交给费用尺：认得出的窗口才说，现在只认得日服）。"""
+    if not hwnd:
+        return None
+    try:
+        from arkautoplay.winapi import window_title
+        return _ruler_server().check_window_server(None if sid == "auto" else sid, window_title(hwnd))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def describe(info):

@@ -145,5 +145,55 @@ class NoShadowing(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+class ServerFromTheRuler(unittest.TestCase):
+    """区服只记一份，记在费用尺那里（用户 2026-12-18）：面板“区服”读写的、命令行跑的，都是费用尺 settings.json 里那一份。"""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "settings.json"
+        self.enterContext(mock.patch.dict(os.environ, ARK_COSTRULER_SETTINGS=str(self.path)))
+
+    def test_not_chosen_is_auto(self):
+        self.assertEqual(G.chosen_server(), "auto")
+        self.path.write_text("not json", encoding="utf-8")
+        self.assertEqual(G.chosen_server(), "auto")
+
+    def test_chosen_in_the_ruler_is_used(self):
+        import json
+        for sid in G.SERVER_IDS:
+            G.choose_server(sid)
+            self.assertEqual(G.chosen_server(), sid)
+            self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["server"], sid)   # 写的就是费用尺那份
+        G.choose_server("auto")
+        self.assertEqual(G.chosen_server(), "auto")
+        self.assertIsNone(json.loads(self.path.read_text(encoding="utf-8"))["server"])
+
+    def test_cli_server_overrides_only_one_run(self):
+        from unittest import mock
+        from arkautoplay import cli
+        G.choose_server("jp")
+        with mock.patch.object(cli, "cmd_run") as run, mock.patch.object(cli, "work_dir", return_value=self.path.parent):
+            cli.main(["run", "test.txt", "--dry", "--server", "tc"])
+            self.assertEqual(cli.settings_from(run.call_args.args[0]).server, "tc")
+            cli.main(["run", "test.txt", "--dry"])
+            self.assertEqual(cli.settings_from(run.call_args.args[0]).server, "jp")
+        self.assertEqual(G.chosen_server(), "jp")
+
+    def test_every_server_here_can_be_chosen_in_the_ruler(self):
+        from ark_costruler.server import SERVER_IDS
+        self.assertEqual(set(G.SERVER_IDS), set(SERVER_IDS))
+
+    def test_window_of_another_server_is_warned_about(self):
+        from unittest import mock
+        with mock.patch.object(winapi, "window_title", return_value="アークナイツ"):
+            self.assertIn("日服", G.window_server_warning("en", 1))
+            self.assertIsNone(G.window_server_warning("jp", 1))
+        with mock.patch.object(winapi, "window_title", return_value="明日方舟"):
+            self.assertIsNone(G.window_server_warning("en", 1))           # 认不出是哪个区服：不说
+        self.assertIsNone(G.window_server_warning("en", None))
+
+
 if __name__ == "__main__":
     unittest.main()

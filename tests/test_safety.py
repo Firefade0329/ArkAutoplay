@@ -1348,7 +1348,7 @@ class GameKeys(unittest.TestCase):
         for g, word in ((self.g(skill=None), "认不出"), (self.g(retreat="e"), "同一个键"),
                         (self.g(skill="esc"), "取消暂停"), (self.g(pause=""), "没有绑定"),
                         (self.g(ambiguous=[("cn", "国服", ("space", "e", "q")), ("jp", "日服", ("space", "r", "q"))]),
-                         "--server")):
+                         "面板的“区服”")):
             with self.assertRaises(SystemExit) as cm:
                 self.apply(g)
             self.assertIn(word, str(cm.exception))

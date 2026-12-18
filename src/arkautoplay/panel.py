@@ -23,7 +23,10 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from arkautoplay import axis as AX
+from arkautoplay import gamesettings
 from arkautoplay.caller import left_text, time_text
+from arkautoplay.checkpoints import Checkpoints, DIMO, parse_groups
+from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
 from arkautoplay.rounds import FrameTrack
 
@@ -36,6 +39,7 @@ PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 # 时钟那一行后面的话：读印章条是正常的，不写；别的来源帧可能不准，说一声（来源的代号只记在日志里）
+ABORT_MARK = "〔意外终止〕 "               # 意外终止以后时钟行前面的标记（用户 2026-12-16）
 CLOCK_HINTS = {"costbar_fallback": "（按费用条估的）", "orange_frozen": "（印章条被挡住）"}
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
 
@@ -51,6 +55,8 @@ class Grant:
     settings: object              # 点开始时的 Settings（没被开跑时的核对改过）
     keys: dict                    # 游戏里的键位和区服（读到的）
     waiting_since: float | None = None      # 从什么时候起在等下一局；这一局还在打是 None
+    attempts: int = 1
+    retries: int = 0
 
 
 class Panel:
@@ -68,6 +74,7 @@ class Panel:
         self.clock = None
         self.ex = None
         self.worker = None
+        self.aborted = False                                  # 上一次实战 / 演练没打完就停了：时钟行标〔意外终止〕，到下一次开跑为止
         self.status = {}
         self.hotkey = None
         self.axis = None
@@ -79,6 +86,8 @@ class Panel:
         self._poll_said = ""
         self.callwin = None
         self.call_pos = cfg.get("call_pos")
+        self.notice_timer = None
+        self.v_points = tk.StringVar(value="")  # 主动重开不跨文件或面板会话记住
 
         f = ttk.Frame(root, padding=6)
         f.pack(fill="both", expand=True)
@@ -104,8 +113,8 @@ class Panel:
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
         self.v_stop = tk.StringVar(value=self.stop_key.upper())
-        srv = cfg.get("server")
-        self.v_server = tk.StringVar(value=next((t for k, t in SERVER_CHOICES if k == srv), SERVER_CHOICES[0][1]))
+        self._legacy_server = cfg.get("server") if gamesettings.shared_server() is None else None
+        self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server(self._legacy_server)))
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
@@ -133,7 +142,9 @@ class Panel:
         ttk.Label(r, text="界面缩放").pack(side="left")
         ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="区服").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly").pack(side="left", padx=(2, 10))
+        cb = ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly")
+        cb.pack(side="left", padx=(2, 10))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_server())
         ttk.Label(r, text="偏移(帧)").pack(side="left")
         ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="从第几组").pack(side="left")
@@ -177,6 +188,12 @@ class Panel:
         ttk.Label(r, text="单位菜单截图核对").pack(side="left")
         ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
         r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
+        ttk.Label(r, text="掉耐久重开 · 检查点").pack(side="left")
+        ttk.Entry(r, textvariable=self.v_points, width=12).pack(side="left", padx=3)
+        ttk.Button(r, text="从轴选", command=self.pick_points).pack(side="left")
+        ttk.Label(r, text="（组号，留空关闭）").pack(side="left")
+        r = ttk.Frame(self.more)
         r.pack(anchor="w", pady=(3, 1))
         for text, cmd in (("连接游戏", self.connect), ("截图", self.shot), ("标定侧视", self.calib), ("格子图", self.grid_map)):
             ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
@@ -195,10 +212,11 @@ class Panel:
 
         # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
         for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
-                  self.v_shots, self.v_slow, self.v_select, self.v_server, self.v_menu_check):
+                  self.v_shots, self.v_slow, self.v_select, self.v_server, self.v_menu_check, self.v_points):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
+        self.v_axis.trace_add("write", lambda *_a: self.v_points.set(""))
         for v in (self.v_lead, self.v_auto_lead, self.v_stop, self.v_beep, self.v_slow, self.v_auto_side, self.v_shots, self.v_simple,
-                  self.v_select, self.v_menu_check):
+                  self.v_select, self.v_menu_check, self.v_points, self.v_mode):
             v.trace_add("write", lambda *_a: self._show_changed())
         self._show_changed()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -220,6 +238,8 @@ class Panel:
     def _changed(self):
         """“更多设置”里哪几样和默认不一样。收着的时候也要看得见，不然忘了改过什么。"""
         out = []
+        if self.v_mode.get() == "live" and self.v_points.get().strip():
+            out.append("掉耐久重开，检查点 " + self.v_points.get().strip())
         lead = self._num(self.v_lead, 3)
         if lead != 3:
             out.append(f"提前 {lead} 帧")
@@ -254,8 +274,12 @@ class Panel:
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
-             "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode(),
+             "stop_key": self.stop_key, "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
+        if gamesettings.shared_server() is not None:
+            self._legacy_server = None
+        if self._legacy_server in gamesettings.SERVER_IDS:
+            d["server"] = self._legacy_server
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:
@@ -265,7 +289,28 @@ class Panel:
         return next((k for k, t in MENU_MODES if t == self.v_menu_check.get()), "warn")
 
     def _server(self):
-        return next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        """区服：每次都读费用尺记的那一份（费用尺悬浮窗里改了也跟着变），顺手把面板上显示的对齐。"""
+        sid = gamesettings.chosen_server(self._legacy_server)
+        if self.v_server.get() != self._server_label(sid):
+            self.v_server.set(self._server_label(sid))
+        return sid
+
+    @staticmethod
+    def _server_label(sid):
+        return next((t for k, t in SERVER_CHOICES if k == sid), SERVER_CHOICES[0][1])
+
+    def choose_server(self):
+        """面板上选了区服：记到费用尺那里（只记这一份，用户 2026-12-18）。"""
+        sid = next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        try:
+            gamesettings.choose_server(sid)
+            self._legacy_server = None
+        except Exception as e:  # noqa: BLE001
+            self.log(f"区服没记下来（{type(e).__name__}: {e}）")
+            self._server()
+            return
+        self._revoke("改了区服")
+        self.log(f"区服：{self.v_server.get()}（和费用尺记的是同一份）")
 
     @staticmethod
     def _num(var, default):
@@ -275,7 +320,9 @@ class Panel:
             return default
 
     def log(self, s):
-        self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
+        s = shown(s)                                              # 排查用的（Detail）不进视窗，只写日志文件（runlog）
+        if s is not None:
+            self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
 
     def _start_hotkey(self):
         """急停看门：只在“开始”以后管用（空闲时按了也不算、不刷日志）；急停键只在游戏或面板在前台时算数。
@@ -401,6 +448,8 @@ class Panel:
                     self.logbox.see("end")
                 elif kind == "done":
                     self._finished(val)
+                elif kind == "checkpoint" and not self.stop_event.is_set():
+                    self._notice(val)
         except queue.Empty:
             pass
         g = self.grant
@@ -415,12 +464,38 @@ class Panel:
                 self.v_clock.set("时钟：读不到，截图没有更新")
             elif r.frame is not None:
                 st = "暂停" if r.paused else ("运行" if r.paused is False else "")
+                if self.worker is not None and self.status.get("player_pause"):   # 玩家自己暂停的、轴里的“暂停”（用户 2026-12-16）
+                    st = "〔主动暂停〕"
                 self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
             else:
                 self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")
             self._show_next(r.frame)
+        if self.aborted and self.worker is None and not self.v_clock.get().startswith(ABORT_MARK):
+            self.v_clock.set(ABORT_MARK + self.v_clock.get())   # 意外终止：顶上标出来，到下一次开跑为止（用户 2026-12-16）
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
+
+    def _notice(self, text):
+        from arkautoplay import winapi
+        try:
+            if self.notice_timer is not None:
+                self.root.after_cancel(self.notice_timer)
+            if not self.panel_hwnd or not winapi.notice(self.panel_hwnd, text):
+                self.log("Windows 通知未发出，请看日志")
+            self.notice_timer = self.root.after(15000, self._clear_notice)
+        except Exception as e:
+            self.log(f"Windows 通知不可用（{e}），继续执行")
+
+    def _clear_notice(self):
+        from arkautoplay import winapi
+        if self.notice_timer is not None:
+            self.root.after_cancel(self.notice_timer)
+            self.notice_timer = None
+            if self.panel_hwnd:
+                try:
+                    winapi.notice(self.panel_hwnd, "")
+                except OSError:
+                    pass
 
     def _show_next(self, frame):
         s = self.status
@@ -480,6 +555,8 @@ class Panel:
             return "停了"
         if self.hotkey is None or not self.hotkey.thread.is_alive():
             return "急停看门没在运行"
+        if g.settings.server != gamesettings.chosen_server(self._legacy_server):
+            return "费用尺的区服变了，请核对键位"
         if g.clock is not self.clock or g.hwnd != self.hwnd or winapi.window_pid(g.hwnd) != g.pid:
             return "游戏窗口变了"
         if winapi.foreground() != g.hwnd:
@@ -513,6 +590,11 @@ class Panel:
         elif rep.get("end") not in GO_ON or (rep.get("info") or {}).get("stuck_inputs"):
             self._revoke("这一局是出错停下的")
         else:
+            if self.grant.settings.checkpoints:
+                detail = (rep.get("info") or {}).get("checkpoints") or {}
+                if detail.get("restart_clicked"):
+                    self.grant.retries += 1
+                self.log(f"本次已开始 {self.grant.attempts} 局，因掉耐久点过 {self.grant.retries} 次重开")
             self.grant.waiting_since = time.monotonic()
             self._show_auto()
             self.v_next.set("在等下一局")
@@ -532,7 +614,50 @@ class Panel:
             self.v_axis.set(p)
             self.check_axis()
 
-    def check_axis(self):
+    def pick_points(self):
+        """直接按操作选，避免队友手工数同帧分组。"""
+        from arkautoplay.caller import call_lines
+        from arkautoplay.names import Names
+        if self.worker is not None:
+            self.log("运行结束后再选检查点")
+            return
+        self._revoke("去选检查点了")
+        ax = self.check_axis(check_points=False)
+        if not ax or not ax.groups() or ax.level_id != DIMO:
+            self.log("请先载入一份检查能过的涤墨轴")
+            return
+        lines = call_lines(ax, Names.default(), ax.offset + self._num(self.v_offset, 0))
+        win = tk.Toplevel(self.root)
+        win.title("涤墨 · 实战检查点")
+        win.transient(self.root)
+        ttk.Label(win, text="单击选择或取消，可选多个。到点通知，最后一个点后不再主动重开。").pack(padx=10, pady=8)
+        box = ttk.Frame(win)
+        box.pack(fill="both", expand=True, padx=10)
+        items = tk.Listbox(box, selectmode="multiple", exportselection=False, width=68, height=min(15, len(lines)))
+        scroll = ttk.Scrollbar(box, command=items.yview)
+        items.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        items.pack(fill="both", expand=True)
+        for i, (f, steps) in enumerate(lines, 1):
+            items.insert("end", f"第 {i} 组    {time_text(f, ax.tmode)}    " + "；".join(steps))
+        try:
+            for i in parse_groups(self.v_points.get(), len(lines)):
+                items.selection_set(i-1)
+        except ValueError:
+            pass  # 允许直接重选，放弃无法解析的旧文本
+
+        def apply():
+            self.v_points.set("，".join(str(i+1) for i in items.curselection()))
+            win.destroy()
+
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="清空", command=lambda: items.selection_clear(0, "end")).pack(side="left")
+        ttk.Button(bar, text="确定", command=apply).pack(side="right")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="right", padx=6)
+        win.grab_set()
+
+    def check_axis(self, check_points=True):
         from arkautoplay.cli import check_axis, load_stage
         from arkautoplay.names import Names
         p = self.v_axis.get().strip()
@@ -545,15 +670,25 @@ class Panel:
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
             return None
-        errs, warns = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
-        self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
-        for w in warns[:20]:
-            self.log("提示：" + w)
-        if len(warns) > 20:
-            self.log(f"……还有 {len(warns) - 20} 条提示（命令行 check 能看全）")
+        errs, _ = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
+        # 提示（warns）不进视窗（用户 2026-12-16：一条轴能刷出二三十条，队友看不过来）；开跑时写进日志文件，命令行 check 能看全。
+        # 没过关只列原因，过关了报一句读到了什么。
         for e in errs:
             self.log("问题：" + e)
+        if not errs:
+            self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
         if not errs and ax.groups():
+            if check_points and self.v_mode.get() == "live" and self.v_points.get().strip():
+                groups = ax.groups()
+                try:
+                    points = parse_groups(self.v_points.get(), len(groups))
+                    if ax.level_id != DIMO:
+                        raise ValueError("只支持涤墨")
+                except ValueError as e:
+                    self.log(f"检查点有问题：{e}")
+                    return None
+                shift = ax.offset + self._num(self.v_offset, 0)
+                self.log("检查点：" + "，".join(f"第 {i} 组 {time_text(groups[i-1][0] + shift, ax.tmode)}" for i in points))
             f, steps = ax.groups()[0]
             self.v_next.set(f"下一步：第 {f} 帧 " + "；".join(s.text(names) for s in steps))
         self.axis = ax if not errs else None
@@ -602,7 +737,12 @@ class Panel:
             s.start_group = 0
         path = self.v_axis.get().strip()
         if mode == "live":
-            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n"
+            s.checkpoints = parse_groups(self.v_points.get(), len(checked.groups()))
+            notice = ""
+            if s.checkpoints:
+                notice = (f"【涤墨自动重开试用】第 {s.checkpoints[-1]} 组前，耐久从 3 掉到 1 或 2 会自动点重新开始。"
+                          "到检查点只提醒，照轴继续。开了最后防线、摸轴想保留漏怪局请取消并清空检查点。请留人看护。\n\n")
+            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n" + notice +
                                        f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角；\n"
                                        "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
                                        "· 可以在编队界面或战斗开始前点开始，它会等战斗开始；\n"
@@ -658,14 +798,37 @@ class Panel:
             except (OSError, ValueError):
                 pass
 
-        runlog(f"ArkAutoplay {build_label()}")                # 每次运行的日志开头都写是哪一版（命令行那边也写）
+        runlog(Detail(f"ArkAutoplay {build_label()}"))             # 每次运行的日志开头都写是哪一版（命令行那边也写）
         cleanup = None
         try:
             ex, cleanup = build_run(path, mode, s, runlog, self._on_status, self.stop_event,
                                     clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
                                     report_path=report_path, axis=ax)
+            if mode == "live" and s.server != gamesettings.chosen_server(self._legacy_server):
+                raise SystemExit("确认后区服变了，请核对键位再开始")
             if keys is not None and self._keys_of(ex) != keys:
                 raise SystemExit("游戏里的键位和确认的时候不一样了")
+            if mode == "live" and s.checkpoints:
+                from arkautoplay import winapi
+                import hashlib
+                if self._keys_of(ex) is None or winapi.window_pid(self.hwnd) is None or not ax.sha256:
+                    raise SystemExit("不能确认游戏窗口、键位或轴，无法开启掉耐久重开")
+                if ex.size not in ((1920, 1080), (2560, 1440)) or s.ui_percent not in (90, 100):
+                    raise SystemExit("掉耐久重开只支持 1080p 或 1440p，界面缩放 90 或 100")
+
+                def allowed():
+                    g = self.grant
+                    if self.ex is not ex or g is None or g.waiting_since is not None or self._not_same(g):
+                        return False
+                    try:
+                        return g.sha == ax.sha256 == hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                    except OSError:
+                        return False
+
+                if s.again:
+                    self.grant.attempts += 1
+                attempt = self.grant.attempts if s.again else 1
+                ex.checkpoints = Checkpoints(ex, allowed, lambda msg: self.q.put(("checkpoint", msg)), attempt)
         except (SystemExit, Exception) as e:  # noqa: BLE001
             if cleanup is not None:
                 cleanup()
@@ -687,6 +850,7 @@ class Panel:
                 winapi.bring_to_front(self.hwnd)
         self.b_start.state(["disabled"])
         self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
+        self.aborted = False
         self.worker.start()
         return ""
 
@@ -746,7 +910,9 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
-        if rep.get("result") != "完成" and self.mode != "watch" and not closing:
+        restarting = rep.get("end") == "battle_over" and (rep.get("info") or {}).get("checkpoints", {}).get("restart_clicked")
+        self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing and not restarting
+        if self.aborted:
             self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
         self.b_start.state(["!disabled"])
@@ -862,6 +1028,7 @@ class Panel:
 
     def close(self):
         self.stop_event.set()
+        self._clear_notice()
         self.grant = None
         for a in self._after:
             try:

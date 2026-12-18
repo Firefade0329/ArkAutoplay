@@ -17,7 +17,7 @@ from arkautoplay.vision import frame_to_rgb
 
 setup_ruler_path()
 
-TITLES = ("明日方舟", "Arknights")
+from arkautoplay.winapi import TITLES  # noqa: E402  费用尺的截图后端给了 hwnd 也按标题筛窗口，日服标题要传进去
 PROCS = ("Arknights.exe",)
 WGC_WAIT = 0.07
 

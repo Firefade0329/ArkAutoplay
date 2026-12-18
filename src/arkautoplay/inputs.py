@@ -14,6 +14,8 @@ import sys
 import threading
 import time
 
+from arkautoplay.logtext import Detail
+
 
 class Abort(RuntimeError):
     """停下。code 说明为什么停，给程序看（面板据此决定还要不要自动接下一局，只认 executor.GO_ON 里的几种）：
@@ -98,7 +100,7 @@ class NullInput(InputBackend):
     def _rec(self, *a):
         self.records.append(a)
         if self.log_fn:
-            self.log_fn("  [只演示] " + " ".join(str(x) for x in a))
+            self.log_fn(Detail("  [只演示] " + " ".join(str(x) for x in a)))
 
     def _toggle(self, name, tap):
         if name in self.pause_keys and self.fake is not None and not self.drop_keys:

@@ -10,6 +10,36 @@ import time
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
+
+class _NoticeData(ctypes.Structure):
+    """NOTIFYICONDATAW，Windows 10/11。"""
+    _fields_ = [
+        ("size", wt.DWORD), ("hwnd", wt.HWND), ("id", wt.UINT), ("flags", wt.UINT),
+        ("callback", wt.UINT), ("icon", wt.HICON), ("tip", wt.WCHAR * 128),
+        ("state", wt.DWORD), ("mask", wt.DWORD), ("info", wt.WCHAR * 256),
+        ("timeout", wt.UINT), ("title", wt.WCHAR * 64), ("kind", wt.DWORD),
+        ("guid", wt.BYTE * 16), ("balloon", wt.HICON),
+    ]
+
+
+def notice(hwnd, text):
+    """系统通知区临时图标，空文本删除。不开弹窗、不切前台、不改通知设置。"""
+    send = ctypes.WinDLL("shell32").Shell_NotifyIconW
+    send.argtypes, send.restype = [wt.DWORD, ctypes.POINTER(_NoticeData)], wt.BOOL
+    data = _NoticeData(size=ctypes.sizeof(_NoticeData), hwnd=hwnd, id=1)
+    if not text:
+        return bool(send(2, ctypes.byref(data)))  # NIM_DELETE
+    load = user32.LoadIconW
+    load.argtypes, load.restype = [wt.HINSTANCE, ctypes.c_void_p], wt.HICON
+    data.icon = load(None, 32512)  # IDI_APPLICATION，共享图标
+    data.flags = 2 | 4             # NIF_ICON | NIF_TIP
+    data.tip = "ArkAutoplay"
+    send(0, ctypes.byref(data))   # NIM_ADD，短时间连着过点时图标可能已经在
+    data.flags = 0x10 | 0x40      # NIF_INFO | NIF_REALTIME，避免事后补报
+    data.title, data.info, data.kind = "ArkAutoplay · 检查点", text[:240], 1
+    return bool(send(1, ctypes.byref(data)))  # NIM_MODIFY
+
+
 try:
     ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
 except (OSError, AttributeError):
@@ -38,7 +68,7 @@ MOVE, LDOWN, LUP, ABSOLUTE, VIRTUALDESK = 0x1, 0x2, 0x4, 0x8000, 0x4000
 KEYUP, EXTENDEDKEY = 0x2, 0x1
 SM_X, SM_Y, SM_W, SM_H = 76, 77, 78, 79
 WM_HOTKEY, WM_QUIT = 0x0312, 0x0012
-TITLES = ("明日方舟", "Arknights")
+TITLES = ("明日方舟", "Arknights", "アークナイツ")   # 国服 / 繁中 / 国际服等；日服客户端标题是“アークナイツ”（用户 2026-12-17）
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -60,7 +90,7 @@ class INPUT(ctypes.Structure):
 
 
 def find_game_window(titles=TITLES):
-    """标题含“明日方舟”或“Arknights”的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。"""
+    """标题含 TITLES 里任一个（明日方舟 / Arknights / アークナイツ）的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -329,6 +359,14 @@ def set_click_through(hwnd, on, alpha=0.8, alpha_off=1.0):
     put(hwnd, GWL_EXSTYLE, st)
     user32.SetLayeredWindowAttributes(hwnd, 0, int(255 * (alpha if on else alpha_off)), LWA_ALPHA)
     return bool(get(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == bool(on)
+
+
+def window_title(hwnd):
+    """窗口标题；窗口没了给空串。"""
+    n = user32.GetWindowTextLengthW(hwnd)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    return buf.value
 
 
 def window_pid(hwnd):

@@ -14,6 +14,8 @@
     00:14:19    部署   可露希尔    D4     上
     同帧        部署   指挥中心    G3
     +15         撤退               G3
+    +30         暂停                          # 停在这一帧，等玩家自己在游戏里继续（也认繁体“暫停”）
+    +10         拿取   卡位2                  # 拿起卡 / 点住单位进子弹时间到下一步；对象写格子、卡位N、名字三选一（也认“抓取”）
 
 时间的写法：
 - `439`、`439帧`、`f439`：绝对帧（印章费用尺上显示的“第几帧”，战斗开始为 0）；
@@ -46,7 +48,10 @@ OPS = {"部署": "deploy", "放": "deploy", "下": "deploy", "放置": "deploy",
        "技能": "skill", "开技能": "skill", "放技能": "skill", "开": "skill", "开大": "skill", "大招": "skill", "skill": "skill",
        "开s1": "skill", "开s2": "skill", "开s3": "skill", "s1": "skill", "s2": "skill", "s3": "skill",
        "撤退": "retreat", "撤": "retreat", "退": "retreat", "撤离": "retreat", "下场": "retreat", "retreat": "retreat",
-       "withdraw": "retreat"}
+       "withdraw": "retreat",
+       "暂停": "pause", "暫停": "pause", "pause": "pause",            # 暂停：到点停在这一帧，等玩家自己在游戏里继续
+       "拿取": "take", "抓取": "take", "take": "take", "grab": "take"}   # 拿取：拿起卡 / 点住单位，子弹时间到下一步
+OP_CN = {"deploy": "部署", "skill": "技能", "retreat": "撤退", "pause": "暂停", "take": "拿取"}
 DIRS = {"上": "up", "u": "up", "up": "up", "↑": "up", "下": "down", "d": "down", "down": "down", "↓": "down",
         "左": "left", "l": "left", "left": "left", "←": "left", "右": "right", "r": "right", "right": "right", "→": "right"}
 DIR_CN = {"up": "上", "down": "下", "left": "左", "right": "右"}
@@ -60,22 +65,59 @@ class AxisError(ValueError):
 @dataclass
 class Step:
     frame: int
-    op: str                       # deploy / skill / retreat
-    col: int
-    row: int
+    op: str                       # deploy / skill / retreat / pause / take
+    col: int | None               # 暂停没有格子：col、row 是 None；拿取只在“拿格子上的单位”时有格子
+    row: int | None
     card: str | None = None       # 部署时的卡（id 或名字，读入后统一成 id）
     direction: str | None = None
     line: int = 0
     note: str = ""
     slot: int | None = None       # 轴里写的卡位：卡栏右数第几张，从 0 数（文件里写“卡位N”，N = slot + 1）；没写是 None
     cell: str = ""                # 格子在轴里的原文（报轴时照着写，比如 D5）；从引擎 JSON 转来的是空
+    when: str = ""                # 时间在轴里的原文（比如 9秒20帧、同帧、+15）；从引擎 JSON 转来的、表格里没填时间的是空
+    who: str = ""                 # 对象（干员 / 卡）在轴里的原文（比如 可露、可露希尔）；没写、从引擎 JSON 转来的是空
 
     def text(self, names=None):
+        if self.op == "pause":
+            return "暂停"
+        if self.op == "take":
+            return f"拿取 {self.take_object(names)}"
         nm = names.display(self.card) if (names and self.card) else (self.card or "")
         d = DIR_CN.get(self.direction, "")
-        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[self.op]
+        op = OP_CN[self.op]
         tail = "" if self.slot is None else f" 卡位{self.slot + 1}"
         return f"{op} {nm} ({self.col},{self.row}) {d}".replace("  ", " ").strip() + tail
+
+    def log_line(self, names=None):
+        """执行时给人看的一行：`[行号] 时间原文 - 动作 对象 格子 - 朝向`。
+
+        时间、对象、格子照轴里的原文写（方便对回轴文件）；轴里没写对象就不写，没写朝向就不写“- 朝向”。
+        没有原文（引擎 JSON、表格没填时间）：时间写成秒表写法、格子写成 (列,行)、对象写卡的名字。
+        """
+        head = f"[{self.line}] {self.when or fmt_time(self.frame)} -"
+        if self.op == "pause":
+            return f"{head} 暂停"
+        if self.op == "take":
+            return f"{head} 拿取 {self.take_object(names, raw=True)}"
+        op = OP_CN[self.op]
+        nm = self.who or ((names.display(self.card) if names else self.card) if (self.card and not self.cell) else "")
+        where = self.cell or f"({self.col},{self.row})"
+        if self.direction:
+            where += f" - {DIR_CN[self.direction]}"
+        return " ".join(x for x in (head, op, nm, where) if x)
+
+    def take_kind(self):
+        """拿取的对象是哪一种：tile（格子上已经部署的单位）、slot（卡栏右数第几张）、card（卡栏里叫这个名字的卡）。"""
+        return "tile" if self.col is not None else ("slot" if self.slot is not None else "card")
+
+    def take_object(self, names=None, raw=False):
+        """拿取的对象怎么写：raw=True 照轴里的原文（日志行），否则写成程序认的（格子 (列,行)、卡名）。"""
+        k = self.take_kind()
+        if k == "tile":
+            return (self.cell if raw and self.cell else f"({self.col},{self.row})")
+        if k == "slot":
+            return f"卡位{self.slot + 1}"
+        return (self.who if raw and self.who else ((names.display(self.card) if names else self.card) or ""))
 
 
 @dataclass
@@ -323,19 +365,54 @@ def load_text(path, names=None, grid=None, data=None):
             note = raw.split("#", 1)[1].strip() if "#" in raw else ""
             line, card_slot = take_slot(line)
             toks = line.split()
+            if len(toks) >= 2 and OPS.get(toks[1].lower()) == "pause":   # 暂停：只写时间（用户 2026-12-16）
+                if len(toks) > 2:
+                    raise AxisError(f"暂停只写时间，后面多出来 {' '.join(toks[2:])!r}")
+                if card_slot is not None:
+                    raise AxisError("只有部署、拿取能写卡位")
+                frame = parse_time(toks[0], prev, ax.tmode)
+                ax.raw_times.append(toks[0])
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                ax.steps.append(Step(frame, "pause", None, None, line=i, note=note, when=toks[0]))
+                prev = frame
+                continue
+            if len(toks) >= 2 and OPS.get(toks[1].lower()) == "take":    # 拿取：格子、卡位N、名字三选一（用户 2026-12-16）
+                frame = parse_time(toks[0], prev, ax.tmode)
+                ax.raw_times.append(toks[0])
+                rest = toks[2:]
+                if len(rest) > 1:
+                    raise AxisError(f"拿取只写一个对象（格子、卡位N、干员 / 召唤物名三选一），这里写了 {' '.join(rest)!r}")
+                tile = cell = card = None
+                who = ""
+                if rest and parse_tile(rest[0]) is not None:
+                    tile, cell = parse_tile(rest[0], ax.grid, _stage_height(ax.level_id)), rest[0]
+                elif rest:
+                    card, who = names.resolve(rest[0]), rest[0]
+                given = [x for x, on in (("格子", tile), ("卡位", card_slot is not None), ("名字", card)) if on]
+                if len(given) != 1:
+                    raise AxisError("拿取要写一个对象：格子（拿格子上的单位）、卡位N 或干员 / 召唤物名（拿卡栏里的卡）"
+                                    + (f"，这里写了 {'和'.join(given)}" if given else "，这里一个都没写"))
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                ax.steps.append(Step(frame, "take", tile[0] if tile else None, tile[1] if tile else None, card, None, i, note,
+                                     card_slot, cell or "", toks[0], who))
+                prev = frame
+                continue
             if len(toks) < 3:
-                raise AxisError("一步至少要写 时间 动作 格子")
+                raise AxisError("一步至少要写 时间 动作 格子（暂停只写 时间 暂停）")
             frame = parse_time(toks[0], prev, ax.tmode)
             ax.raw_times.append(toks[0])
             op = OPS.get(toks[1].lower())
             if op is None:
-                raise AxisError(f"不认识的动作 {toks[1]!r}（部署/技能/撤退）")
+                raise AxisError(f"不认识的动作 {toks[1]!r}（部署/技能/撤退/暂停/拿取）")
             rest = toks[2:]
             card = None
+            who = ""
             tile = None
             direction = None
             if op == "deploy":                                # 部署：动作后面第一个词就是卡（M3、A1 这类简称也不会被当成格子；审计 F11）
-                card = names.resolve(rest[0])
+                card, who = names.resolve(rest[0]), rest[0]
                 rest = rest[1:]
             for tk in rest:
                 if tile is None and parse_tile(tk) is not None:
@@ -343,7 +420,7 @@ def load_text(path, names=None, grid=None, data=None):
                 elif tk.lower() in DIRS and tile is not None:
                     direction = DIRS[tk.lower()]
                 elif card is None and tile is None:
-                    card = names.resolve(tk)
+                    card, who = names.resolve(tk), tk
                 else:
                     raise AxisError(f"多出来的 {tk!r}")
             if tile is None:
@@ -351,10 +428,10 @@ def load_text(path, names=None, grid=None, data=None):
             if op == "deploy" and not card:
                 raise AxisError("部署要写放谁")
             if card_slot is not None and op != "deploy":
-                raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
+                raise AxisError("只有部署、拿取能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot, cell))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, note, card_slot, cell, toks[0], who))
             prev = frame
         except AxisError as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {raw}") from None
@@ -382,7 +459,7 @@ def _engine_dir(d, where, notes):
 
 def _engine_step(o, frame, i, path, notes, extra_note=""):
     op = OPS.get(str(o.get("op", "")).lower())
-    if op is None:
+    if op is None or op in ("pause", "take"):                    # “暂停”是手写轴的动作；引擎表里的 pause 是什么没核对过，照旧不转
         return None
     for k in ("col", "row"):
         if not isinstance(o.get(k), int):
@@ -599,10 +676,13 @@ def load_table(path, names=None, grid=None, data=None):
             continue
         g = lambda k: cells[cols[k]] if k in cols and cols[k] < len(cells) else ""  # noqa: E731
         try:
+            when = ""
             if g("time"):
                 frame = parse_time(g("time"), prev, ax.tmode)
                 ax.raw_times.append(g("time"))
+                when = g("time")
             elif g("sec") or g("min") or g("fr"):                 # 分、秒、帧内只写了一部分：没写的当 0（审计 F11）
+                when = "".join(f"{g(k)}{u}" for k, u in (("min", "分"), ("sec", "秒"), ("fr", "帧")) if g(k))
                 mm, ss = int(g("min") or 0), int(g("sec") or 0)
                 if mm < 0 or ss < 0 or (g("min") and ss >= 60):   # 和一列写法查的一样（只有秒一列时可以超过 59）
                     raise AxisError(f"分 {mm}、秒 {ss} 不对（不能是负数；写了分，秒就不能超过 59）")
@@ -615,8 +695,40 @@ def load_table(path, names=None, grid=None, data=None):
                 raise AxisError("第一步没写时间")
             op = OPS.get(g("op").lower())
             if op is None:
-                raise AxisError(f"不认识的动作 {g('op')!r}（部署/技能/撤退）")
+                raise AxisError(f"不认识的动作 {g('op')!r}（部署/技能/撤退/暂停/拿取）")
+            if op == "pause":                                     # 暂停：只看时间（和备注），别的列要空着
+                extra = [g(k) for k in ("card", "tile", "col", "row", "dir", "slot") if g(k)]
+                if extra:
+                    raise AxisError(f"暂停只填时间，这一行还填了 {'、'.join(extra)}")
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                ax.steps.append(Step(frame, "pause", None, None, line=i, note=g("note"), when=when))
+                prev = frame
+                continue
             hgt = _stage_height(ax.level_id)
+            if op == "take":                                      # 拿取：格子、卡位、干员三列只能填一列，不填朝向
+                if g("dir"):
+                    raise AxisError("拿取不写朝向")
+                has_tile = bool(g("tile") or g("col") or g("row"))
+                slot = parse_slot_cell(g("slot"))
+                given = [x for x, on in (("格子", has_tile), ("卡位", slot is not None), ("干员", g("card"))) if on]
+                if len(given) != 1:
+                    raise AxisError("拿取要填一个对象：格子（拿格子上的单位）、卡位或干员 / 召唤物名（拿卡栏里的卡）"
+                                    + (f"，这一行填了 {'和'.join(given)}" if given else "，这一行一个都没填"))
+                tile = None
+                if g("tile"):
+                    tile = parse_tile(g("tile"), ax.grid, hgt)
+                elif has_tile:
+                    tile = parse_tile(f"{g('col')},{g('row')}", [m for m in ax.grid if m != "行列"], hgt)
+                if has_tile and tile is None:
+                    raise AxisError(f"格子写法看不懂：{g('tile') or (g('col'), g('row'))!r}")
+                if prev is not None and frame < prev:
+                    raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
+                card = names.resolve(g("card")) if g("card") else None
+                ax.steps.append(Step(frame, "take", tile[0] if tile else None, tile[1] if tile else None, card, None, i,
+                                     g("note"), slot, g("tile"), when, g("card")))
+                prev = frame
+                continue
             if g("tile"):
                 tile = parse_tile(g("tile"), ax.grid, hgt)
             elif g("col") and g("row"):
@@ -634,10 +746,10 @@ def load_table(path, names=None, grid=None, data=None):
                 raise AxisError(f"朝向写法看不懂：{g('dir')!r}")
             card_slot = parse_slot_cell(g("slot"))
             if card_slot is not None and op != "deploy":
-                raise AxisError("只有部署能写卡位（技能、撤退是点格子上的单位，不拖卡）")
+                raise AxisError("只有部署、拿取能写卡位（技能、撤退是点格子上的单位，不拖卡）")
             if prev is not None and frame < prev:
                 raise AxisError(f"时间倒退了（{fmt_time(frame)} 在 {fmt_time(prev)} 之后）")
-            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot, g("tile")))
+            ax.steps.append(Step(frame, op, tile[0], tile[1], card, direction, i, g("note"), card_slot, g("tile"), when, g("card")))
             prev = frame
         except (AxisError, ValueError) as e:
             raise AxisError(f"{path} 第 {i} 行：{e}\n  {', '.join(cells)}") from None
@@ -687,10 +799,10 @@ def dump_text(ax, names=None, header_note=""):
     prev = None
     for s in ax.steps:
         t = "同帧" if s.frame == prev else str(s.frame)
-        op = {"deploy": "部署", "skill": "技能", "retreat": "撤退"}[s.op]
+        op = OP_CN[s.op]
         card = names.display(s.card) if s.card else ""
         d = DIR_CN.get(s.direction, "")
-        cols = [t.ljust(8), op, card.ljust(6) if card else "", f"{s.col},{s.row}", d,
+        cols = [t.ljust(8), op, card.ljust(6) if card else "", "" if s.col is None else f"{s.col},{s.row}", d,
                 "" if s.slot is None else f"卡位{s.slot + 1}"]
         body = "  ".join(c for c in cols if c != "")
         lines.append(f"{body:<40} # {fmt_time(s.frame)}" + (f" {s.note}" if s.note else ""))

@@ -311,6 +311,23 @@ def pause_state(img, hud):
     return "unknown", a
 
 
+SPEED_BRIGHT = 220
+SPEED_MIN_PX = 150                  # 1920×1080、界面缩放 90%：正视 771、侧视 0（用户 2026-12-17 的三张截图）
+
+
+def speed_shown(img, hud):
+    """右上角倍速键（1X / 2X）在不在：侧视（拿着卡、点住单位）时它不显示（用户 2026-12-17 截图）。
+    数倍速键周围（半边约 40 像素）三个通道都过 SPEED_BRIGHT 的像素，按界面比例换算后过 SPEED_MIN_PX 就算在。返回 (在不在, 像素数)。"""
+    cx, cy = hud.speed_button
+    f = hud.k / 0.9                 # k 已经包含分辨率和界面缩放
+    half = 45.0 * hud.k
+    sub = img[max(0, int(cy - half)):max(0, int(cy + half)), max(0, int(cx - half)):max(0, int(cx + half))].astype(int)
+    if sub.size == 0:
+        return False, 0
+    n = int(((sub[..., 0] > SPEED_BRIGHT) & (sub[..., 1] > SPEED_BRIGHT) & (sub[..., 2] > SPEED_BRIGHT)).sum())
+    return n >= SPEED_MIN_PX * f * f, n
+
+
 def cost_bar_fill(img, hud):
     """费用条填充像素（读截图用）。"""
     x1, x2, y = hud.cost_bar()

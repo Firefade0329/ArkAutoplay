@@ -11,6 +11,20 @@ from ark_costruler.types import Direction
 
 CONFIRM_ADVANCE = 8
 
+# The first paused ticks still carry the logic frames that ran between the last running capture and
+# the moment the game froze (at 2X a 60 Hz capture routinely skips one logic frame, so the frozen
+# frame can sit 3 frames past the last running read). Keep the running per-tick cap for this window.
+PAUSE_ONSET_GRACE_S = 0.05
+PAUSE_ONSET_GRACE_TICKS = 2
+
+# While the seal bar is hidden and the white DP bar is actively bridging (``hint_tracking``), an
+# unverified re-anchor far ahead of the bridged frame is more likely an orange damage number whose
+# edge creeps right like a bar (+18 / +22 frames on pc_1440p device logs) than the real bar. Refuse it
+# unless the same branch keeps moving consistently for REANCHOR_AHEAD_INSIST_S.
+REANCHOR_AHEAD_BASE = 6
+REANCHOR_AHEAD_SLOPE = 0.10
+REANCHOR_AHEAD_INSIST_S = 1.5
+
 
 def max_forward_for(hz: float) -> int:
     """Sampling-rate adaptive max logic frames allowed per tick during normal rising."""
@@ -94,6 +108,12 @@ class MonotonicSolver:
         self._paused_since_sync_s: float = 0.0
         self._has_wall_clock: bool = False
         self._paused_anchor_hits: int = 0
+        self._paused_run_ticks: int = 0
+        self._paused_run_s: float = 0.0
+        self._hint_tracking: bool = False
+        self._obs_paused: bool = False
+        self._paused_motion_ok: bool = False
+        self._pending_age_s: float = 0.0
 
         # Tentative re-anchor accumulator
         self._pending_start_frame: int | None = None
@@ -121,6 +141,8 @@ class MonotonicSolver:
         self._paused_since_sync_s = 0.0
         self._has_wall_clock = False
         self._paused_anchor_hits = 0
+        self._paused_run_ticks = 0
+        self._paused_run_s = 0.0
         self._clear_pending()
         self._rejected_recovery_branch = None
         self._traj_last_fill = None
@@ -137,6 +159,13 @@ class MonotonicSolver:
         return self._ticks_since_sync
 
     @property
+    def pause_onset_grace_active(self) -> bool:
+        """True on the first paused tick(s), which may still show the final running step."""
+        if self._paused_run_ticks <= 0:
+            return False
+        return self._paused_run_ticks <= PAUSE_ONSET_GRACE_TICKS or self._paused_run_s <= PAUSE_ONSET_GRACE_S
+
+    @property
     def net_advance(self) -> int:
         if self._pending_start_frame is None or self._pending_latest is None:
             return 0
@@ -151,6 +180,7 @@ class MonotonicSolver:
         self._pending_miss_ticks = 0
         self._pending_stall_ticks = 0
         self._pending_crossed_peak = False
+        self._pending_age_s = 0.0
 
     def _to_total_frame(self, oc: int, cycle: int) -> int:
         return cycle * self.lut.period_frames + oc - self.lut.entry_offset
@@ -371,6 +401,23 @@ class MonotonicSolver:
             self._pending_distinct_px = 1
             self._pending_stall_ticks = 0
             self._pending_crossed_peak = False
+        elif (
+            best.total_frame > self._pending_latest.total_frame
+            and self._obs_paused
+            and not self.pause_onset_grace_active
+            and not self._paused_motion_ok
+        ):
+            # The game is paused (past the step-onset grace) and the white DP bar stood still: the
+            # seal bar cannot have advanced, so a branch that keeps moving is an effect or particle
+            # drifting over it. Restart from here. (A held-pause T-step moves both bars together.)
+            self._pending_age_s = 0.0
+            self._pending_start_frame = best.total_frame
+            self._pending_start_fill = best.fill_px
+            self._pending_latest = best
+            self._pending_rising = best.rising
+            self._pending_distinct_px = 1
+            self._pending_stall_ticks = 0
+            self._pending_crossed_peak = False
         elif best.total_frame >= self._pending_latest.total_frame:
             prev_latest = self._pending_latest
             if best.total_frame == prev_latest.total_frame:
@@ -395,6 +442,7 @@ class MonotonicSolver:
             self._pending_rising = best.rising
         else:
             # Non-monotonic drop inside pending branch -> restart
+            self._pending_age_s = 0.0
             self._pending_start_frame = best.total_frame
             self._pending_start_fill = best.fill_px
             self._pending_latest = best
@@ -422,10 +470,28 @@ class MonotonicSolver:
         )
         min_distinct = min(3, max(2, self.confirm_advance))
         normal_lock = self.net_advance >= self.confirm_advance and self._pending_distinct_px >= min_distinct
-        return normal_lock or fast_peak_lock or fast_falling_lock or fast_hint_lock
+        locked = normal_lock or fast_peak_lock or fast_falling_lock or fast_hint_lock
+        if locked and not fast_hint_lock and self._reanchor_too_far_ahead(best, hint_frame):
+            return False
+        return locked
+
+    def _reanchor_too_far_ahead(self, best: TentativeSolution, hint_frame: int | None) -> bool:
+        if not self._hint_tracking or hint_frame is None or self._anchor_frame is None:
+            return False
+        if self._pending_age_s >= REANCHOR_AHEAD_INSIST_S:
+            return False
+        bridged = max(0, hint_frame - self._anchor_frame)
+        tol = REANCHOR_AHEAD_BASE + REANCHOR_AHEAD_SLOPE * bridged
+        return best.total_frame - hint_frame > tol
+
+    def _tight_for(self, cand: TentativeSolution, *, is_paused: bool) -> bool:
+        """Paused or falling candidates use the tight cap, except a rising read on the pause-onset tick."""
+        if not cand.rising:
+            return True
+        return is_paused and not self.pause_onset_grace_active
 
     def _eff_cap_for(self, cand: TentativeSolution, *, is_paused: bool, cap_rise: int, cap_tight: int) -> int:
-        cap = cap_tight if (is_paused or not cand.rising) else cap_rise
+        cap = cap_tight if self._tight_for(cand, is_paused=is_paused) else cap_rise
         if self._anchor_fill_px == 0 and self._anchor_oc == 0 and cand.rising:
             return max(cap, 4)
         return cap
@@ -445,7 +511,7 @@ class MonotonicSolver:
         (<= 65 fps unpaused to cover 2x speed, bounded paused T-step margin so long pauses
         or 30/60 Hz polling never inflate room to 300 fps and trigger spurious +1 cycle jumps).
         """
-        cap = cap_tight if (is_paused or not cand.rising) else cap_rise
+        cap = cap_tight if self._tight_for(cand, is_paused=is_paused) else cap_rise
         if self._has_wall_clock:
             unpaused_s = max(self._unpaused_since_sync_s, self._lost_sync_elapsed_s)
             paused_margin = min(self._paused_since_sync_s * 5.0, 60.0)
@@ -611,9 +677,26 @@ class MonotonicSolver:
         allow_paused_trough_step: bool = False,
         hint_frame: int | None = None,
         dt_s: float = 0.0,
+        hint_tracking: bool = False,
+        paused_motion_ok: bool = False,
     ) -> SolverStepResult:
-        """Process one tick's multi-candidate right edges and return the monotonic frame reading."""
+        """Process one tick's multi-candidate right edges and return the monotonic frame reading.
+
+        ``hint_tracking``: ``hint_frame`` is being actively bridged by a live secondary source
+        (white DP bar stepping at a learned rate), so it can veto far-ahead unverified re-anchors.
+        """
         self._ticks_since_sync += 1
+        self._hint_tracking = hint_tracking
+        self._obs_paused = is_paused
+        self._paused_motion_ok = paused_motion_ok
+        if self._pending_latest is not None:
+            self._pending_age_s += max(0.0, min(dt_s, 1.0))
+        if is_paused:
+            self._paused_run_ticks += 1
+            self._paused_run_s += max(0.0, dt_s)
+        else:
+            self._paused_run_ticks = 0
+            self._paused_run_s = 0.0
         if dt_s > 0.0:
             self._has_wall_clock = True
             step_dt = min(dt_s, 1.0)
