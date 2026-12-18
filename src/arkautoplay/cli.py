@@ -18,6 +18,7 @@ from pathlib import Path
 from arkautoplay import __version__
 from arkautoplay import axis as AX
 from arkautoplay import camera as CAM
+from arkautoplay.logtext import Detail
 from arkautoplay.names import Names
 from arkautoplay.paths import DATA, stage_file, work_dir
 
@@ -49,10 +50,10 @@ def load_side_pose(w, h, log=print, level_id=None):
         return None
     try:
         pose, meta = CAM.load_pose(p, w, h, level_id)
-        log(f"用侧视标定 {p}（{meta.get('how', '')}）")
+        log(Detail(f"用侧视标定 {p}（{meta.get('how', '')}）"))
         return pose
     except (ValueError, KeyError) as e:
-        log(f"侧视标定没用上：{e}")
+        log(Detail(f"侧视标定没用上：{e}"))
         return None
 
 
@@ -78,10 +79,32 @@ def check_axis(ax, stage, names, trace=None, simple=False):
     dirs = {}                                                    # 表里没有的卡 → {写了朝向的行, 没写的行}
     nodir = {}                                                   # 游戏不让选朝向、轴里却写了的卡 → 行号
     for f, steps in ax.groups():
+        takes = [s for s in steps if s.op == "take"]
+        if takes and (steps[-1].op != "take" or len(takes) > 1 or any(s.op == "pause" for s in steps)):
+            errs.append(f"第 {takes[0].line} 行（{AX.fmt_time(f)}，拿取）：拿取要是这一帧的最后一步，同一帧不能再有拿取或暂停"
+                        "（拿着就进子弹时间，一直到下一个时间点）")
         for s in steps:
             where = f"第 {s.line} 行（{AX.fmt_time(s.frame)}，{s.text(names)}）"
             if AX.TODO_MARK in s.note:
                 errs.append(f"{where}：注释里有“{AX.TODO_MARK}”——原表这一步有条件或顺延，帧不可信；改成实际执行的帧后删掉这个标记")
+            if s.op == "pause":                                  # 暂停没有格子、不动卡栏
+                continue
+            if s.op == "take":                                   # 拿取：不动卡栏；拿卡核对卡在不在，拿单位核对格子
+                kind = s.take_kind()
+                if kind == "tile":
+                    if not (0 <= s.col < stage.width and 0 <= s.row < stage.height):
+                        errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
+                    elif not simple and (s.col, s.row) not in bar.on_tile:
+                        warns.append(f"{where}：按记账 ({s.col},{s.row}) 上没有自己放的单位")
+                elif kind == "card":
+                    bar.at(s.frame)
+                    if simple:
+                        errs.append(f"{where}：简易模式拿卡要写卡位（卡位N），不写名字")
+                    elif s.card not in known:
+                        errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
+                    elif bar.slot_of(s.card) is None:
+                        warns.append(f"{where}：按记账这时卡栏上没有 {names.display(s.card)}；照轴执行，实战按截图找卡，找不到这步停下")
+                continue
             if s.op == "deploy":
                 need = names.needs_direction(s.card)
                 if need is True and not s.direction:
@@ -174,6 +197,9 @@ def cmd_check(a):
             print("（部署步下面那一行是程序推算的：这一步之前卡栏从左到右有哪些卡、要拖的那张从右数第几张。"
                   "和游戏里暂停时看到的不一样，就在那一步写 卡位N）")
         for s in ax.steps:
+            if s.op == "pause" or (s.op == "take" and s.col is None):
+                print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names)}")
+                continue
             print(f"  {s.frame:6d}  {AX.fmt_time(s.frame):>10s}  {s.text(names):24s}  格子表格写法 {team_label(s.col, s.row)}")
             if s.line in trace and not simple:                # 简易模式不推算卡栏，就不列推算的那一行
                 slot, vis = trace[s.line]
@@ -388,7 +414,7 @@ def _find_window():
     from arkautoplay import winapi
     hwnd = winapi.find_game_window()
     if not hwnd:
-        raise SystemExit("没找到游戏窗口（标题含“明日方舟”或“Arknights”）。先打开游戏。")
+        raise SystemExit("没找到游戏窗口（标题含“明日方舟”“Arknights”或“アークナイツ”）。先打开游戏。")
     return hwnd
 
 
@@ -454,8 +480,6 @@ STOP_KEY_HELP = ("急停键（默认 p；面板里设过的会记住，命令行
                  "不能和游戏绑的键、程序要按的键（暂停、ESC、技能、撤退）相同")
 
 
-SERVER_HELP = ("读哪个区服的游戏按键设置：auto（默认；面板里选过的会记住）/ cn 国服·B服 / tc 繁中 / jp 日服 / kr 韩服 / en 国际服。"
-               "电脑上装了几个区服、键位又不一样时要指定")
 MENU_HELP = ("技能 / 撤退时截图看单位菜单开了、按键后关了：warn 只记日志（默认）；stop 觉得不对就停；off 不截图。"
              "这个判断分不清菜单和特效、敌人移动，界限是估的，所以默认只记日志")
 
@@ -513,13 +537,10 @@ def saved_stop_key():
     return str(k or STOP_KEY_DEFAULT).strip().lower()
 
 
-def saved_server():
-    """面板里选过的区服（cn / tc / jp / kr / en，没选过是 auto）。命令行 --server 优先。"""
-    try:
-        v = json.loads((work_dir() / "panel.json").read_text(encoding="utf-8")).get("server")
-    except (OSError, ValueError, AttributeError):
-        v = None
-    return v or "auto"
+def chosen_server():
+    """区服：费用尺记下的那一份（面板“区服”改的也是它）；没选过是 auto。"""
+    from arkautoplay.gamesettings import chosen_server as ruler_choice
+    return ruler_choice()
 
 
 def apply_game_settings(settings, hwnd, log, info=None, strict=True):
@@ -527,6 +548,11 @@ def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     要按的三个键（暂停、技能、撤退）没绑、认不出、互相重复，或者几个区服键位不一样又没指定区服，都不跑。
     最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（报轴，不发输入）时这些只写进日志、照样跑。"""
     from arkautoplay import gamesettings
+    if settings.server == "auto":
+        log("注意：还没选区服，按注册表自动挑。在面板的“区服”里选（和费用尺记的是同一份）")
+    warn = gamesettings.window_server_warning(settings.server, hwnd)
+    if warn:
+        log(f"注意：{warn}。到面板的“区服”里改")
     try:
         g = gamesettings.read(hwnd, settings.server)
     except Exception as e:  # noqa: BLE001
@@ -556,8 +582,8 @@ def _apply_game_keys(settings, g, log, info):
     if g.get("ambiguous"):
         lines = "；".join(f"{label}（{sid}）暂停 {k[0] or '未绑定'} / 技能 {k[1] or '未绑定'} / 撤退 {k[2] or '未绑定'}"
                          for sid, label, k in g["ambiguous"])
-        raise SystemExit(f"注册表里有几个区服的按键设置，键位不一样：{lines}。程序分不清你在玩哪个区服：命令行加 --server "
-                         f"（{' / '.join(gamesettings.SERVER_IDS)}），面板在“区服”里选；或者在游戏里把这几个区服的键设成一样")
+        raise SystemExit(f"注册表里有几个区服的按键设置，键位不一样：{lines}。程序分不清你在玩哪个区服：在面板的“区服”里选"
+                         "（和费用尺记的是同一份）；或者在游戏里把这几个区服的键设成一样")
     log(gamesettings.describe(g))
     for n in g["notes"]:
         log("注意：" + n)
@@ -580,12 +606,12 @@ def _apply_game_keys(settings, g, log, info):
             raise SystemExit(f"游戏里“{name}”绑的是 {key}：程序步进、选中时要用 {key} 取消暂停，会误按到{name}。先到游戏设置里换个键")
     if settings.pause_key == settings.unpause_key:
         settings.step_mode = "same_key"
-        log("注意：暂停键就是 ESC，步进改用同一个键按两下")
+        log(Detail("注意：暂停键就是 ESC，步进改用同一个键按两下"))
     if g.get("fps"):
         settings.min_gap_ms = max(settings.min_gap_ms, math.ceil(1000.0 / min(g["fps"], 120)))
     else:
         settings.min_gap_ms = max(settings.min_gap_ms, 17.0)       # 读不到帧率：按 60 帧算一个渲染帧
-        log("注意：读不到游戏帧率，步进间隔下限按 60 帧算（17 毫秒）")
+        log(Detail("注意：读不到游戏帧率，步进间隔下限按 60 帧算（17 毫秒）"))
     if info is not None:
         info["game_settings"] = {"server": g["server"], "keys": k, "source": g.get("source"), "fps": g["fps"],
                                  "vsync": g["vsync"]}
@@ -631,7 +657,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     stage = load_stage(ax.level_id)
     errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
     for w in warns:
-        log("提示：" + w)
+        log(Detail("提示：" + w))
     if errs:
         raise SystemExit("轴有问题，先改：\n" + "\n".join(errs))
     first = ax.groups()[0][0] + ax.offset + settings.frame_offset if ax.steps else 0
@@ -675,9 +701,13 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         cleanup.append(g.stop)
         grab = g.grab
         info["capture"] = g.mode
-        log(f"整幅截图用 {g.mode}")
+        log(Detail(f"整幅截图用 {g.mode}"))
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
-        shots = work_dir("shots")
+        # 每次实战的截图放自己的文件夹（和日志同名）；收尾时 shots/ 里只留最近 SHOT_RUNS_KEPT 次的（用户 2026-12-16）
+        shots = work_dir("shots") / report_path.stem if report_path is not None else work_dir("shots")
+        if report_path is not None:
+            from arkautoplay.feedback import prune_shots
+            cleanup.append(lambda: prune_shots(shots.parent))  # 收尾时做：这时 ex.run 已经结束，停下截图写完了
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
@@ -701,7 +731,7 @@ def settings_from(a):
     from arkautoplay.executor import Settings
     s = Settings(ui_percent=a.ui, lead=a.lead, frame_offset=a.offset, max_late=a.max_late,
                  start_group=max(0, (a.from_group or 1) - 1), select_mode=a.select, step_mode=a.step_mode,
-                 stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server(), menu_check=a.menu_check)
+                 stop_key=a.stop_key or saved_stop_key(), server=chosen_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
     if getattr(a, "slow_drag", False):
@@ -781,7 +811,7 @@ def cmd_step_test(a):
     from arkautoplay.executor import Executor, Settings
     hwnd = _find_window()
     stop = threading.Event()
-    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=a.server or saved_server())
+    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     print(f"步进按法 {s.step_mode}，间隔下限 {s.min_gap_ms:g} 毫秒")
@@ -879,7 +909,7 @@ def cmd_select_test(a):
         return 2
     stop = threading.Event()
     s = Settings(select_mode=a.select, ui_percent=a.ui, stop_key=a.stop_key or saved_stop_key(),
-                 server=a.server or saved_server())
+                 server=chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     ck = make_clock(a.clock, hwnd, None)
@@ -1071,7 +1101,6 @@ def main(argv=None):
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys",
                    help="步进按法：two_keys = ESC 取消暂停、暂停键再暂停（默认）；same_key = 暂停键按两下")
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
@@ -1081,7 +1110,6 @@ def main(argv=None):
     p.add_argument("--ui", type=float, default=90)
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     p = sub.add_parser("step-test", help="量一次步进走几帧（只按暂停键和 ESC，要加 --live）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys")
@@ -1090,7 +1118,6 @@ def main(argv=None):
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
-    p.add_argument("--server", choices=("auto", "cn", "tc", "jp", "kr", "en"), help=SERVER_HELP)
     a = ap.parse_args(argv)
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,

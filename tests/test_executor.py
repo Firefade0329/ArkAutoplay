@@ -1,6 +1,7 @@
 """执行器离线演练：模拟时钟 + 只记录的输入，检查暂停步进、同帧顺序、近距离不取消暂停、中途开始、急停、找不到卡。"""
 import dataclasses
 import json
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import threading
@@ -65,7 +66,9 @@ class DryRun(unittest.TestCase):
         self.assertEqual(inp.records.count(("key", "e")), 1)
         self.assertEqual(inp.records.count(("key", "q")), 1)
         pauses = [e for e in ck.events]
-        self.assertTrue(pauses[-1][0] == "resume")                   # 最后按空格继续
+        self.assertEqual(pauses[-1][0], "pause")                     # 最后一组做完不按继续：游戏留在暂停再报完成（用户 2026-12-16）
+        self.assertTrue(ck.latest().paused)
+        self.assertEqual(ck.latest().frame, 120)
 
     def test_overshoot_logged_when_late(self):
         rep, _, _, logs = run("卡栏: 伊内丝\n10 部署 伊内丝 D5 右\n", start_frame=0, lead=0, speed=30.0)
@@ -306,6 +309,375 @@ class NearGroups(unittest.TestCase):
         rep, _, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n80 技能 D5\n", lead=2, max_late=-1)
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertIn("paused_at", rep["groups"][1])
+
+
+class PlayerPause(unittest.TestCase):
+    """轴里的“暂停”（用户 2026-12-16）：到点停在那一帧，程序不按继续，等玩家自己继续了才接着打。"""
+
+    def player(self, ck, at, hold_s, seen):
+        """假玩家：看到游戏停在第 at 帧以后，确认它一直停着 hold_s 秒（程序没自己继续），再自己按继续。"""
+        t_end = time.time() + 20
+        while time.time() < t_end:
+            r = ck.latest()
+            if r.paused and r.frame == at:
+                break
+            time.sleep(0.003)
+        t0 = time.time()
+        while time.time() - t0 < hold_s:
+            r = ck.latest()
+            if not (r.paused and r.frame == at):
+                seen.append(r)
+                return
+            time.sleep(0.01)
+        ck.toggle_pause()
+
+    def test_waits_for_the_player_then_goes_on(self):
+        ck, seen = FakeClock(speed=6.0), []
+        threading.Thread(target=self.player, args=(ck, 60, 0.6, seen), daemon=True).start()
+        rep, _, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停  # 看一眼血量\n120 技能 D5\n", clock=ck)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(seen, [], "玩家继续之前游戏就不在第 60 帧停着了")
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 60, 120])
+        g = rep["groups"][1]
+        self.assertEqual(g["steps"][0]["result"], "停在这一帧，等玩家继续")
+        self.assertGreaterEqual(g["player_pause"]["waited_s"], 0.5)
+        i = logs.index("  [3] 60 - 暂停")
+        self.assertEqual(logs[i + 1], "    备注：看一眼血量")
+        self.assertIn("已暂停在第 60 帧", logs[i + 2])
+
+    def test_dry_run_plays_the_player(self):
+        """离线演练没有玩家：停一会儿以后装作玩家继续，接着打完。"""
+        rep, _, _, logs = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n120 技能 D5\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertGreaterEqual(rep["groups"][1]["player_pause"]["waited_s"], 1.4)
+        self.assertEqual(sum("装作玩家" in s for s in logs), 1)
+
+    def test_status_says_when_the_pause_is_the_players(self):
+        """面板顶上的〔主动暂停〕靠状态里的 player_pause：轴里的暂停、玩家半路自己暂停都是 True；
+        程序自己暂停着步进、做事的时候不是。"""
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n200 技能 D5\n")
+        ck, seen = FakeClock(speed=6.0), []
+
+        def player_pauses_midway():                   # 玩家继续以后跑到第 100 帧，自己暂停 1 秒再继续
+            t_end = time.time() + 30
+            while time.time() < t_end:
+                r = ck.latest()
+                if not r.paused and r.frame >= 100:
+                    ck.toggle_pause()
+                    time.sleep(1.0)
+                    ck.toggle_pause()
+                    return
+                time.sleep(0.002)
+        threading.Thread(target=player_pauses_midway, daemon=True).start()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(), lambda _s: None,
+                      lambda d: seen.append(d), stop_event=threading.Event(), size=(1920, 1080))
+        rep = ex.run()
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        mine = [d for d in seen if d.get("player_pause")]
+        self.assertTrue(any(d["state"] == "暂停中" for d in mine))                      # 轴里的暂停
+        self.assertTrue(any(d["state"] == "等待" and 100 <= d["frame"] < 200 for d in mine))  # 玩家半路自己暂停
+        self.assertFalse(any(d["state"] == "执行" for d in mine))                       # 程序自己停着做事的时候不标
+
+    def test_how_long_the_player_paused_goes_to_the_file_only(self):
+        """玩家自己暂停着、程序在等：每 10 秒那句“时钟停在第 N 帧已经 X 秒”只写日志文件（Detail），视窗不刷；
+        时钟没说暂停、帧却不动（读数卡住）的那句照旧给人看。"""
+        from arkautoplay import executor as E
+        from arkautoplay.logtext import Detail
+        for paused, hidden in ((True, True), (False, False)):
+            ax = make_axis("卡栏: 伊内丝\n400 部署 伊内丝 D5 右\n")
+            logs, now = [], [0.0]
+            ex = Executor(ax, load_stage(ax.level_id), FakeClock(), None, None, Settings(**FAST), Names.default(), logs.append,
+                          stop_event=threading.Event(), size=(1920, 1080))
+            reads = iter([Reading(50, paused, True, "orange_seal", 0.0)] * 40 + [Reading(400, False, True, "orange_seal", 0.0)])
+            ex._read = lambda: next(reads)
+            fake_time = SimpleNamespace(perf_counter=lambda: now.__setitem__(0, now[0] + 1.0) or now[0], sleep=lambda _s: None)
+            with mock.patch.object(E, "time", fake_time):
+                self.assertEqual(ex._wait_until(400), 400)
+            said = [s for s in logs if "时钟停在第 50 帧" in s]
+            self.assertGreaterEqual(len(said), 2)
+            self.assertTrue(all(isinstance(s, Detail) == hidden for s in said), (paused, said))
+
+    def test_traditional_spelling_and_last_group_does_not_wait(self):
+        rep, _, ck, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暫停\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertNotIn("player_pause", rep["groups"][1])
+        self.assertTrue(ck.latest().paused)                                            # 最后一组：游戏留在暂停
+
+    def test_stop_key_works_while_waiting(self):
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n60 暂停\n120 技能 D5\n")
+        ck, stop = FakeClock(speed=6.0), threading.Event()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**FAST), Names.default(), lambda _s: None,
+                      stop_event=stop, size=(1920, 1080))
+
+        def press_stop_while_waiting():
+            t_end = time.time() + 20
+            while ex.state != "暂停中" and time.time() < t_end:
+                time.sleep(0.005)
+            time.sleep(0.3)
+            stop.set()
+        threading.Thread(target=press_stop_while_waiting, daemon=True).start()
+        rep = ex.run()
+        self.assertIn("急停", rep["result"])
+        self.assertEqual(len(rep["groups"]), 2)
+        self.assertEqual(ck.latest().frame, 60)                                        # 等的时候没发输入：游戏还停在那一帧
+
+
+class LastPause(unittest.TestCase):
+    """意外停下（急停、出错、Ctrl+C）以后最后试一次暂停（用户 2026-12-16）：只看停下那一刻截图右上角的暂停键。"""
+
+    def stop_while_waiting(self, states, blocked=None, grab=True, boom=None):
+        """在等第 1 组时停下（还没按过任何键）。states：依次给出的暂停键读法；boom：等的时候抛这个错，代替急停。"""
+        from arkautoplay import executor as E
+        ax = make_axis("卡栏: 伊内丝\n300 部署 伊内丝 D5 右\n")
+        ck, stop, logs = FakeClock(speed=6.0), threading.Event(), []
+        inp = NullInput(ck)
+        if blocked is not None:
+            inp.blocked = lambda force=False: blocked
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        shoot = lambda: inp.records.append(("shot",)) or img  # noqa: E731   # 截图也记进输入记录，看先后
+        ex = Executor(ax, load_stage(ax.level_id), ck, inp, shoot if grab else None, Settings(**FAST), Names.default(),
+                      logs.append, stop_event=stop, size=(1920, 1080))
+        seq = iter(states)
+        reads = []
+
+        def pause_state(_img, _hud):
+            reads.append(1)
+            return next(seq), 600.0
+        if boom is not None:
+            orig = ex._read
+
+            def read():
+                if ck.latest().frame > 60:
+                    raise boom
+                return orig()
+            ex._read = read
+        else:
+            threading.Timer(0.3, stop.set).start()
+        with mock.patch.object(E.V, "pause_state", pause_state):
+            if boom is not None:
+                with self.assertRaises(type(boom)):
+                    ex.run()
+                rep = None
+            else:
+                rep = ex.run()
+        presses = inp.records.count(("key", ex.s.pause_key))
+        self.inp = inp
+        return rep, presses, logs, ex, len(reads)
+
+    def test_running_at_the_stop_gets_one_press_and_no_check(self):
+        """先截图再按；按完不再截图核对、不按第二次（意外停下可能就是暂停键坏了，用户 2026-12-16）。"""
+        rep, presses, logs, ex, n = self.stop_while_waiting(["running"])
+        self.assertIn("急停", rep["result"])
+        self.assertEqual((presses, n), (1, 1))
+        self.assertTrue(any("按了一次" in s for s in logs), logs)
+        self.assertTrue(ex.info["stop_pause_pressed"])
+        rec = self.inp.records
+        self.assertEqual(rec[-2:], [("shot",), ("key", ex.s.pause_key)])               # 先截图再按，按完不再截图
+
+    def test_paused_or_unknown_is_not_pressed(self):
+        for st in ("paused", "unknown"):
+            _, presses, logs, _, _ = self.stop_while_waiting([st])
+            self.assertEqual(presses, 0, st)
+        self.assertTrue(any("认不出来" in s for s in logs))
+
+    def test_no_screenshot_no_press(self):
+        _, presses, _, _, n = self.stop_while_waiting([], grab=False)
+        self.assertEqual((presses, n), (0, 0))
+
+    def test_game_not_in_front_is_never_pressed(self):
+        from arkautoplay.inputs import NOT_FRONT
+        _, presses, logs, _, _ = self.stop_while_waiting(["running"], blocked=NOT_FRONT)
+        self.assertEqual(presses, 0)
+        self.assertTrue(any(NOT_FRONT in s and "请手动暂停" in s for s in logs), logs)
+
+    def test_ctrl_c_and_crashes_try_too_and_still_raise(self):
+        for boom in (KeyboardInterrupt(), ValueError("没料到的错")):
+            _, presses, _, ex, _ = self.stop_while_waiting(["running"], boom=boom)
+            self.assertEqual(presses, 1, boom)
+            self.assertEqual(ex.end, "crash")
+
+
+class DimClock(FakeClock):
+    """拿着卡 / 单位的子弹时间：游戏在跑，时钟却说“暂停”（印章条变暗），帧走得慢。dim 由 TakeInput 开关。"""
+    dim = False
+
+    def latest(self):
+        r = super().latest()
+        if self.dim and not self._paused:
+            return Reading(r.frame, True, r.in_battle, r.source, r.t, r.note)
+        return r
+
+
+class TakeInput(NullInput):
+    """点一下卡（原地 down+up）、点住单位（触摸点格子）就进子弹时间。出来（用户 2026-12-17 实测）：拿着卡要在原处再点
+    一下那张卡，点空白处没用；点住单位的点空白处（click）或按技能 / 撤退键。拖卡部署（down 和 up 不在一处）不算。"""
+    _held = None                                              # "card" / "unit" / None
+    _card = None
+    shifted = False                                           # 拿着期间卡栏变了：拿卡的位置换成了别的卡（点一下变成拿着它）
+    stuck = False                                             # 怎么点都放不下
+
+    def _slow(self, on):
+        self.fake.dim = on
+        self.fake.speed = 1.5 if on else 6.0                 # 子弹时间走得慢
+
+    def _release(self, x, y):
+        self._held = self._card = None
+        self._slow(False)
+        self.records.append(("released_at", round(x), round(y)))
+
+    def down(self, x, y, force=False):
+        super().down(x, y, force)
+        self._at = (round(x), round(y))
+
+    def up(self, x, y):
+        super().up(x, y)
+        at = (round(x), round(y))
+        if getattr(self, "_at", None) == at and not getattr(self, "_clicking", False):
+            if self._held == "card" and self._card == at:
+                if self.stuck:
+                    return
+                if self.shifted:                              # 这个位置现在是别的卡：换成拿着它，还在侧视
+                    self.shifted = False
+                    return
+                self._release(x, y)
+            else:
+                self._held, self._card = "card", at
+                self._slow(True)
+
+    def touch_tap(self, x, y, toggles_pause=False, force=False):
+        super().touch_tap(x, y, toggles_pause, force)
+        if not toggles_pause:
+            self._held = "unit"
+            self._slow(True)
+
+    def key(self, name, hold_ms=30, force=False):
+        super().key(name, hold_ms, force)
+        if name in ("e", "q"):
+            self._held = self._card = None
+            self._slow(False)
+
+    def click(self, x, y, hold_ms=40):
+        held, self._at = self._held, None
+        self._clicking = True                                # NullInput.click 走 down / up：别当成点卡
+        try:
+            super().click(x, y, hold_ms)
+        finally:
+            self._clicking = False
+        self._held = held
+        if held == "unit":
+            self._release(x, y)
+
+
+class Take(unittest.TestCase):
+    """拿取（用户 2026-12-16）：到点拿起卡 / 点住单位，继续进子弹时间；到下一组先暂停、放下（卡再点一下卡，单位点空白处），再做下一组。"""
+
+    def go(self, text, shifted=False, stuck=False, **kw):
+        ck = DimClock(speed=6.0)
+
+        class Inp(TakeInput):
+            pass
+        Inp.shifted, Inp.stuck = shifted, stuck
+        with mock.patch.object(Executor, "_side_view", lambda ex: bool(ex.clock.dim)):   # 倍速键不显示 = 侧视
+            return run(text, clock=ck, inp_cls=Inp, **kw)
+
+    def release_point(self, ex_settings=None):
+        from arkautoplay.executor import take_release_point
+        from arkautoplay.hud import Hud
+        x, y = take_release_point(Hud(1920, 1080, Settings(**FAST).ui_percent))
+        return ("released_at", round(x), round(y))
+
+    def test_card_is_taken_held_in_bullet_time_and_released_before_the_next_step(self):
+        rep, inp, ck, logs = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 160])
+        take = rep["groups"][0]["steps"][0]
+        self.assertEqual((take["take"], take["card_slot"]), ("card", 1))               # 伊内丝在右数第 2 张
+        rec = inp.records
+        i = rec.index(("released_at", *take["card_at"]))                               # 再点一下同一张卡放下（用户 2026-12-17）
+        self.assertGreater(i, rec.index(("down", *take["card_at"])))                    # 先拿卡
+        self.assertLess(i, max(k for k, r in enumerate(rec) if r[0] == "down"))        # 放下以后才拖卡部署
+        self.assertTrue(any("[2] 40 - 拿取 伊内丝" in s for s in logs))
+        self.assertFalse(ck.dim)
+        g = rep["groups"][1]                                                            # 拿着在侧视里步进到帧，到了才放下
+        self.assertTrue(g.get("stepped_while_holding"))
+        self.assertGreater(g["steps_taken"], 0)
+        steps_at = [k for k, r in enumerate(rec) if r[0] == "key_down" and k > rec.index(("down", *take["card_at"]))]
+        self.assertTrue(steps_at and max(steps_at) < i, (steps_at[-3:], i))           # 步进的键都在放下之前
+        enter = [k for k, t in enumerate(logs) if "进入子弹时间" in t]                   # 只有拿取才进子弹时间，下一步做完才说解除
+        leave = [k for k, t in enumerate(logs) if "解除子弹时间" in t]
+        deploy = [k for k, t in enumerate(logs) if "160 - 部署 伊内丝" in t]
+        self.assertEqual((len(enter), len(leave)), (1, 1), logs)
+        self.assertTrue(deploy and enter[0] < deploy[0] < leave[0], logs)
+
+    def test_card_bar_changed_while_holding_taps_twice(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", shifted=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        at = tuple(rep["groups"][0]["steps"][0]["card_at"])
+        self.assertEqual(inp.records.count(("up", *at)), 3)                             # 拿一下、点一下换卡、再点一下放下
+        self.assertIn(("released_at", *at), inp.records)
+        self.assertFalse(ck.dim)
+
+    def test_still_held_after_release_stops_paused(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝 可露希尔\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", stuck=True)
+        self.assertIn("没放下", rep["result"])
+        self.assertTrue(rep["result"].startswith("出错停下"), rep["result"])
+        at = tuple(rep["groups"][0]["steps"][0]["card_at"])
+        self.assertEqual(inp.records.count(("up", *at)), 3)                             # 点两下就不再点
+        self.assertNotIn("steps", [k for k, v in rep["groups"][1].items() if v])         # 下一组没做
+        self.assertTrue(ck._paused)
+
+    def test_take_not_seen_is_only_a_warning(self):
+        with mock.patch.object(Executor, "_side_view", lambda ex: False):
+            rep, inp, ck, logs = run("卡栏: 伊内丝\n40 拿取 伊内丝\n160 部署 伊内丝 D5 右\n", clock=DimClock(speed=6.0), inp_cls=TakeInput)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("可能没拿起来" in t for t in logs), logs)
+
+    def test_speed_button_tells_side_view(self):
+        from arkautoplay import vision as V
+        from arkautoplay.hud import Hud
+        for ui in (90, 100):
+            hud = Hud(1920, 1080, ui)
+            img = np.zeros((1080, 1920, 3), np.uint8)
+            self.assertEqual(V.speed_shown(img, hud), (False, 0))                      # 侧视：倍速键不显示
+            cx, cy = (round(v) for v in hud.speed_button)
+            img[cy - 15:cy + 15, cx - 25:cx + 25] = 255                                 # 1X 图标（真机截图约 770 亮像素）
+            self.assertTrue(V.speed_shown(img, hud)[0])
+
+    def test_last_step_take_stays_held_and_paused(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 卡位1\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(ck.latest().paused and ck._paused)
+        self.assertTrue(ck.dim)                                                         # 还拿着
+        self.assertFalse([r for r in inp.records if r[0] == "released_at"])
+        self.assertFalse(any("解除子弹时间" in t for t in _), _)
+
+    def test_next_step_near_releases_without_resuming(self):
+        rep, inp, ck, _ = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n44 部署 伊内丝 D5 右\n", lead=2)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn(("released_at", *rep["groups"][0]["steps"][0]["card_at"]), inp.records)
+        self.assertEqual(rep["groups"][1]["at"], 44)
+        self.assertNotIn("paused_at", rep["groups"][1])                                 # 没继续再暂停
+
+    def test_take_then_pause_waits_for_the_player_after_releasing(self):
+        rep, inp, ck, logs = self.go("卡栏: 伊内丝\n40 拿取 伊内丝\n160 暂停\n220 部署 伊内丝 D5 右\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertIn(("released_at", *rep["groups"][0]["steps"][0]["card_at"]), inp.records)
+        self.assertIn("player_pause", rep["groups"][1])
+        self.assertEqual([g["at"] for g in rep["groups"]], [40, 160, 220])
+
+    def test_unit_on_a_tile(self):
+        rep, inp, _, _ = self.go("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n100 拿取 D5\n200 撤退 D5\n")
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertEqual(rep["groups"][1]["steps"][0]["take"], "tile")
+        self.assertIn(self.release_point(), inp.records)                               # 场上单位：点空白处
+        self.assertEqual(inp.records.count(("key", "q")), 1)
+
+    def test_check_wants_take_last_in_its_frame(self):
+        ax = make_axis("卡栏: 伊内丝\n40 拿取 伊内丝\n同帧 部署 伊内丝 D5 右\n")
+        errs, _ = check_axis(ax, load_stage(ax.level_id), Names.default())
+        self.assertTrue(any("拿取要是这一帧的最后一步" in e for e in errs), errs)
+        ax = make_axis("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n同帧 拿取 D5\n")
+        self.assertEqual(check_axis(ax, load_stage(ax.level_id), Names.default())[0], [])
 
 
 class DroppedKeys(NullInput):
@@ -678,7 +1050,8 @@ class AuditRuntime(unittest.TestCase):
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertEqual(rep["groups"][0]["at"], 40)
         self.assertEqual(ck.events[0], ("resume", 25))           # 第一下空格是步进，不是“暂停”把游戏放开
-        self.assertEqual(ck.events[-1][0], "resume")
+        self.assertEqual(ck.events[-1][0], "pause")                # 轴做完游戏留在暂停（用户 2026-12-16）
+        self.assertTrue(ck.latest().paused)
 
     def test_dropped_keys_stop(self):
         rep, _, _, _ = run("卡栏: 伊内丝\n40 部署 伊内丝 D5 右\n", inp_cls=DroppedKeys)

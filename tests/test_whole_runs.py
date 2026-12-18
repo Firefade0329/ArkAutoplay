@@ -1,4 +1,5 @@
 """整局模拟（sim_game.py）：真的执行器按各台电脑真机量出来的延迟把轴从头打到尾。2026-12-13 用它查出 a1998a5 的三处毛病，留着当回归。"""
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import unittest

@@ -1,4 +1,5 @@
 """报轴（caller.py）和认“新的一局”（rounds.py）。时序照真机时钟记录（2026-12-09、12-12）里的重开、失败、开关暂停菜单写。"""
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import threading

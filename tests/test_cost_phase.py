@@ -1,5 +1,6 @@
 """只测备用读数。把真机日志的白条长度和纯拓印条能独立读到的帧对应起来。"""
 import unittest
+from unittest import mock
 
 from arkautoplay import clock as C
 from ark_costruler.types import Frame, Rect
@@ -12,6 +13,13 @@ def sample(n, width):
 
 
 class CostPhase(unittest.TestCase):
+    def test_explicit_fpd_reaches_the_engines_fallback_only(self):
+        with mock.patch("ark_costruler.capture.registry.create_backend"):
+            _profile, _backend, engine = C.SealClock(profile="pc_1080p", frames_per_dp=120)._build()
+        bar = engine.clock.costbar
+        bar.cost_bar_roi = Rect(x=1740, y=811, width=180, height=6)
+        self.assertEqual(bar.read(sample(37, 180)).estimated_subframe, 28)
+
     def test_visible_bar_has_faint_leading_edge(self):
         for width, y, pairs in [(180, 811, [(37, 28), (41, 31), (48, 35)]),
                                 (162, 838, [(1, 5), (81, 62), (85, 65)])]:

@@ -1,5 +1,6 @@
 """轴文件：时间写法（第 10 秒 31 帧）、格子写法（D5）、文本 / CSV / 引擎 JSON 三种输入、转回文本。"""
 import json
+import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import unittest
@@ -233,6 +234,88 @@ class Files(unittest.TestCase):
         key = lambda a: [(s.frame, s.op, s.col, s.row, s.card, s.direction) for s in a.steps]  # noqa: E731
         self.assertEqual(key(back), key(ax))
         self.assertEqual(back.tokens, ax.tokens)
+
+    def test_pause_action(self):
+        """暂停（简体 / 繁体）只写时间；文本、表格都认，报轴提示“暂停”，检查不拿它查格子和卡栏。"""
+        from arkautoplay.caller import call_lines
+        from arkautoplay.cli import check_axis, load_stage
+        p = self.d / "p.txt"
+        p.write_text("卡栏: 伊内丝\n6 部署 伊内丝 4,3 右\n10秒0帧 暂停  # 看一眼\n同帧 暫停\n+30 技能 4,3\n", encoding="utf-8")
+        ax = AX.load(p, self.names)
+        s = ax.steps
+        self.assertEqual([x.op for x in s], ["deploy", "pause", "pause", "skill"])
+        self.assertEqual((s[1].frame, s[1].col, s[1].note), (300, None, "看一眼"))
+        self.assertEqual(s[1].log_line(self.names), "[3] 10秒0帧 - 暂停")
+        self.assertEqual(s[2].text(), "暂停")
+        self.assertEqual(check_axis(ax, load_stage(ax.level_id), self.names)[0], [])
+        self.assertEqual(call_lines(ax, self.names)[1], (300, ["暂停", "暂停"]))
+        back = self.d / "back.txt"                                                    # 转回文本再读，一样
+        back.write_text(AX.dump_text(ax, self.names), encoding="utf-8")
+        self.assertEqual([(x.frame, x.op) for x in AX.load(back, self.names).steps], [(x.frame, x.op) for x in s])
+        for bad in ("10 暂停 D5\n", "10 暂停 卡位2\n"):
+            p.write_text("卡栏: 伊内丝\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError):
+                AX.load(p, self.names)
+        c = self.d / "p.csv"
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,备注\n6,部署,伊内丝,D5,右,\n300,暂停,,,,看一眼\n", encoding="utf-8")
+        st = AX.load(c, self.names).steps[1]
+        self.assertEqual((st.op, st.frame, st.note, st.log_line()), ("pause", 300, "看一眼", "[4] 300 - 暂停"))
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向\n300,暂停,,D5,\n", encoding="utf-8")
+        with self.assertRaises(AX.AxisError):
+            AX.load(c, self.names)
+
+    def test_take_action(self):
+        """拿取 / 抓取：格子、卡位N、干员名三选一；多写、少写、写朝向都报错。文本、表格都认，转回文本一样。"""
+        from arkautoplay.caller import call_lines
+        p = self.d / "t.txt"
+        p.write_text("卡栏: 伊内丝 可露希尔\n6 部署 伊内丝 D5 右\n10 拿取 D5  # 看血\n20 抓取 卡位2\n30 拿取 可露\n",
+                     encoding="utf-8")
+        ax = AX.load(p, self.names)
+        s = ax.steps
+        self.assertEqual([x.op for x in s], ["deploy", "take", "take", "take"])
+        self.assertEqual([x.take_kind() for x in s[1:]], ["tile", "slot", "card"])
+        self.assertEqual((s[1].col, s[1].row, s[1].note), (s[0].col, s[0].row, "看血"))
+        self.assertEqual((s[2].slot, s[2].card, s[3].card), (1, None, self.names.resolve("可露希尔")))
+        self.assertEqual([x.log_line(self.names) for x in s[1:]],
+                         ["[3] 10 - 拿取 D5", "[4] 20 - 拿取 卡位2", "[5] 30 - 拿取 可露"])
+        self.assertEqual(s[3].text(self.names), "拿取 可露希尔")
+        self.assertEqual([t for _, t in call_lines(ax, self.names)[1:]], [["拿取 D5"], ["拿取 右数第2张"], ["拿取 可露希尔"]])
+        back = self.d / "tb.txt"
+        back.write_text(AX.dump_text(ax, self.names), encoding="utf-8")
+        key = lambda a: [(x.frame, x.op, x.col, x.row, x.slot, x.card) for x in a.steps]  # noqa: E731
+        self.assertEqual(key(AX.load(back, self.names)), key(ax))
+        for bad in ("10 拿取\n", "10 拿取 伊内丝 卡位2\n", "10 拿取 D5 卡位1\n", "10 拿取 D5 右\n", "10 拿取 伊内丝 可露\n"):
+            p.write_text("卡栏: 伊内丝\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError, msg=bad):
+                AX.load(p, self.names)
+        c = self.d / "t.csv"
+        c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,卡位\n10,拿取,,D5,,\n20,抓取,,,,2\n30,拿取,伊内丝,,,\n", encoding="utf-8")
+        self.assertEqual([x.take_kind() for x in AX.load(c, self.names).steps], ["tile", "slot", "card"])
+        for bad in ("10,拿取,伊内丝,D5,,\n", "10,拿取,,,,\n", "10,拿取,,D5,右,\n"):
+            c.write_text("卡栏,伊内丝\n时间,动作,干员,位置,朝向,卡位\n" + bad, encoding="utf-8")
+            with self.assertRaises(AX.AxisError, msg=bad):
+                AX.load(c, self.names)
+
+    def test_log_line(self):
+        """执行时的日志行：[行号] 时间原文 - 动作 对象 格子原文 - 朝向（没有的部分不写）。"""
+        p = self.d / "l.txt"
+        p.write_text("卡栏: 伊内丝 可露希尔\n召唤: 指挥中心=可露希尔:1\n别名: 小伊=伊内丝\n\n6 部署 小伊 4,3 右\n9秒20帧 技能 4,3\n"
+                     "00:14:19 部署 可露希尔 D4 上\n同帧 部署 指挥中心 G3\n+15 撤退 G3\n+1 技能 伊内丝 4,3\n", encoding="utf-8")
+        s = AX.load(p, self.names).steps
+        self.assertEqual(s[0].card, "char_4087_ines")
+        self.assertEqual(s[0].log_line(self.names), "[5] 6 - 部署 小伊 4,3 - 右")      # 对象照轴里写的（别名不换成全名）
+        self.assertEqual(s[1].log_line(self.names), "[6] 9秒20帧 - 技能 4,3")          # 轴里没写对象：不写
+        self.assertEqual(s[2].log_line(self.names), "[7] 00:14:19 - 部署 可露希尔 D4 - 上")
+        self.assertEqual(s[3].log_line(self.names), "[8] 同帧 - 部署 指挥中心 G3")
+        self.assertEqual(s[4].log_line(self.names), "[9] +15 - 撤退 G3")
+        self.assertEqual(s[5].log_line(self.names), "[10] +1 - 技能 伊内丝 4,3")
+        c = self.d / "l.csv"                                                          # 表格：分秒帧三列拼回原文
+        c.write_text("卡栏,伊内丝\n分,秒,帧,动作,干员,位置,朝向\n0,14,18,部署,伊内丝,D5,右\n", encoding="utf-8")
+        self.assertEqual(AX.load(c, self.names).steps[0].log_line(self.names), "[3] 0分14秒18帧 - 部署 伊内丝 D5 - 右")
+        st = AX.Step(439, "retreat", 2, 6, line=5)                                    # 引擎 JSON：没有原文，用秒表写法和 (列,行)
+        self.assertEqual(st.log_line(), f"[5] {AX.fmt_time(439)} - 撤退 (2,6)")
+        st = AX.Step(6, "deploy", 4, 3, "char_4087_ines", "right", line=1)           # 对象用卡名
+        self.assertEqual(st.log_line(self.names), f"[1] {AX.fmt_time(6)} - 部署 伊内丝 (4,3) - 右")
 
 
 class CardSlot(unittest.TestCase):

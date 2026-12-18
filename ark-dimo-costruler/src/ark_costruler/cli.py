@@ -86,7 +86,7 @@ def _emulator_backend_kwargs(backend_name: str, args: argparse.Namespace) -> dic
             kwargs["serial"] = args.serial
         if getattr(args, "instance_index", None) is not None:
             kwargs["instance_index"] = int(args.instance_index)
-    elif key == "adb":
+    elif key in ("adb", "adb_roi"):
         if getattr(args, "adb_path", None):
             kwargs["adb_path"] = args.adb_path
         if getattr(args, "serial", None):
@@ -94,7 +94,37 @@ def _emulator_backend_kwargs(backend_name: str, args: argparse.Namespace) -> dic
     elif key == "ldplayer":
         if getattr(args, "instance_index", None) is not None:
             kwargs["instance_index"] = int(args.instance_index)
+    elif key == "sck":
+        if getattr(args, "window_id", None) is not None:
+            kwargs["window_id"] = int(args.window_id)
+        if getattr(args, "crop_top", None) is not None:
+            kwargs["crop_top_px"] = int(args.crop_top)
     return kwargs
+
+
+def _cmd_server(args: argparse.Namespace) -> int:
+    from ark_costruler.server import SERVERS, load_server, save_server, server_label, settings_path
+
+    if args.choice is not None:
+        target = save_server(None if args.choice == "none" else args.choice)
+        print(f"区服已记录：{server_label(load_server(target))}（{target}）")
+        return 0
+    current = load_server()
+    print(f"当前区服：{current or 'null'}  {server_label(current)}")
+    print(f"记录文件：{settings_path()}")
+    print("可选：" + "  ".join(f"{sid}={label}" for sid, label in SERVERS) + "  none=清除")
+    return 0
+
+
+def _print_server_warning_once(engine: RulerEngine, state: dict[str, bool]) -> None:
+    if state.get("checked"):
+        return
+    from ark_costruler.server import server_status
+
+    status = server_status(engine.backend)
+    if status["serverWarning"]:
+        print(f"警告：{status['serverWarning']}（ark-costruler server <cn|tc|en|jp|kr> 可改）", file=sys.stderr)
+    state["checked"] = True
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -137,10 +167,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         with backend:
             count = 0
+            server_check: dict[str, bool] = {}
             while args.ticks <= 0 or count < args.ticks:
                 snap = engine.tick()
                 if snap is None:
                     break
+                _print_server_warning_once(engine, server_check)
                 r = snap.reading
                 if count % max(1, args.print_every) == 0:
                     print(
@@ -379,7 +411,12 @@ def _cmd_pc_hud(args: argparse.Namespace) -> int:
         backend = create_backend("dir_replay", directory=Path(args.replay_dir), hz=profile.capture.target_hz)
     else:
         backend_kwargs: dict[str, object] = {}
-        if args.hwnd is not None:
+        if args.backend.lower() == "sck":
+            if getattr(args, "window_id", None) is not None:
+                backend_kwargs["window_id"] = int(args.window_id)
+            if getattr(args, "crop_top", None) is not None:
+                backend_kwargs["crop_top_px"] = int(args.crop_top)
+        elif args.hwnd is not None:
             backend_kwargs["hwnd"] = int(args.hwnd)
         backend = create_backend(args.backend, profile=profile, **backend_kwargs)
     engine = RulerEngine(profile=profile, backend=backend)
@@ -397,7 +434,12 @@ def _cmd_pc_hud(args: argparse.Namespace) -> int:
                 return None
             new_profile = resolve_profile(target_name)
             sw_kwargs: dict[str, object] = {}
-            if args.hwnd is not None:
+            if args.backend.lower() == "sck":
+                if getattr(args, "window_id", None) is not None:
+                    sw_kwargs["window_id"] = int(args.window_id)
+                if getattr(args, "crop_top", None) is not None:
+                    sw_kwargs["crop_top_px"] = int(args.crop_top)
+            elif args.hwnd is not None:
                 sw_kwargs["hwnd"] = int(args.hwnd)
             new_backend = create_backend(args.backend, profile=new_profile, **sw_kwargs)
             return new_profile, new_backend
@@ -439,6 +481,8 @@ def _add_emulator_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--display-id", type=int, default=0, help="MuMu display ID (default: 0).")
     parser.add_argument("--serial", default=None, help="ADB/MAA device address (e.g. 127.0.0.1:16384).")
     parser.add_argument("--adb-path", default=None, help="Explicit adb executable path.")
+    parser.add_argument("--window-id", type=int, default=None, help="macOS ScreenCaptureKit CGWindowID (auto-matched if omitted).")
+    parser.add_argument("--crop-top", type=int, default=None, help="macOS SCK top titlebar crop in pixels (auto-detected if omitted).")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -451,13 +495,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check environment, profiles, and backend availability.")
     p_doc.set_defaults(func=_cmd_doctor)
 
+    p_srv = sub.add_parser("server", help="Show or record the game server (区服) shared with embedding programs.")
+    p_srv.add_argument("choice", nargs="?", choices=["cn", "tc", "en", "jp", "kr", "none"], default=None)
+    p_srv.set_defaults(func=_cmd_server)
+
     p_list = sub.add_parser("list-targets", help="Discover emulator instances and PC client windows.")
     p_list.add_argument("--platform", choices=["emulator", "pc", "replay"], default=None)
     p_list.set_defaults(func=_cmd_list_targets)
 
     p_run = sub.add_parser("run", help="Run the ruler in headless CLI mode or PySide6 overlay HUD.")
     p_run.add_argument("--profile", default="pc_1440p", help="Profile name or YAML path.")
-    p_run.add_argument("--backend", default="replay", help="Backend: auto|mumu|maa|ldplayer|adb|wgc|bitblt|replay|dir_replay")
+    p_run.add_argument("--backend", default="replay", help="Backend: auto|mumu|maa|ldplayer|adb|adb_roi|sck|wgc|bitblt|dxgi|replay|dir_replay")
     p_run.add_argument("--replay-dir", default=None, help="Image directory when --backend dir_replay.")
     p_run.add_argument("--ui", action="store_true", help="Launch always-on-top floating HUD overlay.")
     p_run.add_argument(
@@ -540,7 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument(
         "--backend",
         default="auto",
-        help="PC capture backend: auto|wgc|bitblt|dxgi|replay|dir_replay (auto uses per-HWND GPU ROI wgc, falls back to per-HWND bitblt).",
+        help="PC capture backend: auto|wgc|bitblt|dxgi|sck|replay|dir_replay (auto uses per-HWND GPU ROI wgc, falls back to per-HWND bitblt).",
     )
     p_pc.add_argument("--replay-dir", default=None, help="Image directory when --backend dir_replay.")
     p_pc.add_argument(
@@ -548,6 +596,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Explicit Arknights PC client HWND (auto-detected if omitted).",
+    )
+    p_pc.add_argument(
+        "--window-id",
+        type=int,
+        default=None,
+        help="macOS ScreenCaptureKit CGWindowID when --backend sck.",
+    )
+    p_pc.add_argument(
+        "--crop-top",
+        type=int,
+        default=None,
+        help="macOS SCK top titlebar crop in pixels when --backend sck.",
     )
     p_pc.add_argument(
         "--api-port",
@@ -574,6 +634,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")  # CJK labels on cp950 / cp936 consoles
+        except (AttributeError, ValueError):
+            pass
     return int(args.func(args))
 
 

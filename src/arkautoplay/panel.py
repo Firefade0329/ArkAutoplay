@@ -23,8 +23,10 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from arkautoplay import axis as AX
+from arkautoplay import gamesettings
 from arkautoplay.caller import left_text, time_text
 from arkautoplay.checkpoints import Checkpoints, DIMO, parse_groups
+from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
 from arkautoplay.rounds import FrameTrack
 
@@ -37,6 +39,7 @@ PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 # 时钟那一行后面的话：读印章条是正常的，不写；别的来源帧可能不准，说一声（来源的代号只记在日志里）
+ABORT_MARK = "〔意外终止〕 "               # 意外终止以后时钟行前面的标记（用户 2026-12-16）
 CLOCK_HINTS = {"costbar_fallback": "（按费用条估的）", "orange_frozen": "（印章条被挡住）"}
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
 
@@ -71,6 +74,7 @@ class Panel:
         self.clock = None
         self.ex = None
         self.worker = None
+        self.aborted = False                                  # 上一次实战 / 演练没打完就停了：时钟行标〔意外终止〕，到下一次开跑为止
         self.status = {}
         self.hotkey = None
         self.axis = None
@@ -109,8 +113,7 @@ class Panel:
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
         self.v_stop = tk.StringVar(value=self.stop_key.upper())
-        srv = cfg.get("server")
-        self.v_server = tk.StringVar(value=next((t for k, t in SERVER_CHOICES if k == srv), SERVER_CHOICES[0][1]))
+        self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server()))   # 费用尺记的那一份（不存 panel.json）
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
@@ -138,7 +141,9 @@ class Panel:
         ttk.Label(r, text="界面缩放").pack(side="left")
         ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="区服").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly").pack(side="left", padx=(2, 10))
+        cb = ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly")
+        cb.pack(side="left", padx=(2, 10))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_server())
         ttk.Label(r, text="偏移(帧)").pack(side="left")
         ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 10))
         ttk.Label(r, text="从第几组").pack(side="left")
@@ -268,7 +273,7 @@ class Panel:
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
-             "stop_key": self.stop_key, "server": self._server(), "menu_check": self._menu_mode(),
+             "stop_key": self.stop_key, "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -279,7 +284,27 @@ class Panel:
         return next((k for k, t in MENU_MODES if t == self.v_menu_check.get()), "warn")
 
     def _server(self):
-        return next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        """区服：每次都读费用尺记的那一份（费用尺悬浮窗里改了也跟着变），顺手把面板上显示的对齐。"""
+        sid = gamesettings.chosen_server()
+        if self.v_server.get() != self._server_label(sid):
+            self.v_server.set(self._server_label(sid))
+        return sid
+
+    @staticmethod
+    def _server_label(sid):
+        return next((t for k, t in SERVER_CHOICES if k == sid), SERVER_CHOICES[0][1])
+
+    def choose_server(self):
+        """面板上选了区服：记到费用尺那里（只记这一份，用户 2026-12-18）。"""
+        sid = next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
+        try:
+            gamesettings.choose_server(sid)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"区服没记下来（{type(e).__name__}: {e}）")
+            self._server()
+            return
+        self._revoke("改了区服")
+        self.log(f"区服：{self.v_server.get()}（和费用尺记的是同一份）")
 
     @staticmethod
     def _num(var, default):
@@ -289,7 +314,9 @@ class Panel:
             return default
 
     def log(self, s):
-        self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
+        s = shown(s)                                              # 排查用的（Detail）不进视窗，只写日志文件（runlog）
+        if s is not None:
+            self.q.put(("log", f"{time.strftime('%H:%M:%S')} {s}"))
 
     def _start_hotkey(self):
         """急停看门：只在“开始”以后管用（空闲时按了也不算、不刷日志）；急停键只在游戏或面板在前台时算数。
@@ -431,10 +458,14 @@ class Panel:
                 self.v_clock.set("时钟：读不到，截图没有更新")
             elif r.frame is not None:
                 st = "暂停" if r.paused else ("运行" if r.paused is False else "")
+                if self.worker is not None and self.status.get("player_pause"):   # 玩家自己暂停的、轴里的“暂停”（用户 2026-12-16）
+                    st = "〔主动暂停〕"
                 self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
             else:
                 self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")
             self._show_next(r.frame)
+        if self.aborted and self.worker is None and not self.v_clock.get().startswith(ABORT_MARK):
+            self.v_clock.set(ABORT_MARK + self.v_clock.get())   # 意外终止：顶上标出来，到下一次开跑为止（用户 2026-12-16）
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
 
@@ -631,14 +662,13 @@ class Panel:
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
             return None
-        errs, warns = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
-        self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
-        for w in warns[:20]:
-            self.log("提示：" + w)
-        if len(warns) > 20:
-            self.log(f"……还有 {len(warns) - 20} 条提示（命令行 check 能看全）")
+        errs, _ = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
+        # 提示（warns）不进视窗（用户 2026-12-16：一条轴能刷出二三十条，队友看不过来）；开跑时写进日志文件，命令行 check 能看全。
+        # 没过关只列原因，过关了报一句读到了什么。
         for e in errs:
             self.log("问题：" + e)
+        if not errs:
+            self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
         if not errs and ax.groups():
             if check_points and self.v_mode.get() == "live" and self.v_points.get().strip():
                 groups = ax.groups()
@@ -760,7 +790,7 @@ class Panel:
             except (OSError, ValueError):
                 pass
 
-        runlog(f"ArkAutoplay {build_label()}")                # 每次运行的日志开头都写是哪一版（命令行那边也写）
+        runlog(Detail(f"ArkAutoplay {build_label()}"))             # 每次运行的日志开头都写是哪一版（命令行那边也写）
         cleanup = None
         try:
             ex, cleanup = build_run(path, mode, s, runlog, self._on_status, self.stop_event,
@@ -810,6 +840,7 @@ class Panel:
                 winapi.bring_to_front(self.hwnd)
         self.b_start.state(["disabled"])
         self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
+        self.aborted = False
         self.worker.start()
         return ""
 
@@ -869,7 +900,8 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
-        if rep.get("result") != "完成" and self.mode != "watch" and not closing:
+        self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing   # 急停、出错、超帧……没打完的都算
+        if self.aborted:
             self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
         self.b_start.state(["!disabled"])
