@@ -1,7 +1,6 @@
 """执行器离线演练：模拟时钟 + 只记录的输入，检查暂停步进、同帧顺序、近距离不取消暂停、中途开始、急停、找不到卡。"""
 import dataclasses
 import json
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import threading

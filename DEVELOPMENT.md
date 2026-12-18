@@ -20,7 +20,7 @@
 |---|---|
 | `src/arkautoplay/` | 本产品的代码 |
 | `src/arkautoplay/data/` | 内置数据：`names.json`（卡名 ↔ id、部署位置）、`stages/`（关卡几何）、`examples/`（写法示例） |
-| `ark-dimo-costruler/` | 队友的印章费用尺完整源码（队友授权随意使用和修改）：费用尺仓库 1e33f29整份同步，只多了 `LICENSE-ArknightsCostBarRuler`。**费用尺只有一个版本**：不在这里改，费用尺的问题交给费用尺那边修，修好后整份同步。区服也记在费用尺那里（`ark_costruler.server`） |
+| `ark-dimo-costruler/` | 队友的印章费用尺完整源码（队友授权随意使用和修改）：费用尺仓库 1e33f29 整份同步，只多了 `LICENSE-ArknightsCostBarRuler`。**费用尺只有一个版本**：不在这里改，费用尺的问题交给费用尺那边修，修好后整份同步。区服也记在费用尺那里（`ark_costruler.server`） |
 | `tests/` | 单元测试（标准库 unittest）；`test_safety.py` 是历次审计和队友真机反馈的回归测试（真的 `PcInput` + 假 winapi） |
 | `audits/` | 外部审计的逐条裁定（不随包发）。审计原文和复现脚本留在本机的 `work/audit/`，不进 git |
 | `examples/` | 仓库里的真轴（不随包发） |
@@ -230,7 +230,7 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
   - 费用尺那边修好了：伤害数字被当成印章条、步进停住那一下少数（含 A06 回零）、二倍速被挡住时费用条少数、二倍速停住少读 2 帧、停着拖卡多数 1 帧。`tests/data/clock_scenes.json` 九段读数现在都是对的值（`tests/test_clock_guard.py` 的 `RealReadings`）；`reanchor_2x` 一开始就被挡住、费用尺还没学到费用条速率，仍有一次 +10，到不了停下的门槛。
   - `guarded_clock`（停着拖卡退 1 帧）拿掉：新版费用尺自己不多数了，再退会把真的步进退掉（`160438` 那份记录第 1237 个取样点，4303 被退成 4302）。`SealClock` 直接用费用尺的 `OrangeClock`。
   - `guarded_costbar`（费用条很短时整条闪没又原样回来不算走，2026-12-09）逻辑交给费用尺 1e33f29。`guarded_costbar` 现在只对显式 --fpd 实现备用读数校准，默认返回原生 CostBarFallback。
-  - 区服：面板“区服”读写费用尺的 `settings.json`（`%APPDATA%\ark-dimo-costruler\`），不再存 `panel.json`；命令行拿掉 `--server`，照这份跑。没选过按注册表自动挑，日志提醒去选；费用尺认得出窗口是另一个区服时日志提醒（现在只认日服）。测试用 `ARK_COSTRULER_SETTINGS` 换到临时目录，不碰本机设置。
+  - 面板与费用尺读写同一个区服记录。首次升级且共享文件不存在时沿用旧版面板选择。显式选择自动也会覆盖旧值。为兼容既有命令，保留单次 `--server` 覆盖。确认后启动、重开前和自动接局前再核对区服，避免沿用上一次的键位。没选过按注册表自动挑，日志提醒去选；费用尺认得出窗口是另一个区服时日志提醒（现在只认日服）。测试用 `ARK_COSTRULER_SETTINGS` 换到临时目录，不碰本机设置。
   - **没在真机上验证。**
 - **Dot 外部审计（2026-12-09，审到 9a0cf10）四条**，逐条裁定在 `audits/2026-12-09-dot.md`，都采纳：
   - 松开失败不再当成松开了：`PcInput.key_up` 发成了才从 `held` 里去掉；`_release` 每样最多试 3 次、隔 10 毫秒，成了才忘，返回没松开成的名字；`stuck()` 给出还记着的。执行器 `_release_inputs` 把没松开成的写进日志；`run()` 收尾的 `_final_release` 再试一次，还不行写进日志和明细 `info.stuck_inputs`。

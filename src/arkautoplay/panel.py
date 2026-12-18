@@ -113,7 +113,8 @@ class Panel:
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
         self.v_stop = tk.StringVar(value=self.stop_key.upper())
-        self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server()))   # 费用尺记的那一份（不存 panel.json）
+        self._legacy_server = cfg.get("server") if gamesettings.shared_server() is None else None
+        self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server(self._legacy_server)))
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
@@ -275,6 +276,10 @@ class Panel:
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
+        if gamesettings.shared_server() is not None:
+            self._legacy_server = None
+        if self._legacy_server in gamesettings.SERVER_IDS:
+            d["server"] = self._legacy_server
         try:
             self.cfg_path.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
         except OSError:
@@ -285,7 +290,7 @@ class Panel:
 
     def _server(self):
         """区服：每次都读费用尺记的那一份（费用尺悬浮窗里改了也跟着变），顺手把面板上显示的对齐。"""
-        sid = gamesettings.chosen_server()
+        sid = gamesettings.chosen_server(self._legacy_server)
         if self.v_server.get() != self._server_label(sid):
             self.v_server.set(self._server_label(sid))
         return sid
@@ -299,6 +304,7 @@ class Panel:
         sid = next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
         try:
             gamesettings.choose_server(sid)
+            self._legacy_server = None
         except Exception as e:  # noqa: BLE001
             self.log(f"区服没记下来（{type(e).__name__}: {e}）")
             self._server()
@@ -549,6 +555,8 @@ class Panel:
             return "停了"
         if self.hotkey is None or not self.hotkey.thread.is_alive():
             return "急停看门没在运行"
+        if g.settings.server != gamesettings.chosen_server(self._legacy_server):
+            return "费用尺的区服变了，请核对键位"
         if g.clock is not self.clock or g.hwnd != self.hwnd or winapi.window_pid(g.hwnd) != g.pid:
             return "游戏窗口变了"
         if winapi.foreground() != g.hwnd:
@@ -796,6 +804,8 @@ class Panel:
             ex, cleanup = build_run(path, mode, s, runlog, self._on_status, self.stop_event,
                                     clock=self.clock if mode != "dry" else None, hwnd=self.hwnd,
                                     report_path=report_path, axis=ax)
+            if mode == "live" and s.server != gamesettings.chosen_server(self._legacy_server):
+                raise SystemExit("确认后区服变了，请核对键位再开始")
             if keys is not None and self._keys_of(ex) != keys:
                 raise SystemExit("游戏里的键位和确认的时候不一样了")
             if mode == "live" and s.checkpoints:

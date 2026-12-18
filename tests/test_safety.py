@@ -2,7 +2,6 @@
 不发任何真输入：PcInput 里的 winapi 换成只记录的假对象，时钟用 FakeClock。假对象记下每个输入发出时的前台窗口，
 只有前台是游戏时，输入才会到达假游戏（切换暂停）。"""
 import json
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import threading

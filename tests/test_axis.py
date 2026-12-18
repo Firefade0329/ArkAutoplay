@@ -1,6 +1,5 @@
 """轴文件：时间写法（第 10 秒 31 帧）、格子写法（D5）、文本 / CSV / 引擎 JSON 三种输入、转回文本。"""
 import json
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import unittest
