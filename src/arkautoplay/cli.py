@@ -834,6 +834,18 @@ def _run_body(a, mode, log, logf, rp, stop):
     return 0 if rep.get("result") in ("完成", "停止报轴") else 1
 
 
+def cmd_agent(a):
+    """本机实验：代理。用户用管理员身份开着它，Claude 写指令文件、它照白名单执行（agent.py）。"""
+    if not a.live:
+        print("代理会照指令文件对游戏按键、拖卡，要加 --live 才会开。")
+        return 2
+    from arkautoplay import agent as AG
+    folder = work_dir("agent")
+    ag = AG.Agent(folder, folder / "axes", lambda argv: main(argv), logs=work_dir("logs"))
+    ag.serve()
+    return 0
+
+
 def cmd_restart(a):
     """本机实验：按暂停菜单中间的“重新开始”重开这一关（restart.py）。成功退出码 0，没重开成 1。"""
     if not a.live:
@@ -1212,6 +1224,8 @@ def main(argv=None):
     p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)
+    p = sub.add_parser("agent", help="本机实验：代理，照工作文件夹 agent/ 里的指令文件执行（要加 --live；用管理员身份开）")
+    p.add_argument("--live", action="store_true")
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")
@@ -1232,7 +1246,7 @@ def main(argv=None):
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
           "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test,
-          "restart": cmd_restart}[a.cmd]
+          "restart": cmd_restart, "agent": cmd_agent}[a.cmd]
     try:
         return fn(a)
     except AX.AxisError as e:

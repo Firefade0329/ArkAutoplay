@@ -530,3 +530,108 @@ class Restart(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentFiles(unittest.TestCase):
+    """代理：读 agent/ 里的指令文件，照白名单执行，经过写进 events.jsonl。"""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name) / "agent"
+        self.axes = self.dir / "axes"
+        self.logs = Path(d.name) / "logs"
+        self.logs.mkdir()
+        self.calls = []
+
+    def agent(self, runner=None):
+        from arkautoplay import agent as AG
+
+        def fake(argv):
+            self.calls.append(argv)
+            (self.logs / f"run-{len(self.calls)}.txt").write_text("x", encoding="utf-8")
+            print("12:00:00 结果：关键点：……接着打：--from 46 --resume")
+            return 3
+        return AG.Agent(self.dir, self.axes, runner or fake, logs=self.logs, log=lambda s: None, sleep=lambda s: None)
+
+    def put(self, cid, obj):
+        p = self.dir / f"cmd-{cid}.json"
+        p.write_text(obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        return p
+
+    def events(self):
+        return [json.loads(x) for x in (self.dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_run_command_becomes_whitelisted_argv(self):
+        ag = self.agent()
+        (self.axes / "七人.txt").write_text("x", encoding="utf-8")
+        self.put("0001", {"do": "run", "axis": "七人.txt", "from": 63, "resume": True, "exit_at_pause": True, "slow_drag": True})
+        ag.serve(once=True)
+        self.assertEqual(self.calls, [["run", str(self.axes / "七人.txt"), "--live", "--stop-file", "--from", "63",
+                                       "--resume", "--exit-at-pause", "--slow-drag"]])
+        ev = self.events()
+        self.assertEqual([e.get("event") for e in ev], ["agent_start", "accepted", "done", "agent_stop"])
+        done = ev[2]
+        self.assertEqual(done["exit"], 3)
+        self.assertIn("接着打：--from 46", done["result"])
+        self.assertTrue(done["log"].endswith("run-1.txt"))
+        self.assertIn("结果：", Path(done["out"]).read_text(encoding="utf-8"))
+        self.assertTrue((self.dir / "cmd-0001.done").exists())
+        self.assertFalse((self.dir / "cmd-0001.json").exists())
+
+    def test_restart_shot_clock(self):
+        ag = self.agent()
+        self.put("1", {"do": "restart"})
+        self.put("2", {"do": "shot"})
+        self.put("3", {"do": "clock", "seconds": 3})
+        ag.serve(once=True)
+        self.assertEqual(self.calls[0], ["restart", "--live", "--stop-file"])
+        self.assertEqual(self.calls[1], ["shot", "-o", str(self.dir / "shots" / "2.png")])
+        self.assertEqual(self.calls[2], ["clock", "--seconds", "3"])
+
+    def test_rejects_anything_else(self):
+        ag = self.agent()
+        (self.axes / "a.txt").write_text("x", encoding="utf-8")
+        outside = self.dir.parent / "外面.txt"
+        outside.write_text("x", encoding="utf-8")
+        bad = {"1": {"do": "run", "axis": "../外面.txt"}, "2": {"do": "run", "axis": str(outside)},
+               "3": {"do": "run", "axis": "a.txt", "offset": 5}, "4": {"do": "run", "axis": "a.txt", "from": "3; del"},
+               "5": {"do": "step-test"}, "6": {"do": "restart", "save_shots": True}, "7": "{坏的 JSON",
+               "8": {"do": "clock", "seconds": 999}, "9": {"do": "run", "axis": "没有.txt"},
+               "10": {"do": "run", "axis": "a.txt", "resume": "yes"}}
+        for k, v in bad.items():
+            self.put(k, v)
+        ag.serve(once=True)
+        self.assertEqual(self.calls, [])
+        ev = [e for e in self.events() if e.get("id")]
+        self.assertEqual(sorted(e["id"] for e in ev if e["event"] == "rejected"), sorted(bad))
+        self.assertEqual(len(list(self.dir.glob("*.rejected"))), len(bad))
+
+    def test_quit_file_and_bad_names(self):
+        ag = self.agent()
+        (self.dir / "cmd-a b.json").write_text('{"do":"shot"}', encoding="utf-8")   # 名字不合规：不理
+        (self.dir / "QUIT").write_text("", encoding="utf-8")
+        ag.serve(once=True)                                         # 开的时候旧的 QUIT 删掉，照常做一轮
+        self.assertEqual(self.calls, [])
+        n = {"sleep": 0}
+
+        def sleep(s):                                               # 空等一次以后有人建了 QUIT
+            n["sleep"] += 1
+            (self.dir / "QUIT").write_text("", encoding="utf-8")
+        ag.sleep = sleep
+        ag.serve()                                                  # 看到 QUIT 就关
+        self.assertEqual(n["sleep"], 1)
+        self.assertFalse((self.dir / "QUIT").exists())
+        self.assertEqual([e["event"] for e in self.events()][-1], "agent_stop")
+
+    def test_runner_crash_does_not_kill_agent(self):
+        def boom(argv):
+            raise RuntimeError("坏了")
+        ag = self.agent(boom)
+        self.put("1", {"do": "shot"})
+        ag.serve(once=True)
+        done = [e for e in self.events() if e.get("event") == "done"][0]
+        self.assertEqual(done["exit"], 1)
+
+    def test_argv_parses_in_cli(self):
+        self.assertEqual(cli.main(["agent"]), 2)                     # 不加 --live 不开
