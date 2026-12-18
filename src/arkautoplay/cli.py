@@ -639,6 +639,15 @@ def start_stop_watcher(stop, settings, hwnd, log, stop_file=None):
     return w
 
 
+def axis_key(path):
+    """本机实验：轴文件内容的雜凑（关键点存档只给同一份轴用）。"""
+    import hashlib
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except (OSError, TypeError):
+        return None
+
+
 def load_lags():
     """这台电脑上一局最后几次的暂停延迟（帧），没有或读不懂就是空的。存在工作文件夹里，换新版时跟着一起拷。"""
     try:
@@ -725,6 +734,8 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
                       info=info)
         ex.use_lags(load_lags())
         cleanup.append(lambda: save_lags(ex))
+        ex.resume_file = work_dir() / "checkpoint.json"       # 本机实验：关键点存档（--exit-at-pause / --stop-at 写，--resume 读）
+        ex.axis_key = axis_key(axis_path)
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
         _run_all(cleanup)
         raise

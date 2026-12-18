@@ -43,7 +43,7 @@ class Table:
         self.ax_path = path
         self.g = S.Game(self.vt, M, random.Random(seed))
 
-    def run(self, **kw):
+    def run(self, prep=None, resume_file=None, axis_key="k1", **kw):
         names = Names.default()
         ax = AX.load(self.ax_path, names)
         stage = load_stage(ax.level_id)
@@ -52,6 +52,9 @@ class Table:
         try:
             s = E.Settings(fast_drag=True, min_gap_ms=9.0, save_shots=False, **kw)
             ex = E.Executor(ax, stage, self.g, S.SimInput(self.g), None, s, names, logs.append, size=(1920, 1080))
+            ex.resume_file, ex.axis_key = resume_file, axis_key
+            if prep:
+                prep(ex)
             rep = ex.run()
         finally:
             E.time = I.time = S.REAL
@@ -160,6 +163,79 @@ class Checkpoints(unittest.TestCase):
                 E.time = I.time = S.REAL
         self.assertEqual(rep["end"], "user")
         self.assertNotIn("checkpoint", rep["info"])
+
+
+class CheckpointFile(unittest.TestCase):
+    """关键点存档：卡栏模板、侧视位姿、真的帧存下来，--resume 核对后读回（真机 2026-12-19 测试三：接手时重新学模板认错了卡）。"""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name)
+        self.path = self.dir / "长.txt"
+        self.path.write_text("卡栏: 伊内丝 望\n90 部署 伊内丝 D5 右\n2500 技能 D5\n2600 暂停\n2700 技能 D5\n3000 部署 望 E4 上\n",
+                             encoding="utf-8")
+        self.cp = self.dir / "checkpoint.json"
+        self.tpl = {"char_a": np.linspace(-1, 1, 256) / 9.0, "char_b": np.cos(np.arange(256)) / 11.0}
+
+    def first(self, t):
+        def prep(ex):                                               # 模拟里没有截图：当作开局学过模板、标定过侧视
+            ex.cards.templates = dict(self.tpl)
+            ex.cards.cw, ex.cards.cw_full, ex.cards.n_learned = 160.1, True, 2
+            ex.learned = True
+            g = E.CAM.side_pose_guesses(ex.stage, 1920, 1080)[0]       # 真的能用的位姿，yaw 微调一点好认
+            ex.side_pose, ex.side_accepted = E.CAM.Pose(g.x, g.y, g.z, g.yaw + 0.25, g.pitch, g.roll), True
+            self.pose = ex.side_pose
+        rep, _, logs = t.run(prep=prep, resume_file=self.cp, exit_at_pause=True)
+        self.assertEqual(rep["info"]["checkpoint"]["next_group"], 4, (rep["result"], logs[-4:]))
+        return rep
+
+    def wrap(self, t, laps):
+        real = t.g.latest
+        t.g.latest = lambda: (lambda r: r if r.frame is None else Reading(r.frame - 1200 * laps, r.paused, r.in_battle,
+                                                                          r.source, r.t, r.note))(real())
+
+    def test_saved_then_restored(self):
+        t = Table(self.path, seed=6)
+        self.first(t)
+        d = json.loads(self.cp.read_text(encoding="utf-8"))
+        self.assertEqual(d["next_group"], 3)
+        self.assertEqual(sorted(d["cards"]["templates"]), ["char_a", "char_b"])
+        self.wrap(t, 2)
+        rep, ex, logs = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertEqual(rep["result"], "完成", (rep["result"], logs[-6:]))
+        self.assertEqual(rep["info"]["clock_wrap_shift"], 2400)
+        self.assertTrue(ex.learned)
+        self.assertTrue(np.allclose(ex.cards.templates["char_a"], self.tpl["char_a"], atol=1e-5))
+        self.assertAlmostEqual(ex.cards.cw, 160.1)
+        self.assertTrue(ex.side_accepted)
+        self.assertAlmostEqual(ex.side_pose.yaw, self.pose.yaw)
+        self.assertTrue(any("读回关键点存档" in str(x) for x in logs))
+        self.assertLessEqual(max(g["at"] - g["target"] for g in rep["groups"]), 2)
+
+    def test_other_axis_is_not_used(self):
+        t = Table(self.path, seed=7)
+        self.first(t)
+        rep, ex, logs = t.run(resume_file=self.cp, axis_key="k2", start_group=3, resume_paused=True)
+        self.assertFalse(ex.side_accepted)
+        self.assertTrue(any("别的轴" in str(x) for x in logs))
+
+    def test_moved_game_is_not_used(self):
+        t = Table(self.path, seed=8)
+        self.first(t)
+        real = t.g.latest                                           # 读到的帧和停住的差 37 帧：不是整圈
+        t.g.latest = lambda: (lambda r: r if r.frame is None else Reading(r.frame + 37, r.paused, r.in_battle, r.source,
+                                                                          r.t, r.note))(real())
+        rep, ex, logs = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertFalse(ex.side_accepted)
+        self.assertTrue(any("游戏可能被动过" in str(x) for x in logs))
+
+    def test_no_file_warns(self):
+        t = Table(self.path, seed=9)
+        t.run(exit_at_pause=True)
+        rep, ex, logs = t.run(resume_file=self.cp, start_group=3, resume_paused=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertTrue(any("没有关键点存档" in str(x) for x in logs))
 
 
 class CommandLine(unittest.TestCase):

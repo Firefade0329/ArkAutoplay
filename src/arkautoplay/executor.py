@@ -315,6 +315,9 @@ class Executor:
         self._seal_first = None                             # 第一次读到印章条是第几帧
         self._no_seal_said = False
         self.t_start = time.time()
+        # 本机实验：关键点存档（停在关键点时写，--resume 接着打时核对后读回）。cli 设；None 不存不读
+        self.resume_file = None
+        self.axis_key = None                                # 轴文件的雜凑：存档只给同一份轴用
 
     # —— 小工具 ——
     def _name(self, cid):
@@ -1557,6 +1560,77 @@ class Executor:
                     if (st.col, st.row) not in self.bar.on_tile:
                         self.occupied.discard((st.col, st.row))
 
+    # —— 本机实验：关键点存档 ——
+    # 接着打的程序是新开的：卡栏模板要在卡面清楚时学（开局），战斗中途卡在冷却、变红，学了会认错卡（真机 2026-12-19 测试三：
+    # 把冷却中的书刀认成棋子）；侧视位姿第一段已经标定过；时钟只知道印章条一圈里的第几帧。这三样停在关键点时存下来。
+    # 卡栏记账、格子上有谁照轴重算（_replay），不存。
+    def _save_checkpoint(self, next_group, frame):
+        if self.resume_file is None:
+            return
+        d = {"version": 1, "axis_key": self.axis_key, "level_id": getattr(self.stage, "level_id", None),
+             "next_group": next_group, "true_frame": frame - self.s.frame_offset,
+             "size": list(self.size) if self.size else None}
+        if self.learned and self.cards.cw and self.cards.templates:
+            d["cards"] = {"cw": float(self.cards.cw), "cw_full": bool(self.cards.cw_full), "n_learned": int(self.cards.n_learned),
+                          "ui_percent": float(self.s.ui_percent),
+                          "templates": {c: [round(float(x), 6) for x in v] for c, v in self.cards.templates.items()}}
+        if self.side_accepted and self.side_pose is not None:
+            d["side_pose"] = asdict(self.side_pose)
+        try:
+            Path(self.resume_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.resume_file).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            self.log(Detail(f"存了关键点存档 {Path(self.resume_file).name}：卡栏模板 {len(d.get('cards', {}).get('templates', {}))} 张，"
+                            f"侧视位姿{'有' if 'side_pose' in d else '没有'}"))
+        except OSError as e:
+            self.log(f"注意：关键点存档没写成（{e}）；接着打时卡栏模板要重新学")
+
+    def _load_checkpoint(self, start, cur):
+        """--resume：核对存档是这一局、这个停点的，对上了读回；对不上返回 None（照旧推算、重新学）。"""
+        p = Path(self.resume_file) if self.resume_file is not None else None
+        if p is None or not p.exists():
+            self.log("注意：没有关键点存档：卡栏模板接手时重新学（卡在冷却中时学的模板可能认错卡），侧视用默认模型")
+            return None
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            self.log(f"注意：关键点存档读不了（{e}），不用")
+            return None
+        why = None
+        if d.get("version") != 1:
+            why = "版本不对"
+        elif d.get("axis_key") != self.axis_key:
+            why = "是别的轴（或轴改过）存的"
+        elif d.get("next_group") != start:
+            why = f"存的是从第 {d.get('next_group', -1) + 1} 组接着打，这次指定第 {start + 1} 组"
+        else:
+            shift = self.s.frame_offset - (cur - d["true_frame"])     # 新时钟比真的少了几帧
+            if shift < 0 or shift % 1200:
+                why = (f"时钟读到第 {cur} 帧，和存档停住的那一帧（轴里第 {d['true_frame'] - self.axis.offset} 帧）差的不是 1200 的整数倍："
+                       "游戏可能被动过")
+        if why:
+            self.log(f"注意：关键点存档不用：{why}。卡栏模板接手时重新学（卡在冷却中时学的模板可能认错卡）")
+            return None
+        return d, shift
+
+    def _apply_checkpoint(self, d):
+        size_ok = d.get("size") is None or self.size is None or list(self.size) == list(d["size"])
+        got = []
+        if not size_ok:
+            self.log(f"注意：存档是 {d['size'][0]}×{d['size'][1]} 的窗口，现在 {self.size[0]}×{self.size[1]}：卡栏模板、侧视位姿不用")
+            return
+        c = d.get("cards")
+        if c and abs(c.get("ui_percent", self.s.ui_percent) - self.s.ui_percent) < 0.5:
+            import numpy as np
+            self.cards.templates = {k: np.asarray(v, float) for k, v in c["templates"].items()}
+            self.cards.cw, self.cards.cw_full, self.cards.n_learned = c["cw"], c["cw_full"], c["n_learned"]
+            self.learned = True
+            got.append(f"卡栏模板 {len(self.cards.templates)} 张（卡宽 {c['cw']:.1f}）")
+        if d.get("side_pose"):
+            self.side_pose, self.side_accepted = CAM.Pose(**d["side_pose"]), True
+            got.append("侧视位姿")
+        if got:
+            self.log(f"读回关键点存档：{'、'.join(got)}")
+
     def _choose_start(self, cur):
         """决定从第几组开始。战斗已经过了一阵又没指定从哪组开始就不跑；指定了就核对时钟和那一组对得上。"""
         n = len(self.groups)
@@ -1566,7 +1640,16 @@ class Executor:
                 raise Abort(f"轴只有 {n} 组，没有第 {start + 1} 组")
             prev_t = self.target_of(self.groups[start - 1][0])
             tgt = self.target_of(self.groups[start][0])
-            if cur < prev_t - 30 and self.s.resume_paused:
+            saved = self._load_checkpoint(start, cur) if self.s.resume_paused else None
+            if saved:
+                d, shift = saved
+                if shift:
+                    self.s.frame_offset -= shift
+                    prev_t, tgt = prev_t - shift, tgt - shift
+                    self.info["clock_wrap_shift"] = shift
+                    self.log(f"时钟中途接上读到第 {cur} 帧，按存档少了 {shift // 1200} 圈印章条（{shift} 帧）：第 {start + 1} 组在时钟的第 {tgt} 帧")
+                self._apply_checkpoint(d)
+            elif cur < prev_t - 30 and self.s.resume_paused:
                 # 本机实验（接着关键点打）：新开的时钟中途接上只知道印章条一圈里的第几帧（一圈 1200 帧），比真的少 1200 的整数倍
                 # （真机 2026-12-19：停在第 4093 帧，接着打时读到 493）。只有一种整圈数能落在上一组和这一组之间时才补上，补不准就照旧停下
                 ks = [k for k in range(1, 23) if prev_t - 30 <= cur + 1200 * k <= tgt]
@@ -1758,6 +1841,7 @@ class Executor:
             self.state = "关键点"
             self.end = "checkpoint"
             self.info["checkpoint"] = {"next_group": e.next_group + 1, "frame": e.frame, "why": e.why}
+            self._save_checkpoint(e.next_group, e.frame)
             result = f"关键点：{e.why}；游戏停在第 {e.frame} 帧。接着打：--from {e.next_group + 1} --resume"
             self.log(result)
         except Abort as e:
