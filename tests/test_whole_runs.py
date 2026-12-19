@@ -75,7 +75,7 @@ class WholeRuns(unittest.TestCase):
             self.assertEqual((rep["result"], ex.clock.lost, rep["wrong"]), ("完成", 0, []), logs[-3:])
 
     def test_the_computer_that_stops_on_release_settles_on_a_short_press(self):
-        """第三台电脑松开键才停：默认按久了会一步走两帧，第一局里就要改短，记住以后和以前一样。"""
+        """假设松开键才停，默认按久了会一步走两帧，第一局里就要改短，记住以后和以前一样。"""
         kinds = []
         for rep, ex, logs, hold in self.rounds(S.ON_RELEASE, 5):
             self.assertEqual((rep["result"], rep["wrong"]), ("完成", []), logs[-3:])
