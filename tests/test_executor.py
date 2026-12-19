@@ -293,6 +293,87 @@ class StepGap(unittest.TestCase):
         self.assertEqual(ex.gap, 9.0)
 
 
+class StepRetry(unittest.TestCase):
+    """一次空步，下一步从 280 走到 288。用假时间和假输入走到真的超帧保护。"""
+    def setUp(self):
+        self.ax = make_axis("卡栏: 伊内丝\n282 部署 伊内丝 D5 右\n")
+        self.ck = FakeClock()
+        self.game = dict(server="tc", fps=120, vsync=False, keys={"pauseBattle": "space"})
+
+    def new(self, **kw):
+        return Executor(self.ax, None, self.ck, NullInput(), settings=Settings(**kw), log=lambda *_: None,
+                        info={"mode": "live", "game_settings": dict(self.game)}, size=(1920, 1080))
+
+    def miss(self, source="orange_seal", moved=True):
+        ex = self.new()
+        ex._wait_battle = lambda: 280
+        ex._choose_start = lambda cur: 0
+        ex._wait_foreground = lambda trigger: None
+        ex._read = lambda: Reading(280, True, True, source, time.perf_counter())
+        ex._pause_now = lambda: 280
+        replies = iter([(280, "paused"), (287, "running"), (288, "paused")])
+
+        def settle(after):
+            f, st = next(replies)
+            ex._settle_info = {"moved": moved and st == "running", "sources": {source}}
+            return f, st
+
+        ex._settle = settle
+        with mock.patch("arkautoplay.executor.precise_sleep") as wait:
+            rep = ex.run()
+        self.assertEqual(rep["end"], "late", rep["result"])
+        self.assertEqual(rep["groups"][-1]["step_adv"], [0, 8])
+        self.assertEqual([a.args[0] for a in wait.call_args_list], [25, 15.5, 25, 15.5])
+        self.assertEqual(ex.inp.records.count(("key", "space")), 1)
+        return ex
+
+    def test_carry_only_the_hold_into_the_retry(self):
+        old = self.miss()
+        new = self.new()
+        new.use_retry_hold(old)
+        with mock.patch("arkautoplay.executor.precise_sleep") as wait:
+            new._tap_step()
+        self.assertEqual([a.args[0] for a in wait.call_args_list], [25, 24.5])
+        self.assertEqual((new.lead, new.s.max_late), (3, 2))
+        rescue = old.report[-1]["step_rescue"]
+        self.assertEqual((rescue["running_at"], rescue["hold_ms"]), (287, 15.5))
+        new.end = "done"
+        again = self.new()
+        again.use_retry_hold(new)
+        self.assertEqual(again.hold, 15.5)
+
+    def test_no_retry_on_a_weak_reading_or_a_different_setup(self):
+        old = self.miss()
+        for why, change in (
+            ("换窗口或时钟", lambda ex: setattr(ex, "clock", FakeClock())),
+            ("换轴", lambda ex: setattr(ex, "axis", dataclasses.replace(ex.axis, sha256="other"))),
+            ("换区服", lambda ex: ex.info["game_settings"].update(server="en")),
+            ("换帧率", lambda ex: ex.info["game_settings"].update(fps=144)),
+            ("没读到配置", lambda ex: ex.info.pop("game_settings")),
+            ("换暂停键", lambda ex: setattr(ex.s, "pause_key", "f")),
+            ("同键步进", lambda ex: setattr(ex.s, "step_mode", "same_key")),
+            ("从中间开始", lambda ex: setattr(ex.s, "start_group", 2)),
+        ):
+            with self.subTest(why=why):
+                new = self.new()
+                change(new)
+                new.use_retry_hold(old)
+                self.assertEqual(new.hold, 15.5)
+        for other in (self.miss(source="orange_frozen"), self.miss(moved=False), self.new()):
+            new = self.new()
+            new.use_retry_hold(other)
+            self.assertEqual(new.hold, 15.5)
+
+    def test_late_alone_does_not_qualify(self):
+        old = self.miss()
+        for changes in ({"step_rescue": None}, {"fast": True}, {"stepped_while_holding": True},
+                        {"target": 285}):  # 287 时只超 2 帧，没超过上限
+            with self.subTest(changes=changes), mock.patch.dict(old.report[-1], changes):
+                ex = self.new()
+                ex.use_retry_hold(old)
+                self.assertEqual(ex.hold, 15.5)
+
+
 class NearGroups(unittest.TestCase):
     """“下一组很近就不取消暂停、直接步进过去”的界限单独管（near_frames，默认 8：真机上按继续到确认在跑要走掉
     2–4 帧，离 7、8 帧时取消暂停再暂停来不及）。"""

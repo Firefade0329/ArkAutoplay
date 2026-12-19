@@ -399,6 +399,33 @@ class NextRound(unittest.TestCase):
         return self.p.logbox.get("1.0", "end")
 
     # —— 正常用
+    def test_only_the_immediate_retry_uses_the_longer_tap(self):
+        from arkautoplay import cli
+        from arkautoplay.executor import Executor
+        from arkautoplay.inputs import NullInput
+        holds = []
+
+        def build_run(path, mode, settings, log, status, stop, **kw):
+            ex = Executor(kw["axis"], None, kw["clock"], NullInput(), settings=settings, log=log,
+                          info=dict(self.info, mode=mode), size=(1920, 1080))
+
+            def run():
+                holds.append(ex.hold)
+                if len(holds) == 1:
+                    ex.hold, ex.end = 24.5, "late"
+                    ex.report.append({"target": 282, "at": 288, "step_rescue": {"running_at": 287, "seal_moved": True}})
+                    return {"end": ex.end, "result": "停止：超了 6 帧"}
+                ex.end = "done"
+                return {"end": ex.end, "result": "完成"}
+
+            ex.run = run
+            return ex, lambda: None
+
+        with self.mock.patch.object(cli, "build_run", build_run):
+            for _ in range(3):
+                self.play()
+        self.assertEqual(holds, [15.5, 24.5, 15.5])
+
     def test_optional_points_live_only_and_restart(self):
         from types import SimpleNamespace
         from arkautoplay import cli, winapi

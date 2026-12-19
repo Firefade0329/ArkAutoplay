@@ -282,6 +282,7 @@ class Executor:
         self.last_steps = 0
         self.last_advs = []                                 # 上一组每次步进各走了几帧（记进明细）
         self.last_gaps = []                                 # 每次步进设定等多少毫秒（和 last_advs 一一对应）
+        self.last_rescue = None                             # 本组最后一次补暂停，和补按以后才调长的 hold 分开记
         self.last_keys = []                                 # 每次步进两下按键发出去的时刻（perf_counter 秒，和时钟记录里的 t 是同一个钟）：
         #                                                     晚停住时分得清是程序发晚了还是游戏处理晚了
         self.report = []
@@ -1075,6 +1076,27 @@ class Executor:
             self.lead = new
         self.info["lead_now"] = self.lead
 
+    def use_retry_hold(self, prev):
+        """面板紧接着重试同一局时，沿用上次超帧退出前来不及用的暂停键时长。空步本身不算失败。"""
+        game = self.info.get("game_settings")
+        if (prev.end != "late" or not prev.report or self.clock is not prev.clock or self.size != prev.size
+                or not self.axis.sha256 or self.axis.sha256 != prev.axis.sha256
+                or not game or game != prev.info.get("game_settings")
+                or self.s.step_mode != "two_keys" or prev.s.step_mode != "two_keys"
+                or self.s.pause_key != prev.s.pause_key or self.s.unpause_key != prev.s.unpause_key
+                or self.s.min_gap_ms != prev.s.min_gap_ms or self.s.start_group or prev.s.start_group
+                or self.s.step_gap_ms != prev.s.step_gap_ms or self.s.frame_offset != prev.s.frame_offset):
+            return
+        last = prev.report[-1]
+        rescue = last.get("step_rescue")
+        if (not rescue or not rescue["seal_moved"] or last.get("stepped_while_holding") or last.get("fast")
+                or not 0 <= prev.s.max_late < rescue["running_at"] - last["target"]
+                or last["at"] < rescue["running_at"] or prev.hold <= self.hold):
+            return
+        self.hold = min(prev.hold, HOLD_MAX_MS)
+        self.info["retry_hold_ms"] = self.hold
+        self.log(Detail(f"上一局步进没停住、补按前已超帧。这局暂停键按住 {self.hold:g} 毫秒，步进间隔不变"))
+
     def _step_to(self, target, cur, slow=False):
         """slow：拿着卡 / 单位，在侧视子弹时间里步进（用户 2026-12-16：子弹时间就是为了步进更准）。这时时钟一直说“暂停”，
         “停住”只能看帧不动，所以“帧不变”要连着 TAKE_STILL_S 才算（平时 settle_span_ms）；慢动作里空步多、间隔会被放长，
@@ -1092,6 +1114,7 @@ class Executor:
     def _step_loop(self, target, cur):
         n = 0
         self.last_advs, self.last_gaps, self.last_keys = [], [], []
+        self.last_rescue = None
         while cur < target:
             n += 1
             if n > self.s.max_steps:
@@ -1104,11 +1127,16 @@ class Executor:
                 if cur >= target:
                     break
             self._tap_step()
-            nxt, st = self._settle(time.perf_counter())
+            released = time.perf_counter()
+            nxt, st = self._settle(released)
             if st == "running" and self._occluded_only():
                 raise Abort(f"步进后印章条被挡住、帧停在 {nxt}，只有暂停图标说在跑：判断不了游戏状态，不补按暂停，停下")
             if st == "running":                              # 两下只被认了一下：游戏在跑
-                self.log(Detail(f"  步进后游戏在跑（第 {nxt} 帧，两下只算了一下），补按一下暂停"))
+                self.log(Detail(f"  步进后游戏在跑（第 {nxt} 帧，可能两下只算了一下），补按一下暂停"))
+                observed = getattr(self, "_settle_info", None) or {}
+                self.last_rescue = dict(running_at=nxt, hold_ms=self.hold, released=round(released, 4),
+                                        seal_moved=bool(observed.get("moved") and observed.get("sources") == {"orange_seal"}),
+                                        retry_at=round(time.perf_counter(), 4))
                 self.inp.key(self.s.pause_key)
                 nxt, st = self._settle(time.perf_counter())
                 if st != "paused":
@@ -1116,7 +1144,7 @@ class Executor:
                     raise Abort(f"补按{self._pk()}后游戏还没停下，停下")
                 if self.hold < HOLD_MAX_MS:                  # 暂停那一下没被认到：按得不够久（真机 8 次都是这样），多按一个渲染帧
                     new = min(self.hold + self.s.min_gap_ms, HOLD_MAX_MS)
-                    self.log(Detail(f"  步进时暂停键这一下游戏没认到：按住的时间 {self.hold:g} → {new:g} 毫秒"))
+                    self.log(Detail(f"  步进后补按才停住，暂停键按住的时间 {self.hold:g} → {new:g} 毫秒"))
                     self.hold = new
                 if self.s.step_mode != "two_keys":           # 同一个键按两下：还可能是两下挨得太近被并成一下，间隔也放长
                     self.gap = min(self.gap + 8, 100)        # （two_keys 的两下是两个键，不会并；以前一律加 8，对它没用还更容易一步两帧）
@@ -1721,6 +1749,8 @@ class Executor:
                     # gap_ms：这一组最后一步等的毫秒（没步进是空的）；step_gap 每一步的，和 step_adv 一一对应
                     rec.update(gap_ms=self.last_gaps[-1] if self.last_gaps else None, fast=self._fast, step_adv=list(self.last_advs),
                                step_gap=list(self.last_gaps), step_keys=list(self.last_keys), hold_ms=round(self.hold, 1))
+                    if self.last_rescue:
+                        rec["step_rescue"] = self.last_rescue
                 if taking:                                    # 到了这一组的帧：暂停中再点一下拿着的卡 / 点空白处关掉单位面板，直接做这一组
                     rec["stepped_while_holding"] = True
                     cur = self._release_take(cur)

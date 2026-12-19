@@ -808,6 +808,8 @@ class Panel:
                 raise SystemExit("确认后区服变了，请核对键位再开始")
             if keys is not None and self._keys_of(ex) != keys:
                 raise SystemExit("游戏里的键位和确认的时候不一样了")
+            if mode == self.mode == "live" and getattr(self.ex, "end", None) == "late":
+                ex.use_retry_hold(self.ex)
             if mode == "live" and s.checkpoints:
                 from arkautoplay import winapi
                 import hashlib

@@ -138,6 +138,14 @@ $env:PYTHONPATH = "src"; .\.venv\Scripts\python.exe -m unittest discover -s test
 | 游戏 keyId 的写法（`alphaE`、`keySpace`、`charSemicolon`、`keypadPlus`…） | 帧操小助手的映射表（只看数据格式），本机注册表实读 | 社区工具 + 注册表实读 |
 | 朝向选择器 = ETC 静态摇杆，跟着放下的单位走。半径 = 预制体 `joystick` 的 sizeDelta.x 426 × 0.5 = 213；偏移 = 取整(手指当前 − 按下位置)，**屏幕像素、不按画布缩放**，超过半径按半径截；送给 `OnJoystickMove` 的值 = 偏移 / 半径；先看 x 超没超 ±0.5（右 / 左），再看 y（上 / 下），都没超松手什么也不做 → 主方向要划过 106.5 像素，和分辨率无关；点底板 = 取消 | `ETCJoystick.GetRadius`（radiusBase 0 = 按宽）、`OnDrag`（isNoReturnThumb / isNoOffsetThumb 为 0 走 position − pressPosition）、`UpdateJoystick`（thumb 位置 / 半径 → `ETCAxis.UpdateAxis`，预制体参数下原样传）、`UIDirectionSelector.OnJoystickMove`、`OnJoystickUp`（机器码）；`battle/[pack]common.ab` 的 `panel_direction_selector`（`_follower`、底板按钮 OnClick → `OnCancelled`、缩放 2.5）、`joystick`（`joystickType` 1，sizeDelta 426，onMove → `OnJoystickMove`，onTouchUp → `OnJoystickUp`）、子物体 `collider`（426 见方转 45°，可按范围）、`Thumb`（客户端数据）。可按范围在屏幕上多大、松手后镜头（`CameraController.PutDown` 转给子控制器的虚函数）没读完 | 机器码 + 客户端数据 |
 
+### 空步后走了 8 帧（2026-12-18）
+
+- 真机三局共 23 次步进，7 次空步后有 4 次走了 1 帧，3 次走了 8 帧。三次出错那一步的两次按下相隔 25.5～25.6 毫秒。程序只在连着空 4 步时才加长间隔。另两批 264、146 次步进中，空步后分别有 67、28 次继续步进，都没有补按。
+- 三局末段用合并版费用尺重放，713、690、815 次取样逐点相同。补按前已经走了 7 帧，最后停在 289、288、629，离按下暂停键约 261～264 毫秒。`step_adv` 算了等画面和补按的时间。把 `RUN_SURE_MS` 从 180 缩到 80，在 `settle_scenes.json` 三段已停住的画面上会有 24/63 种时延组合误判还在跑（按键到画面 20～120 毫秒，每 5 毫秒一次，取样后 12 毫秒可读），保留 180 时为 0/63。
+- 暂停键原定按住 15.5 毫秒。若实际两次读键相隔更久，就可能漏掉。国服 2.7.81 的按键判断和 Unity 输入更新支持这个解释。日志没有游戏收到按键的时刻，区服设置和画面语言也不符，无法证实首次没停住的具体原因。
+- 确认的问题是补停后调到 24.5 毫秒，立即超帧退出，重试又从 15.5 开始。现在仅当面板上局以 `late` 结束，最后一组是普通一倍速双键步进，确认期间印章主钟一直可用、帧数在涨且补按前已经超限，才允许紧接着从头重试时沿用调长的时长。时钟连接、窗口尺寸、轴内容、帧偏移、键位、游戏设置和步进间隔须相同。只取紧邻的上一局，不落盘，不改开始条件和超帧上限。
+- 查明细时，组里的 `hold_ms` 是调整后的值。`step_rescue` 记本组最后一次补按前的设定时长、松键完成和准备补按的时间（`released`、`retry_at` 与 `step_keys` 同钟）、当时的帧和印章主钟是否看到推进。下一局沿用时记 `info.retry_hold_ms`。回归见 `StepRetry`、`NextRound.test_only_the_immediate_retry_uses_the_longer_tap`。真机效果待验证。
+
 ### 备用费用尺的可见段（2026-12-14）
 
 研究项目读的国服 2.7.81 客户端 UI 中，费用面板宽 181，滑条向左多伸 6，按 187 的全长填充，左端渐变很淡。PC 1080p 取样区 90% 宽 162，100% 宽 180。明确给 `--fpd` 时，`guarded_costbar.read` 对有亮白像素的读数补回左边差额，仍按原办法数圈。默认开局、印章条主读数和被挡时的辅助计步不动。
