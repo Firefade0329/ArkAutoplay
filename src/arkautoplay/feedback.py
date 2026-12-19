@@ -24,7 +24,7 @@ import stat
 import sys
 import time
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 TEXT_SUFFIXES = (".txt", ".json", ".csv", ".tsv", ".log")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
@@ -282,7 +282,19 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
             src = items[arc]
             if src.suffix.lower() in TEXT_SUFFIXES or arc in axis_raw:   # 轴不管什么后缀都当文本换路径
                 raw = axis_raw[arc] if arc in axis_raw else src.read_bytes()
-                text = _decode(raw)
+                if arc == "work/panel.json":
+                    # 上次载入的轴可能和这次打包无关。按字段去目录，免得空格或共享路径漏掉一截。
+                    try:
+                        panel = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(panel, dict) or not isinstance(panel.get("axis", ""), str):
+                        continue
+                    if panel.get("axis"):
+                        panel["axis"] = "<本机路径>" + PureWindowsPath(panel["axis"]).name
+                    text = json.dumps(panel, ensure_ascii=False, indent=1)
+                else:
+                    text = _decode(raw)
                 data = raw if text is None else scrub(text).encode("utf-8")
                 z.writestr(arc, data)
                 files.append((arc, len(data)))

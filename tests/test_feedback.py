@@ -226,6 +226,23 @@ class PackLogs(unittest.TestCase):
         self.assertIn("见 examples 文件夹里的说明", text[f"logs/{stem}.txt"])           # 普通词没被换掉
         self.assertIn("<本机路径>Shots", text[f"logs/{stem}.txt"])                     # 没点到名的盘符路径：兜底，只留最后一段
 
+    def test_panel_axis_from_another_run_keeps_only_the_filename(self):
+        panel = self.root / "panel.json"
+        for folder in ("E:/Other Folder/没打包的目录", r"\\server\Other Folder\没打包的目录", "上次的轴/没打包的目录"):
+            with self.subTest(folder=folder):
+                raw = json.dumps({"axis": folder + "/别的 轴.txt", "ui": 90}, ensure_ascii=False)
+                panel.write_text(raw, encoding="utf-8")
+                with zipfile.ZipFile(feedback.pack(self.root)["zip"]) as z:
+                    data = json.loads(z.read("work/panel.json"))
+                    self.assertEqual(data, {"axis": "<本机路径>别的 轴.txt", "ui": 90})
+                self.assertEqual(panel.read_text(encoding="utf-8"), raw)
+
+    def test_unreadable_panel_is_not_sent_verbatim(self):
+        (self.root / "panel.json").write_bytes(b'{"axis":"private folder/')
+        files = self.names(feedback.pack(self.root))
+        self.assertNotIn("work/panel.json", files)
+        self.assertIn(f"logs/{self.new}.txt", files)
+
     def test_only_run_logs_count_and_no_other_extensions_are_packed(self):
         logs = self.root / "logs"
         for name in ("panel-console.txt", "notes.txt", "private.json", self.new + ".png"):
