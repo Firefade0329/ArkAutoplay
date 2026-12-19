@@ -206,6 +206,19 @@ class Settings:
     menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
     menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
     fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
+    # —— 本机实验（Claude 用命令行自动打，到关键点停下回报）——
+    exit_at_pause: bool = False     # 轴里的“暂停”：不等玩家继续，游戏留在暂停、程序退出（命令行 --exit-at-pause）
+    stop_at: int = -1               # 跑到这一组（从 0 数）的帧就停住、不做这一组、退出（命令行 --stop-at 从 1 数）；-1 = 不停
+    no_skip: bool = False           # 开始时已经过了第 1 组就停下，不跳着打（命令行 --no-skip；--restart-first 带上）
+    resume_paused: bool = False     # 开始时游戏停着、离第一组还远：自己按暂停键继续（命令行 --resume；接着关键点往下打用）
+
+
+class Checkpoint(Exception):
+    """到了关键点（本机实验）：游戏停在暂停，这次运行到此为止。next_group 从 0 数：下一次从它接着打。"""
+
+    def __init__(self, next_group, frame, why):
+        super().__init__(why)
+        self.next_group, self.frame, self.why = next_group, frame, why
 
 
 class StepError(RuntimeError):
@@ -315,6 +328,9 @@ class Executor:
         self._seal_first = None                             # 第一次读到印章条是第几帧
         self._no_seal_said = False
         self.t_start = time.time()
+        # 本机实验：关键点存档（停在关键点时写，--resume 接着打时核对后读回）。cli 设；None 不存不读
+        self.resume_file = None
+        self.axis_key = None                                # 轴文件的雜凑：存档只给同一份轴用
 
     # —— 小工具 ——
     def _name(self, cid):
@@ -1623,6 +1639,86 @@ class Executor:
                     if (st.col, st.row) not in self.bar.on_tile:
                         self.occupied.discard((st.col, st.row))
 
+    # —— 本机实验：关键点存档 ——
+    # 接着打的程序是新开的：卡栏模板要在卡面清楚时学（开局），战斗中途卡在冷却、变红，学了会认错卡（真机 2026-12-19 测试三：
+    # 把冷却中的书刀认成棋子）；侧视位姿第一段已经标定过；时钟只知道印章条一圈里的第几帧。这三样停在关键点时存下来。
+    # 卡栏记账、格子上有谁照轴重算（_replay），不存。
+    def _save_checkpoint(self, next_group, frame):
+        if self.resume_file is None:
+            return
+        d = {"version": 1, "axis_key": self.axis_key, "level_id": getattr(self.stage, "level_id", None),
+             "next_group": next_group, "true_frame": frame - self.s.frame_offset,
+             "size": list(self.size) if self.size else None}
+        if self.learned and self.cards.cw and self.cards.templates:
+            d["cards"] = {"cw": float(self.cards.cw), "cw_full": bool(self.cards.cw_full), "n_learned": int(self.cards.n_learned),
+                          "ui_percent": float(self.s.ui_percent),
+                          "templates": {c: [round(float(x), 6) for x in v] for c, v in self.cards.templates.items()}}
+        if self.side_accepted and self.side_pose is not None:
+            d["side_pose"] = asdict(self.side_pose)
+        try:
+            Path(self.resume_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.resume_file).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            self.log(Detail(f"存了关键点存档 {Path(self.resume_file).name}：卡栏模板 {len(d.get('cards', {}).get('templates', {}))} 张，"
+                            f"侧视位姿{'有' if 'side_pose' in d else '没有'}"))
+        except OSError as e:
+            self.log(f"注意：关键点存档没写成（{e}）；接着打时卡栏模板要重新学")
+
+    def _load_checkpoint(self, start, cur):
+        """--resume：核对存档是这一局、这个停点的，对上了读回；对不上返回 None（照旧推算、重新学）。"""
+        p = Path(self.resume_file) if self.resume_file is not None else None
+        if p is None or not p.exists():
+            self.log("注意：没有关键点存档：卡栏模板接手时重新学（卡在冷却中时学的模板可能认错卡），侧视用默认模型")
+            return None
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            self.log(f"注意：关键点存档读不了（{e}），不用")
+            return None
+        why = None
+        if d.get("version") != 1:
+            why = "版本不对"
+        elif d.get("axis_key") != self.axis_key:
+            why = "是别的轴（或轴改过）存的"
+        elif d.get("next_group") != start:
+            why = f"存的是从第 {d.get('next_group', -1) + 1} 组接着打，这次指定第 {start + 1} 组"
+        else:
+            diff = self.s.frame_offset - (cur - d["true_frame"])      # 新时钟比真的少了几帧
+            laps = round(diff / 1200)
+            off = diff - 1200 * laps
+            # 停着时新开的时钟认不准印章条那一格像素盖住的几帧里是哪一帧（真机 2026-12-19：停在 6001 读成 0，
+            # 停在 205 读成 207）。差 2 帧以内照整圈算；走起来以后时钟会不会对上，还没在真机上核对
+            if laps < 0 or abs(off) > 2:
+                why = (f"时钟读到第 {cur} 帧，和存档停住的那一帧（轴里第 {d['true_frame'] - self.axis.offset} 帧）差的不是 1200 的整数倍："
+                       "游戏可能被动过")
+            else:
+                shift = 1200 * laps
+                if off:
+                    self.log(Detail(f"时钟读到第 {cur} 帧，按存档应是一圈里的第 {cur + off} 帧（差 {off} 帧：停着时印章条一格像素"
+                                    "盖几帧，新时钟认不准是其中哪一帧）"))
+        if why:
+            self.log(f"注意：关键点存档不用：{why}。卡栏模板接手时重新学（卡在冷却中时学的模板可能认错卡）")
+            return None
+        return d, shift
+
+    def _apply_checkpoint(self, d):
+        size_ok = d.get("size") is None or self.size is None or list(self.size) == list(d["size"])
+        got = []
+        if not size_ok:
+            self.log(f"注意：存档是 {d['size'][0]}×{d['size'][1]} 的窗口，现在 {self.size[0]}×{self.size[1]}：卡栏模板、侧视位姿不用")
+            return
+        c = d.get("cards")
+        if c and abs(c.get("ui_percent", self.s.ui_percent) - self.s.ui_percent) < 0.5:
+            import numpy as np
+            self.cards.templates = {k: np.asarray(v, float) for k, v in c["templates"].items()}
+            self.cards.cw, self.cards.cw_full, self.cards.n_learned = c["cw"], c["cw_full"], c["n_learned"]
+            self.learned = True
+            got.append(f"卡栏模板 {len(self.cards.templates)} 张（卡宽 {c['cw']:.1f}）")
+        if d.get("side_pose"):
+            self.side_pose, self.side_accepted = CAM.Pose(**d["side_pose"]), True
+            got.append("侧视位姿")
+        if got:
+            self.log(f"读回关键点存档：{'、'.join(got)}")
+
     def _choose_start(self, cur):
         """决定从第几组开始。战斗已经过了一阵又没指定从哪组开始就不跑；指定了就核对时钟和那一组对得上。"""
         n = len(self.groups)
@@ -1632,6 +1728,25 @@ class Executor:
                 raise Abort(f"轴只有 {n} 组，没有第 {start + 1} 组")
             prev_t = self.target_of(self.groups[start - 1][0])
             tgt = self.target_of(self.groups[start][0])
+            saved = self._load_checkpoint(start, cur) if self.s.resume_paused else None
+            if saved:
+                d, shift = saved
+                if shift:
+                    self.s.frame_offset -= shift
+                    prev_t, tgt = prev_t - shift, tgt - shift
+                    self.info["clock_wrap_shift"] = shift
+                    self.log(f"时钟中途接上读到第 {cur} 帧，按存档少了 {shift // 1200} 圈印章条（{shift} 帧）：第 {start + 1} 组在时钟的第 {tgt} 帧")
+                self._apply_checkpoint(d)
+            elif cur < prev_t - 30 and self.s.resume_paused:
+                # 本机实验（接着关键点打）：新开的时钟中途接上只知道印章条一圈里的第几帧（一圈 1200 帧），比真的少 1200 的整数倍
+                # （真机 2026-12-19：停在第 4093 帧，接着打时读到 493）。只有一种整圈数能落在上一组和这一组之间时才补上，补不准就照旧停下
+                ks = [k for k in range(1, 23) if prev_t - 30 <= cur + 1200 * k <= tgt]
+                if len(ks) == 1:
+                    shift = 1200 * ks[0]
+                    self.s.frame_offset -= shift
+                    prev_t, tgt = prev_t - shift, tgt - shift
+                    self.info["clock_wrap_shift"] = shift
+                    self.log(f"时钟中途接上读到第 {cur} 帧，按少了 {ks[0]} 圈印章条（{shift} 帧）算：第 {start + 1} 组在时钟的第 {tgt} 帧")
             if cur < prev_t - 30:
                 raise Abort(f"时钟读到第 {cur} 帧，可第 {start + 1} 组之前那组在第 {prev_t} 帧：时钟可能差了 1200 帧的整数倍"
                             "（中途接上时会这样），或者组号写错了。停下")
@@ -1646,6 +1761,8 @@ class Executor:
         start = 0
         while start < n and self.target_of(self.groups[start][0]) < cur:
             start += 1
+        if start and self.s.no_skip:
+            raise Abort(f"开始时已经是第 {cur} 帧，过了第 1 组（第 {self.target_of(self.groups[0][0])} 帧）：不跳着打，停下", "missed")
         if start and self.s.again:
             raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行", "missed")
         if start:
@@ -1733,7 +1850,17 @@ class Executor:
                         self._wait_foreground(trigger)
                         self._may_pause_on_error = True
                     r0 = self._read()
-                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= 1   # 子弹时间里时钟也说“暂停”，不算停着
+                    # 第 0 帧：开局时是开局动画（不按、不步进）；从中间的组接着打时是印章条一圈的开头，和别的帧一样
+                    # （真机 2026-12-19：读到 0，离下一组还远时没按继续、离下一组近时没步进，两次都干等到人手动继续）
+                    lo = 0 if (gi == start and gi > 0 and self.s.resume_paused) else 1
+                    if (gi == start and self.s.resume_paused and not taking and r0.paused is True and r0.frame is not None
+                            and lo <= r0.frame < target - self.s.paused_step_max):
+                        # 本机实验：接着关键点往下打。游戏停在上一个关键点，离这一组还远，没有玩家来按继续：程序自己按
+                        self.log(f"游戏停在第 {r0.frame} 帧，离第 {gi + 1} 组（第 {target} 帧）还远：按{self._pk()}继续")
+                        self._cur = r0.frame
+                        self._resume()
+                        r0 = self._read()
+                    if (not taking and r0.paused is True and r0.frame is not None and r0.frame >= lo   # 子弹时间里时钟也说“暂停”，不算停着
                             and target - self.s.paused_step_max <= r0.frame <= target):
                         seen = r0.frame                           # 本来就停着、离目标不远：从这里步进
                     else:
@@ -1767,6 +1894,9 @@ class Executor:
                         raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
                 if self.checkpoints:
                     self.checkpoints.reached(gi + 1, cur)
+                if gi == self.s.stop_at and gi != start:          # 本机实验：停在这一组的帧上，这一组不做
+                    rec["checkpoint"] = True
+                    raise Checkpoint(gi, cur, f"到了第 {gi + 1} 组（--stop-at），这一组没做")
                 if not self.learned and any(s.op == "deploy" or (s.op == "take" and s.take_kind() == "card") for s in steps):
                     self._learn_cards()
                 # 视窗里只留组号（“从第几组”接着跑要用）和超了几帧；帧、步进次数、间隔写日志文件（用户 2026-12-16）
@@ -1783,6 +1913,8 @@ class Executor:
                 self._save_report()
                 if any(s.op == "pause" for s in steps):       # 轴里的“暂停”：不按继续，等玩家自己继续（用户 2026-12-16）
                     if gi + 1 < end:                          # 最后一组就不等了：游戏留在暂停，轴到这里结束
+                        if self.s.exit_at_pause:              # 本机实验：不等玩家，游戏留在暂停、退出
+                            raise Checkpoint(gi + 1, cur, f"第 {gi + 1} 组是轴里的暂停（--exit-at-pause），这一组做完了")
                         rec["player_pause"] = self._wait_player(cur)
                     paused = False
                     continue
@@ -1805,6 +1937,13 @@ class Executor:
             self._status()
             self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
                      + ("，游戏停在暂停" if end > start else ""))
+        except Checkpoint as e:                               # 本机实验：到了关键点。游戏停着，不截图、不补按暂停
+            self.state = "关键点"
+            self.end = "checkpoint"
+            self.info["checkpoint"] = {"next_group": e.next_group + 1, "frame": e.frame, "why": e.why}
+            self._save_checkpoint(e.next_group, e.frame)
+            result = f"关键点：{e.why}；游戏停在第 {e.frame} 帧。接着打：--from {e.next_group + 1} --resume"
+            self.log(result)
         except Abort as e:
             result, self.end = f"停止：{e}", e.code
             self.state = "停止"
