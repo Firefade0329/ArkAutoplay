@@ -61,6 +61,20 @@ class WholeRuns(unittest.TestCase):
                             if name.startswith("1-2-4"):       # 别的几台按键本来就会晚到，第 1 组准不准不在这里查
                                 self.assertEqual(late[0], 0)
 
+    def test_wrong_settings_cost_one_round_not_every_other(self):
+        """程序以为 120 帧、游戏其实 60 帧（区服选错，真机 2026-12-18）：暂停键偶尔漏掉，漏一次这一局就停。学到以后每一局都要打得完。"""
+        hold, lost = None, 0
+        for seed in range(1, 11):
+            rep, ex, logs = S.one(self.axis, S.WRONG_SETTINGS, seed, hold=hold)
+            if hold is None:
+                self.assertTrue(rep["result"].startswith("停止：超了"), rep["result"])
+                self.assertTrue(any("游戏没认到" in x for x in logs))
+                lost += 1
+            else:
+                self.assertEqual((rep["result"], ex.clock.lost), ("完成", 0))
+            hold = ex.hold_new or hold
+        self.assertEqual(lost, 1)
+
     def test_double_speed_is_known_from_the_first_group(self):
         m = next(v for k, v in S.MACHINES.items() if v["speed"] == 2)
         _, ex, logs = self.play(self.axis, m, 1)

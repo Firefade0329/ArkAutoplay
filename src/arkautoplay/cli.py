@@ -631,21 +631,40 @@ def start_stop_watcher(stop, settings, hwnd, log):
     return w
 
 
-def load_lags():
-    """这台电脑上一局最后几次的暂停延迟（帧），没有或读不懂就是空的。存在工作文件夹里，换新版时跟着一起拷。"""
+def _learned():
+    """这台电脑上学到的东西（工作文件夹的 lead.json，换新版时跟着一起拷）：lags 是上一局最后几次的暂停延迟（帧），
+    hold 是步进时暂停键要按住多久、在什么设置下学的。没有或读不懂就是空的。"""
     try:
-        lags = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))["lags"]
-        if not isinstance(lags, list) or any(type(x) is not int for x in lags):
-            return []
-        return [x for x in lags if 0 <= x <= 30]
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        d = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def load_lags():
+    lags = _learned().get("lags")
+    if not isinstance(lags, list) or any(type(x) is not int for x in lags):
         return []
+    return [x for x in lags if 0 <= x <= 30]
 
 
-def save_lags(ex):
-    """这一局量到过新的暂停延迟就存下来，给下一局用（Executor.use_lags）。"""
+def load_hold():
+    return _learned().get("hold")
+
+
+def save_learned(ex):
+    """这一局量到过新的暂停延迟、或者学到了按住时间，就存下来给下一局用（Executor.use_lags、use_hold）。"""
+    hold = getattr(ex, "hold_new", None)
+    if not getattr(ex, "lags_new", 0) and hold is None:
+        return
+    d = _learned()
     if getattr(ex, "lags_new", 0):
-        (work_dir() / "lead.json").write_text(json.dumps({"lags": ex._lags}), encoding="utf-8")
+        d["lags"] = ex._lags
+    if hold:
+        d["hold"] = hold
+    elif hold is not None:
+        d.pop("hold", None)
+    (work_dir() / "lead.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 
 def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
@@ -716,7 +735,8 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
         ex.use_lags(load_lags())
-        cleanup.append(lambda: save_lags(ex))
+        ex.use_hold(load_hold())
+        cleanup.append(lambda: save_learned(ex))
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
         _run_all(cleanup)
         raise

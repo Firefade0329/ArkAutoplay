@@ -293,85 +293,101 @@ class StepGap(unittest.TestCase):
         self.assertEqual(ex.gap, 9.0)
 
 
-class StepRetry(unittest.TestCase):
-    """一次空步，下一步从 280 走到 288。用假时间和假输入走到真的超帧保护。"""
+class LearnedHold(unittest.TestCase):
+    """步进时暂停那一下游戏没认到：多走五帧以上，这一局就停了。学到的按住时间要记给以后每一局，不只是下一局。"""
+    GAME = dict(server="繁中服", fps=120, vsync=False, keys={"pauseBattle": "space"})
+
     def setUp(self):
+        from arkautoplay import cli
+        self.cli = cli
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.file = Path(d.name) / "lead.json"
+        p = mock.patch.object(cli, "work_dir", lambda *_a: Path(d.name))
+        p.start()
+        self.addCleanup(p.stop)
         self.ax = make_axis("卡栏: 伊内丝\n282 部署 伊内丝 D5 右\n")
-        self.ck = FakeClock()
-        self.game = dict(server="tc", fps=120, vsync=False, keys={"pauseBattle": "space"})
+        self.logs = []
 
-    def new(self, **kw):
-        return Executor(self.ax, None, self.ck, NullInput(), settings=Settings(**kw), log=lambda *_: None,
-                        info={"mode": "live", "game_settings": dict(self.game)}, size=(1920, 1080))
-
-    def miss(self, source="orange_seal", moved=True):
-        ex = self.new()
-        ex._wait_battle = lambda: 280
-        ex._choose_start = lambda cur: 0
-        ex._wait_foreground = lambda trigger: None
-        ex._read = lambda: Reading(280, True, True, source, time.perf_counter())
-        ex._pause_now = lambda: 280
-        replies = iter([(280, "paused"), (287, "running"), (288, "paused")])
-
-        def settle(after):
-            f, st = next(replies)
-            ex._settle_info = {"moved": moved and st == "running", "sources": {source}}
-            return f, st
-
-        ex._settle = settle
-        with mock.patch("arkautoplay.executor.precise_sleep") as wait:
-            rep = ex.run()
-        self.assertEqual(rep["end"], "late", rep["result"])
-        self.assertEqual(rep["groups"][-1]["step_adv"], [0, 8])
-        self.assertEqual([a.args[0] for a in wait.call_args_list], [25, 15.5, 25, 15.5])
-        self.assertEqual(ex.inp.records.count(("key", "space")), 1)
+    def new(self, game=None, **kw):
+        """和 build_run 一样开一局：读上次学到的。"""
+        ex = Executor(self.ax, None, FakeClock(), NullInput(), settings=Settings(**kw), log=self.logs.append, size=(1920, 1080),
+                      info={} if game is False else {"game_settings": dict(self.GAME, **(game or {}))})
+        ex.use_lags(self.cli.load_lags())
+        ex.use_hold(self.cli.load_hold())
         return ex
 
-    def test_carry_only_the_hold_into_the_retry(self):
-        old = self.miss()
-        new = self.new()
-        new.use_retry_hold(old)
+    def steps(self, ex, *replies):
+        """从第 280 帧步进到 282：每次确认读到什么照 replies 来。返回每一步暂停键按了多久。"""
+        it = iter(replies)
+        ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+        ex._settle = lambda *_a, **_k: next(it)
         with mock.patch("arkautoplay.executor.precise_sleep") as wait:
-            new._tap_step()
-        self.assertEqual([a.args[0] for a in wait.call_args_list], [25, 24.5])
-        self.assertEqual((new.lead, new.s.max_late), (3, 2))
-        rescue = old.report[-1]["step_rescue"]
-        self.assertEqual((rescue["running_at"], rescue["hold_ms"]), (287, 15.5))
-        new.end = "done"
-        again = self.new()
-        again.use_retry_hold(new)
-        self.assertEqual(again.hold, 15.5)
+            ex._step_to(282, 280)
+        return [a.args[0] for a in wait.call_args_list][1::2]
 
-    def test_no_retry_on_a_weak_reading_or_a_different_setup(self):
-        old = self.miss()
-        for why, change in (
-            ("换窗口或时钟", lambda ex: setattr(ex, "clock", FakeClock())),
-            ("换轴", lambda ex: setattr(ex, "axis", dataclasses.replace(ex.axis, sha256="other"))),
-            ("换区服", lambda ex: ex.info["game_settings"].update(server="en")),
-            ("换帧率", lambda ex: ex.info["game_settings"].update(fps=144)),
-            ("没读到配置", lambda ex: ex.info.pop("game_settings")),
-            ("换暂停键", lambda ex: setattr(ex.s, "pause_key", "f")),
-            ("同键步进", lambda ex: setattr(ex.s, "step_mode", "same_key")),
-            ("从中间开始", lambda ex: setattr(ex.s, "start_group", 2)),
-        ):
+    def test_remembered_for_every_later_round(self):
+        ex = self.new()
+        # 真机 2026-12-18 三次都是这样：空一步，下一步没停住，补按以前已经走了 7 帧
+        self.assertEqual(self.steps(ex, (280, "paused"), (287, "running"), (288, "paused")), [15.5, 15.5])
+        self.assertEqual(ex.last_advs, [0, 8])
+        self.assertEqual((ex.last_rescue["running_at"], ex.last_rescue["hold_ms"]), (287, 15.5))
+        self.cli.save_learned(ex)
+        for _ in range(3):                                     # 打顺了也不忘：忘了的话隔一局又要废一局
+            ex = self.new()
+            self.assertEqual(self.steps(ex, (281, "paused"), (282, "paused")), [24.5, 24.5])
+            self.assertEqual(ex.info["hold_seed"], 24.5)
+            self.cli.save_learned(ex)
+        self.steps(ex, (287, "running"), (288, "paused"))     # 还是没认到：再长，最多 30
+        self.cli.save_learned(ex)
+        self.assertEqual(self.new().hold, 30)
+
+    def test_only_under_the_same_settings(self):
+        ex = self.new()
+        self.steps(ex, (287, "running"), (288, "paused"))
+        self.cli.save_learned(ex)
+        self.assertEqual(self.new().hold, 24.5)
+        for why, kw in (("换区服", dict(game={"server": "国际服"})), ("换帧率", dict(game={"fps": 144})), ("开垂直同步", dict(game={"vsync": True})),
+                        ("读不到设置", dict(game=False)), ("换暂停键", dict(pause_key="f")), ("同一个键步进", dict(step_mode="same_key"))):
             with self.subTest(why=why):
-                new = self.new()
-                change(new)
-                new.use_retry_hold(old)
-                self.assertEqual(new.hold, 15.5)
-        for other in (self.miss(source="orange_frozen"), self.miss(moved=False), self.new()):
-            new = self.new()
-            new.use_retry_hold(other)
-            self.assertEqual(new.hold, 15.5)
+                self.assertEqual(self.new(**kw).hold, 15.5)
+        self.assertEqual(self.new(min_gap_ms=17.0).hold, 27.5)                    # 默认就比学到的长：用默认
 
-    def test_late_alone_does_not_qualify(self):
-        old = self.miss()
-        for changes in ({"step_rescue": None}, {"fast": True}, {"stepped_while_holding": True},
-                        {"target": 285}):  # 287 时只超 2 帧，没超过上限
-            with self.subTest(changes=changes), mock.patch.dict(old.report[-1], changes):
-                ex = self.new()
-                ex.use_retry_hold(old)
-                self.assertEqual(ex.hold, 15.5)
+    def test_normal_steps_teach_nothing(self):
+        ex = self.new()
+        self.steps(ex, (280, "paused"), (281, "paused"), (281, "paused"), (282, "paused"))
+        self.assertIsNone(ex.hold_new)
+        self.cli.save_learned(ex)
+        self.assertFalse(self.file.exists())
+
+    def test_forgotten_when_longer_means_two_frames_a_step(self):
+        ex = self.new()
+        self.steps(ex, (287, "running"), (288, "paused"))
+        ex._note_lag(2)
+        self.cli.save_learned(ex)
+        ex = self.new()
+        ex._settle = lambda *_a, _f=iter((282, 284)), **_k: (next(_f), "paused")
+        ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+        with mock.patch("arkautoplay.executor.precise_sleep"):
+            ex._step_to(284, 280)                              # 连着两次一步两帧：和按得久有关（第三台电脑）
+        self.assertEqual(ex.hold_new, {})
+        self.cli.save_learned(ex)
+        self.assertEqual((self.new().hold, self.cli.load_lags()), (15.5, [2]))    # 提前量照旧记着
+
+    def test_player_is_told_to_check_the_server_once(self):
+        ex = self.new()
+        self.steps(ex, (287, "running"), (288, "paused"))
+        said = [getattr(x, "brief", None) for x in self.logs if getattr(x, "brief", None)]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("繁中服、每秒 120 帧", said[0])
+
+    def test_junk_in_the_file_is_ignored(self):
+        key = ["繁中服", 120, False, "space", "two_keys"]
+        for junk in ("[]", '{"hold": 24.5}', '{"hold": {"ms": "24.5", "for": %s}}', '{"hold": {"ms": 500, "for": %s}}',
+                     '{"hold": {"ms": NaN, "for": %s}}', '{"hold": {"ms": true, "for": %s}}', '{"hold": {"ms": 5, "for": %s}}'):
+            with self.subTest(junk=junk):
+                self.file.write_text(junk.replace("%s", json.dumps(key)), encoding="utf-8")
+                self.assertEqual(self.new().hold, 15.5)
 
 
 class NearGroups(unittest.TestCase):
@@ -892,11 +908,11 @@ class AutoLead(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda *_a: Path(d)):
             self.assertEqual(cli.load_lags(), [])
             ex, _ = self.ex()
-            cli.save_lags(ex)                                              # 一次都没量到：不写文件
+            cli.save_learned(ex)                                           # 一次都没量到：不写文件
             self.assertFalse((Path(d) / "lead.json").exists())
             for lag in (2, 2, 4):
                 ex._note_lag(lag)
-            cli.save_lags(ex)
+            cli.save_learned(ex)
             self.assertEqual(cli.load_lags(), [2, 2, 4])
             for junk in ("", "[]", '{"lags": 3}', '{"lags": ["a"]}'):      # 文件坏了当没有
                 (Path(d) / "lead.json").write_text(junk, encoding="utf-8")
