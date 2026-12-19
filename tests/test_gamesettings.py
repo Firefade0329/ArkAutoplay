@@ -1,5 +1,4 @@
 """游戏设置（注册表里的 PlayerPrefs）解析：按键 keyId → 键名、帧率。用样例文本，不读本机注册表。"""
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import unittest
 from pathlib import Path
@@ -151,8 +150,10 @@ class ServerFromTheRuler(unittest.TestCase):
 
     def setUp(self):
         import os
-        self.path = Path(os.environ["ARK_COSTRULER_SETTINGS"])
-        self.path.unlink(missing_ok=True)
+        import tempfile
+        from unittest import mock
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "settings.json"
+        self.enterContext(mock.patch.dict(os.environ, ARK_COSTRULER_SETTINGS=str(self.path)))
 
     def test_not_chosen_is_auto(self):
         self.assertEqual(G.chosen_server(), "auto")
@@ -168,6 +169,17 @@ class ServerFromTheRuler(unittest.TestCase):
         G.choose_server("auto")
         self.assertEqual(G.chosen_server(), "auto")
         self.assertIsNone(json.loads(self.path.read_text(encoding="utf-8"))["server"])
+
+    def test_cli_server_overrides_only_one_run(self):
+        from unittest import mock
+        from arkautoplay import cli
+        G.choose_server("jp")
+        with mock.patch.object(cli, "cmd_run") as run, mock.patch.object(cli, "work_dir", return_value=self.path.parent):
+            cli.main(["run", "test.txt", "--dry", "--server", "tc"])
+            self.assertEqual(cli.settings_from(run.call_args.args[0]).server, "tc")
+            cli.main(["run", "test.txt", "--dry"])
+            self.assertEqual(cli.settings_from(run.call_args.args[0]).server, "jp")
+        self.assertEqual(G.chosen_server(), "jp")
 
     def test_every_server_here_can_be_chosen_in_the_ruler(self):
         from ark_costruler.server import SERVER_IDS

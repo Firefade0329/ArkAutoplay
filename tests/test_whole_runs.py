@@ -1,5 +1,4 @@
 """整局模拟（sim_game.py）：真的执行器按各台电脑真机量出来的延迟把轴从头打到尾。2026-12-13 用它查出 a1998a5 的三处毛病，留着当回归。"""
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import unittest
@@ -61,6 +60,28 @@ class WholeRuns(unittest.TestCase):
                             late, _, _ = self.play(p, dict(m, deaf=deaf), 3, lags)
                             if name.startswith("1-2-4"):       # 别的几台按键本来就会晚到，第 1 组准不准不在这里查
                                 self.assertEqual(late[0], 0)
+
+    def rounds(self, m, n):
+        """同一台电脑连打 n 局，记住的东西带到下一局。"""
+        lags = hold = None
+        for seed in range(1, n + 1):
+            rep, ex, logs = S.one(self.axis, m, seed, lags, hold)
+            lags, hold = ex._lags, ex.hold_new or hold
+            yield rep, ex, logs, hold
+
+    def test_120_that_really_draws_60_loses_no_round(self):
+        """设 120、游戏其实 60 帧（日服国际服、或区服选错，真机 2026-12-18）：以前暂停键漏一次这一局就停。第一局就要打得完。"""
+        for rep, ex, logs, _ in self.rounds(S.WRONG_SETTINGS, 8):
+            self.assertEqual((rep["result"], ex.clock.lost, rep["wrong"]), ("完成", 0, []), logs[-3:])
+
+    def test_the_computer_that_stops_on_release_settles_on_a_short_press(self):
+        """假设松开键才停，默认按久了会一步走两帧，第一局里就要改短，记住以后和以前一样。"""
+        kinds = []
+        for rep, ex, logs, hold in self.rounds(S.ON_RELEASE, 5):
+            self.assertEqual((rep["result"], rep["wrong"]), ("完成", []), logs[-3:])
+            self.assertLessEqual(max(g["at"] - g["target"] for g in rep["groups"]), 1)
+            kinds.append((ex.hold, hold))
+        self.assertEqual(kinds, [(15.5, "short")] * 5)
 
     def test_double_speed_is_known_from_the_first_group(self):
         m = next(v for k, v in S.MACHINES.items() if v["speed"] == 2)

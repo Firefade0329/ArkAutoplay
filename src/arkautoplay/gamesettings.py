@@ -265,13 +265,20 @@ def _ruler_server():
     return server
 
 
-def chosen_server():
-    """费用尺记下的区服（cn / tc / en / jp / kr）；没选过、或者读不到，给 "auto"。"""
+def shared_server():
+    """只有还没有共享记录时才允许沿用旧面板选择。明确选过自动和读不到记录都不恢复旧值。"""
     try:
-        sid = _ruler_server().load_server()
+        ruler = _ruler_server()
+        if not ruler.settings_path().exists():
+            return None
+        sid = ruler.load_server()
     except Exception:  # noqa: BLE001
         sid = None
     return sid if sid in SERVER_IDS else "auto"
+
+
+def chosen_server(legacy=None):
+    return shared_server() or (legacy if legacy in SERVER_IDS else "auto")
 
 
 def choose_server(sid):

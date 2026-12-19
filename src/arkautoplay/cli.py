@@ -538,9 +538,13 @@ def saved_stop_key():
 
 
 def chosen_server():
-    """区服：费用尺记下的那一份（面板“区服”改的也是它）；没选过是 auto。"""
+    """沿用未迁移的旧面板区服，明确选择后以费用尺为准。"""
     from arkautoplay.gamesettings import chosen_server as ruler_choice
-    return ruler_choice()
+    try:
+        old = json.loads((work_dir() / "panel.json").read_text(encoding="utf-8")).get("server")
+    except (OSError, ValueError, AttributeError):
+        old = None
+    return ruler_choice(old)
 
 
 def apply_game_settings(settings, hwnd, log, info=None, strict=True):
@@ -549,7 +553,7 @@ def apply_game_settings(settings, hwnd, log, info=None, strict=True):
     最后核对急停键（和游戏的键、程序要按的键撞了就不跑）。strict=False（报轴，不发输入）时这些只写进日志、照样跑。"""
     from arkautoplay import gamesettings
     if settings.server == "auto":
-        log("注意：还没选区服，按注册表自动挑。在面板的“区服”里选（和费用尺记的是同一份）")
+        log("注意：区服为自动，按注册表挑。在面板的“区服”里选（和费用尺记的是同一份）")
     warn = gamesettings.window_server_warning(settings.server, hwnd)
     if warn:
         log(f"注意：{warn}。到面板的“区服”里改")
@@ -627,21 +631,39 @@ def start_stop_watcher(stop, settings, hwnd, log):
     return w
 
 
-def load_lags():
-    """这台电脑上一局最后几次的暂停延迟（帧），没有或读不懂就是空的。存在工作文件夹里，换新版时跟着一起拷。"""
+def _learned():
+    """这台电脑上学到的东西（工作文件夹的 lead.json，换新版时跟着一起拷）：lags 是上一局最后几次的暂停延迟（帧），
+    hold 是步进时暂停键该按久还是按短（long / short，试出来过才有）。没有或读不懂就是空的。"""
     try:
-        lags = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))["lags"]
-        if not isinstance(lags, list) or any(type(x) is not int for x in lags):
-            return []
-        return [x for x in lags if 0 <= x <= 30]
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        d = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def load_lags():
+    lags = _learned().get("lags")
+    if not isinstance(lags, list) or any(type(x) is not int for x in lags):
         return []
+    return [x for x in lags if 0 <= x <= 30]
 
 
-def save_lags(ex):
-    """这一局量到过新的暂停延迟就存下来，给下一局用（Executor.use_lags）。"""
+def load_hold():
+    kind = _learned().get("hold")
+    return kind if kind in ("long", "short") else None        # build-914cd2b 记的是毫秒数，用不上了
+
+
+def save_learned(ex):
+    """这一局量到过新的暂停延迟、或者试出来暂停键该按久还是按短，就存下来给下一局用（Executor.use_lags、use_hold）。"""
+    hold = getattr(ex, "hold_new", None)
+    if not getattr(ex, "lags_new", 0) and not hold:
+        return
+    d = _learned()
     if getattr(ex, "lags_new", 0):
-        (work_dir() / "lead.json").write_text(json.dumps({"lags": ex._lags}), encoding="utf-8")
+        d["lags"] = ex._lags
+    if hold:
+        d["hold"] = hold
+    (work_dir() / "lead.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 
 def build_run(axis_path, mode, settings, log, status=None, stop_event=None, clock_kind="seal", fpd=None, speed=10.0,
@@ -712,7 +734,8 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
         ex.use_lags(load_lags())
-        cleanup.append(lambda: save_lags(ex))
+        ex.use_hold(load_hold())
+        cleanup.append(lambda: save_learned(ex))
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
         _run_all(cleanup)
         raise
@@ -731,7 +754,7 @@ def settings_from(a):
     from arkautoplay.executor import Settings
     s = Settings(ui_percent=a.ui, lead=a.lead, frame_offset=a.offset, max_late=a.max_late,
                  start_group=max(0, (a.from_group or 1) - 1), select_mode=a.select, step_mode=a.step_mode,
-                 stop_key=a.stop_key or saved_stop_key(), server=chosen_server(), menu_check=a.menu_check)
+                 stop_key=a.stop_key or saved_stop_key(), server=a.server or chosen_server(), menu_check=a.menu_check)
     if a.save_shots:
         s.save_shots = True
     if getattr(a, "slow_drag", False):
@@ -811,7 +834,7 @@ def cmd_step_test(a):
     from arkautoplay.executor import Executor, Settings
     hwnd = _find_window()
     stop = threading.Event()
-    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=chosen_server())
+    s = Settings(step_mode=a.step_mode, stop_key=a.stop_key or saved_stop_key(), server=a.server or chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     print(f"步进按法 {s.step_mode}，间隔下限 {s.min_gap_ms:g} 毫秒")
@@ -909,7 +932,7 @@ def cmd_select_test(a):
         return 2
     stop = threading.Event()
     s = Settings(select_mode=a.select, ui_percent=a.ui, stop_key=a.stop_key or saved_stop_key(),
-                 server=chosen_server())
+                 server=a.server or chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
     ck = make_clock(a.clock, hwnd, None)
@@ -1101,6 +1124,7 @@ def main(argv=None):
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys",
                    help="步进按法：two_keys = ESC 取消暂停、暂停键再暂停（默认）；same_key = 暂停键按两下")
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
@@ -1110,6 +1134,7 @@ def main(argv=None):
     p.add_argument("--ui", type=float, default=90)
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     p = sub.add_parser("step-test", help="量一次步进走几帧（只按暂停键和 ESC，要加 --live）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--step-mode", choices=("two_keys", "same_key"), default="two_keys")
@@ -1118,6 +1143,7 @@ def main(argv=None):
     p.add_argument("--clock", default="seal", choices=("seal", "http"))
     p.add_argument("--fpd", type=int)
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     a = ap.parse_args(argv)
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,

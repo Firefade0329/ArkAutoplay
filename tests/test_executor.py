@@ -1,7 +1,6 @@
 """执行器离线演练：模拟时钟 + 只记录的输入，检查暂停步进、同帧顺序、近距离不取消暂停、中途开始、急停、找不到卡。"""
 import dataclasses
 import json
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import tempfile
 import threading
@@ -234,17 +233,12 @@ class StepGap(unittest.TestCase):
         ex, _, gaps = self.stepper([100, 100, 100, 100, 100, 102, 103])
         self.assertEqual(gaps[-1], 25.0)                                               # 31 时走了两帧：下一步直接 25
 
-    def test_a_missed_pause_tap_lengthens_the_hold_not_the_gap(self):
-        """步进后游戏在跑 = 暂停那一下游戏没认到。真机 2026-12-12（120 帧的电脑，暂停键只按 8 毫秒）452 次步进里 8 次，
-        每次多跑三四帧。补按暂停以后把按住的时间加长一个渲染帧；间隔不动——以前一律加 8 毫秒，对两个键的按法没用，
-        还更容易一步两帧。"""
+    def test_a_missed_pause_tap_leaves_the_gap_alone(self):
+        """步进后游戏在跑 = 暂停那一下游戏没认到，补按一次。间隔不动——以前一律加 8 毫秒，对两个键的按法没用，还更容易一步两帧。"""
         ex, end, gaps = self.stepper([101, 104, 105], states=["running", "paused", "paused"])
         self.assertEqual(end, 105)
         self.assertEqual(gaps, [25.0, 25.0, 25.0])
-        self.assertEqual(ex.gap, 25.0)
-        self.assertEqual(ex.hold, 15.5 + 9.0)
-        ex, _, _ = self.stepper([101, 104, 106, 109, 110, 113, 114], states=["running", "paused"] * 3 + ["paused"])
-        self.assertEqual(ex.hold, 30.0)                                                # 加到 30 毫秒为止（以前一直按这么久）
+        self.assertEqual((ex.gap, ex.hold), (25.0, 30.0))
 
     def test_same_key_mode_still_lengthens_the_gap_too(self):
         """同一个键按两下：两下还可能挨得太近被并成一下，间隔照旧加 8，之后每正常走一步收回 3（审计 C14）。"""
@@ -253,11 +247,11 @@ class StepGap(unittest.TestCase):
         self.assertEqual(ex.gap, 30.0)
         self.assertEqual(ex.hold, 15.5 + 9.0)
 
-    def test_hold_is_a_frame_and_a_half_plus_two(self):
-        """暂停键按住多久跟着渲染帧走（min_gap_ms 是一个渲染帧）：比一帧短游戏可能看不到，所以一个半帧再加 2 毫秒；
+    def test_the_short_hold_is_a_frame_and_a_half_plus_two(self):
+        """改短时按多久跟着渲染帧走（min_gap_ms 是一个渲染帧）：比一帧短游戏可能看不到，所以一个半帧再加 2 毫秒；
         最多 30 毫秒；key_hold_ms 是下限。"""
         def hold(**kw):
-            return self.stepper([101], **kw)[0].hold
+            return self.stepper([101], **kw)[0]._hold_short
         self.assertEqual(hold(), 15.5)                                                 # 120 / 144 帧：一帧按 9 毫秒算
         self.assertEqual(hold(min_gap_ms=17.0), 27.5)                                  # 60 帧，或读不到帧率
         self.assertEqual(hold(min_gap_ms=34.0), 30.0)                                  # 30 帧：封顶
@@ -292,6 +286,87 @@ class StepGap(unittest.TestCase):
         ex, _, gaps = self.stepper([102, 104], step_gap_ms=0)                           # 测试用的极短间隔：不往上拉
         self.assertEqual(set(gaps), {9.0})
         self.assertEqual(ex.gap, 9.0)
+
+
+class PauseKeyHold(unittest.TestCase):
+    """步进时暂停键按多久：默认 30 毫秒，不看读到的帧率（日服国际服设 120、实际没画到，真机 2026-12-18 三局都漏在这里）。
+    按久了一步走两帧的电脑改短并记住；按短了漏过的再也不改短。"""
+    def setUp(self):
+        from arkautoplay import cli
+        self.cli = cli
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.file = Path(d.name) / "lead.json"
+        p = mock.patch.object(cli, "work_dir", lambda *_a: Path(d.name))
+        p.start()
+        self.addCleanup(p.stop)
+        self.ax = make_axis("卡栏: 伊内丝\n282 部署 伊内丝 D5 右\n")
+        self.logs = []
+
+    def new(self, **kw):
+        """和 build_run 一样开一局：读上次记下的。"""
+        ex = Executor(self.ax, None, FakeClock(), NullInput(), settings=Settings(**kw), log=self.logs.append, size=(1920, 1080))
+        ex.use_lags(self.cli.load_lags())
+        ex.use_hold(self.cli.load_hold())
+        return ex
+
+    def steps(self, ex, target, *replies):
+        """从第 280 帧步进到 target：每次确认读到什么照 replies 来。返回每一步暂停键按了多久，跑完存下学到的。"""
+        it = iter(replies)
+        ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+        ex._settle = lambda *_a, **_k: next(it)
+        with mock.patch("arkautoplay.executor.precise_sleep") as wait:
+            ex._step_to(target, 280)
+        self.cli.save_learned(ex)
+        return [a.args[0] for a in wait.call_args_list][1::2]
+
+    def test_long_by_default_whatever_frame_rate_was_read(self):
+        for gap in (9.0, 17.0):
+            ex = self.new(min_gap_ms=gap)
+            self.assertEqual(self.steps(ex, 282, (281, "paused"), (281, "paused"), (282, "paused")), [30, 30, 30])
+        self.assertFalse(self.file.exists())                   # 正常步进什么都不记
+
+    def test_short_and_remembered_where_a_long_press_means_two_frames(self):
+        ex = self.new()
+        held = self.steps(ex, 286, (282, "paused"), (284, "paused"), (285, "paused"), (286, "paused"))
+        self.assertEqual(held, [30, 30, 15.5, 15.5])           # 连着两次一步两帧就改短
+        self.assertEqual(ex._base_gap, 17)                     # 间隔照旧也收短
+        for _ in range(3):
+            ex = self.new()
+            self.assertEqual(self.steps(ex, 281, (281, "paused")), [15.5])
+            self.assertEqual(ex.info["hold_kind"], "short")
+
+    def test_once_short_was_missed_it_stays_long(self):
+        self.file.write_text('{"lags": [2, 2], "hold": "short"}', encoding="utf-8")
+        ex = self.new()
+        self.assertEqual(self.steps(ex, 282, (280, "paused"), (287, "running"), (288, "paused")), [15.5, 15.5])
+        self.assertEqual((ex.last_advs, ex.last_rescue["running_at"], ex.last_rescue["hold_ms"]), ([0, 8], 287, 15.5))
+        ex = self.new()
+        self.assertEqual(self.steps(ex, 284, (282, "paused"), (284, "paused")), [30, 30])   # 又连着两次一步两帧：不再改短
+        self.assertEqual((self.new().hold, self.cli.load_hold(), self.cli.load_lags()), (30, "long", [2, 2]))
+
+    def test_a_miss_while_already_long_teaches_nothing(self):
+        ex = self.new()                                        # 卡一下谁都可能漏；不能因此认定这台电脑是哪一种
+        self.steps(ex, 282, (287, "running"), (288, "paused"))
+        self.assertEqual((ex.hold, ex.hold_new, self.file.exists()), (30, None, False))
+        self.assertTrue(any("没认到" in (getattr(x, "brief", None) or "") for x in self.logs))
+
+    def test_same_key_stepping_keeps_the_short_press(self):
+        self.file.write_text('{"hold": "long"}', encoding="utf-8")
+        ex = self.new(step_mode="same_key")                    # 第一下按住的时间算进游戏跑的时间里
+        self.assertEqual((ex.hold, ex.hold_kind), (15.5, None))
+        with mock.patch("arkautoplay.executor.precise_sleep"):
+            it = iter(((282, "paused"), (284, "paused")))
+            ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+            ex._settle = lambda *_a, **_k: next(it)
+            ex._step_to(284, 280)
+        self.assertIsNone(ex.hold_new)
+
+    def test_junk_and_the_old_format_are_ignored(self):
+        for junk in ("[]", '{"hold": 24.5}', '{"hold": {"ms": 24.5, "for": ["繁中服", 120, false, "space", "two_keys"]}}', '{"hold": "medium"}', '{"hold": ["long"]}'):
+            with self.subTest(junk=junk):
+                self.file.write_text(junk, encoding="utf-8")
+                self.assertEqual((self.new().hold, self.cli.load_hold()), (30, None))
 
 
 class NearGroups(unittest.TestCase):
@@ -423,78 +498,86 @@ class PlayerPause(unittest.TestCase):
 
 
 class LastPause(unittest.TestCase):
-    """意外停下（急停、出错、Ctrl+C）以后最后试一次暂停（用户 2026-12-16）：只看停下那一刻截图右上角的暂停键。"""
+    """打轴途中停下（急停也算）：截图和时钟都说在跑才按一次暂停；越过急停和甩角，不越过前台。"""
 
-    def stop_while_waiting(self, states, blocked=None, grab=True, boom=None):
-        """在等第 1 组时停下（还没按过任何键）。states：依次给出的暂停键读法；boom：等的时候抛这个错，代替急停。"""
-        from arkautoplay import executor as E
+    def stop_while_waiting(self, button="running", *, code="", blocked=None, paused=False,
+                           interrupted=False, stop_on_shot=False, recovered=False, no_image=False, jumped=False, pressed_p=False):
+        from arkautoplay.inputs import Abort
         ax = make_axis("卡栏: 伊内丝\n300 部署 伊内丝 D5 右\n")
-        ck, stop, logs = FakeClock(speed=6.0), threading.Event(), []
-        inp = NullInput(ck)
-        if blocked is not None:
-            inp.blocked = lambda force=False: blocked
+        clock = FakeClock(start_frame=20)
+        inp = NullInput(clock)
+        # 和 PcInput.blocked 一样：force 越过急停和甩角，不越过前台
+        inp.blocked = lambda force=False: blocked if blocked == "失焦" or not force else None
         img = np.zeros((1080, 1920, 3), np.uint8)
-        shoot = lambda: inp.records.append(("shot",)) or img  # noqa: E731   # 截图也记进输入记录，看先后
-        ex = Executor(ax, load_stage(ax.level_id), ck, inp, shoot if grab else None, Settings(**FAST), Names.default(),
-                      logs.append, stop_event=stop, size=(1920, 1080))
-        seq = iter(states)
-        reads = []
 
-        def pause_state(_img, _hud):
-            reads.append(1)
-            return next(seq), 600.0
-        if boom is not None:
-            orig = ex._read
+        def shot():
+            inp.records.append(("shot",))
+            if stop_on_shot:
+                ex.stop_event.set()
+            return None if no_image else img
 
-            def read():
-                if ck.latest().frame > 60:
-                    raise boom
-                return orig()
-            ex._read = read
-        else:
-            threading.Timer(0.3, stop.set).start()
-        with mock.patch.object(E.V, "pause_state", pause_state):
-            if boom is not None:
-                with self.assertRaises(type(boom)):
+        ex = Executor(ax, load_stage(ax.level_id), clock, inp, shot, Settings(**FAST), Names.default(),
+                      lambda *_: None, size=(1920, 1080))
+        ex._wait_battle = lambda: 20
+        ex._choose_start = lambda _: 0
+
+        def fail(_target):
+            if paused:
+                clock.toggle_pause()
+            if recovered:
+                with mock.patch.object(ex, "_settle", return_value=(20, "running")):
+                    ex._pause_if_running()
+                clock.toggle_pause()  # 模拟补键没有生效
+            if interrupted:
+                raise KeyboardInterrupt
+            if pressed_p:
+                ex.stop_event.set()
+            if jumped:                                        # 时钟帧跳了：_read 会一直报同一个错
+                ex._read = mock.Mock(side_effect=Abort("时钟帧跳了"))
+                ex._read()
+            raise Abort("停止", code)
+
+        ex._wait_until = fail
+        with mock.patch.object(V, "pause_state", return_value=(button, 600.0)):
+            if interrupted:
+                with self.assertRaises(KeyboardInterrupt):
                     ex.run()
-                rep = None
             else:
-                rep = ex.run()
-        presses = inp.records.count(("key", ex.s.pause_key))
-        self.inp = inp
-        return rep, presses, logs, ex, len(reads)
+                ex.run()
+        return inp.records, ex.info
 
     def test_running_at_the_stop_gets_one_press_and_no_check(self):
-        """先截图再按；按完不再截图核对、不按第二次（意外停下可能就是暂停键坏了，用户 2026-12-16）。"""
-        rep, presses, logs, ex, n = self.stop_while_waiting(["running"])
-        self.assertIn("急停", rep["result"])
-        self.assertEqual((presses, n), (1, 1))
-        self.assertTrue(any("按了一次" in s for s in logs), logs)
-        self.assertTrue(ex.info["stop_pause_pressed"])
-        rec = self.inp.records
-        self.assertEqual(rec[-2:], [("shot",), ("key", ex.s.pause_key)])               # 先截图再按，按完不再截图
+        rec, info = self.stop_while_waiting()
+        self.assertEqual(rec, [("shot",), ("key", "space")])
+        self.assertTrue(info["stop_pause_pressed"])
 
-    def test_paused_or_unknown_is_not_pressed(self):
-        for st in ("paused", "unknown"):
-            _, presses, logs, _, _ = self.stop_while_waiting([st])
-            self.assertEqual(presses, 0, st)
-        self.assertTrue(any("认不出来" in s for s in logs))
+    def test_manual_stop_and_crash_also_leave_the_game_paused(self):
+        press = [("shot",), ("key", "space")]
+        self.assertEqual(self.stop_while_waiting(code="user", blocked="急停", pressed_p=True)[0], press)
+        self.assertEqual(self.stop_while_waiting(code="user", blocked="鼠标甩到了屏幕左上角")[0], press)
+        self.assertEqual(self.stop_while_waiting(stop_on_shot=True)[0], press)
+        self.assertEqual(self.stop_while_waiting(interrupted=True)[0], press)
 
-    def test_no_screenshot_no_press(self):
-        _, presses, _, _, n = self.stop_while_waiting([], grab=False)
-        self.assertEqual((presses, n), (0, 0))
+    def test_a_clock_jump_still_gets_the_press(self):
+        rec, info = self.stop_while_waiting(jumped=True)
+        self.assertEqual(rec, [("shot",), ("key", "space")])
+        self.assertTrue(info["stop_pause_pressed"])
 
-    def test_game_not_in_front_is_never_pressed(self):
-        from arkautoplay.inputs import NOT_FRONT
-        _, presses, logs, _, _ = self.stop_while_waiting(["running"], blocked=NOT_FRONT)
-        self.assertEqual(presses, 0)
-        self.assertTrue(any(NOT_FRONT in s and "请手动暂停" in s for s in logs), logs)
+    def test_no_press_without_a_battle_or_the_window(self):
+        for code in ("focus", "input", "missed", "battle_over"):
+            with self.subTest(code=code):
+                self.assertEqual(self.stop_while_waiting(code=code)[0], [("shot",)])
 
-    def test_ctrl_c_and_crashes_try_too_and_still_raise(self):
-        for boom in (KeyboardInterrupt(), ValueError("没料到的错")):
-            _, presses, _, ex, _ = self.stop_while_waiting(["running"], boom=boom)
-            self.assertEqual(presses, 1, boom)
-            self.assertEqual(ex.end, "crash")
+    def test_one_hint_alone_is_not_enough(self):
+        for reason in [dict(paused=True), dict(blocked="失焦"), dict(blocked="失焦", code="user"),
+                       dict(paused=True, code="user", pressed_p=True),       # 人按完急停自己又按了暂停
+                       dict(button="unknown"), dict(button="paused"), dict(no_image=True)]:
+            with self.subTest(**reason):
+                self.assertEqual(self.stop_while_waiting(**reason)[0], [("shot",)])
+
+    def test_never_press_twice_during_error_recovery(self):
+        rec, _ = self.stop_while_waiting(recovered=True)
+        self.assertEqual(rec, [("key", "space"), ("shot",)])
 
 
 class DimClock(FakeClock):
@@ -804,11 +887,11 @@ class AutoLead(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(cli, "work_dir", lambda *_a: Path(d)):
             self.assertEqual(cli.load_lags(), [])
             ex, _ = self.ex()
-            cli.save_lags(ex)                                              # 一次都没量到：不写文件
+            cli.save_learned(ex)                                           # 一次都没量到：不写文件
             self.assertFalse((Path(d) / "lead.json").exists())
             for lag in (2, 2, 4):
                 ex._note_lag(lag)
-            cli.save_lags(ex)
+            cli.save_learned(ex)
             self.assertEqual(cli.load_lags(), [2, 2, 4])
             for junk in ("", "[]", '{"lags": 3}', '{"lags": ["a"]}'):      # 文件坏了当没有
                 (Path(d) / "lead.json").write_text(junk, encoding="utf-8")
@@ -1010,7 +1093,8 @@ class ScreenShowsThePauseLate(unittest.TestCase):
         self.assertEqual(len(scenes), 3)
         for name, sc in scenes.items():
             for lag in range(20, 125, 5):                      # 记录里没有按键时刻：按下到画面开始跑，20～120 毫秒都试
-                self.assertEqual(self.settle(sc["rows"], sc["gap_ms"] + 15.5 - lag), (sc["to"], "paused"), (name, lag))
+                for hold in (15.5, 30):                        # 松开以后才开始看：按短、按久都要认得出停住了
+                    self.assertEqual(self.settle(sc["rows"], sc["gap_ms"] + hold - lag), (sc["to"], "paused"), (name, lag, hold))
 
     def test_a_game_that_really_keeps_running_is_still_noticed(self):
         rows = [[i * 17.0, 100 + int(i * 17 / 33.3), 0] for i in range(60)]

@@ -1,5 +1,4 @@
 """面板：隐藏窗口里载入示例轴、用“离线演练”跑完（不连游戏、不发输入）。"""
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import time
 import unittest
@@ -9,6 +8,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
 class PanelDry(unittest.TestCase):
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+        from arkautoplay import panel, winapi
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, ARK_COSTRULER_SETTINGS=str(Path(folder) / "settings.json")))
+        self.enterContext(mock.patch.object(panel.Panel, "connect", lambda _: None))
+        self.enterContext(mock.patch.object(winapi, "key_pressed", return_value=False))
+        self.enterContext(mock.patch.object(winapi, "cursor_in_corner", return_value=False))
+
     def test_dry_run_through_panel(self):
         try:
             import tkinter as tk
@@ -153,12 +163,9 @@ class PanelDry(unittest.TestCase):
             p.close()
 
     def test_server_box_reads_and_writes_the_rulers_record(self):
-        """区服只记一份，在费用尺那里（用户 2026-12-18）：面板显示它、改的也是它，不再存进 panel.json；命令行没有 --server。"""
-        import io
+        """面板与费用尺共享区服，不把新选择重复存入 panel.json。"""
         import json
-        import os
         import tempfile
-        from contextlib import redirect_stderr
         from unittest import mock
         try:
             import tkinter as tk
@@ -166,10 +173,8 @@ class PanelDry(unittest.TestCase):
         except Exception as e:  # noqa: BLE001
             self.skipTest(f"没有图形界面：{e}")
         root.withdraw()
-        from arkautoplay import cli
         from arkautoplay import gamesettings as G
         from arkautoplay import panel as P
-        Path(os.environ["ARK_COSTRULER_SETTINGS"]).unlink(missing_ok=True)
         G.choose_server("en")
         with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", lambda *_a: Path(d)):
             p = P.Panel(root)
@@ -183,8 +188,30 @@ class PanelDry(unittest.TestCase):
             p._save_cfg()
             self.assertNotIn("server", json.loads((Path(d) / "panel.json").read_text(encoding="utf-8")))
             p.close()
-        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            cli.main(["check", "x.txt", "--server", "tc"])
+
+    def test_legacy_server_survives_upgrade_until_shared_choice(self):
+        import json
+        import tkinter as tk
+        from unittest import mock
+        from arkautoplay import panel as P
+        from arkautoplay import gamesettings as G
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(P, "work_dir", return_value=Path(d)):
+            cfg = Path(d) / "panel.json"
+            cfg.write_text('{"server":"tc"}', encoding="utf-8")
+            root = tk.Tk()
+            root.withdraw()
+            p = P.Panel(root)
+            try:
+                self.assertEqual(p._server(), "tc")
+                p._save_cfg()
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["server"], "tc")
+                G.choose_server("auto")
+                self.assertEqual(p._server(), "auto")
+                p._save_cfg()
+                self.assertNotIn("server", json.loads(cfg.read_text(encoding="utf-8")))
+            finally:
+                p.close()
 
     def test_fast_drag_is_default_even_with_old_settings(self):
         """快速拖卡是默认（用户 2026-12-13 定）。旧版存下的 "fast_drag": false 只是那时的默认值，不照用；新的“慢速拖卡”记得住。"""
@@ -301,6 +328,8 @@ class NextRound(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.dir = Path(d.name)
+        import os
+        self.enterContext(mock.patch.dict(os.environ, ARK_COSTRULER_SETTINGS=str(self.dir / "ruler.json")))
         self.P, self.Reading, self.mock = P, Reading, mock
         self.started, self.asked, self.front = [], [], []
         self.rep = {"result": "停止：时钟帧倒退了（3928 → 840）", "end": "battle_over"}
@@ -370,6 +399,72 @@ class NextRound(unittest.TestCase):
         return self.p.logbox.get("1.0", "end")
 
     # —— 正常用
+    def test_optional_points_live_only_and_restart(self):
+        from types import SimpleNamespace
+        from arkautoplay import cli, winapi
+        launches = []
+
+        def build_run(path, mode, settings, log, status, stop, **kw):
+            ex = SimpleNamespace(s=settings, clock=self.p.clock, groups=kw["axis"].groups(),
+                                 size=(1920, 1080), info=dict(self.info), target_of=lambda f: f)
+            launches.append(ex)
+            ex.run = lambda: dict(self.rep)
+            return ex, lambda: None
+
+        with self.mock.patch.object(cli, "build_run", build_run), self.mock.patch.object(winapi, "notice", return_value=True) as toast:
+            self.p.v_points.set("3,2")
+            self.assertIsNone(self.p.check_axis())
+            self.p.v_points.set("2，3")
+            self.play()
+            self.assertIn("第 3 组前", self.asked[0][1])
+            self.assertEqual(launches[0].s.checkpoints, (2, 3))
+            self.assertEqual(launches[0].checkpoints.until, 439)
+            self.assertFalse(launches[0].checkpoints.allowed())  # 已进入等下一局
+            self.p.panel_hwnd = 42
+            launches[0].checkpoints.notify("第 2 组")
+            self.p._poll()
+            toast.assert_called_once_with(42, "第 2 组")
+            self.p._clear_notice()
+            self.restart()
+            self.assertEqual(len(launches), 2)
+            self.assertEqual(launches[1].checkpoints.detail["attempt"], 2)
+            self.assertEqual(len(self.asked), 1)
+            self.p.v_points.set("")
+            self.assertIsNone(self.p.grant)
+            self.p.v_points.set("1")
+            self.p.v_axis.set(str(self.axis))
+            self.assertEqual(self.p.v_points.get(), "")
+
+    def test_points_are_ignored_in_watch_and_dry(self):
+        self.p.v_points.set("99,1")
+        for mode in ("watch", "dry"):
+            self.p.v_mode.set(mode)
+            self.assertIsNotNone(self.p.check_axis())
+            self.assertFalse(self.p._settings().checkpoints)
+
+    def test_pick_points_by_action_and_clear(self):
+        import tkinter as tk
+        from tkinter import ttk
+        self.p.v_points.set("3")
+        for clear in (False, True):
+            with self.mock.patch.object(tk.Toplevel, "grab_set"):
+                self.p.pick_points()
+            win, = (w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            win.withdraw()
+            children = [w for f in win.winfo_children() for w in f.winfo_children()]
+            box, = (w for w in children if isinstance(w, tk.Listbox))
+            buttons = {w.cget("text"): w for w in children if isinstance(w, ttk.Button)}
+            self.assertEqual(box.size(), 4)
+            self.assertIn("指挥中心", box.get(2))  # 同帧两步共用一个选项
+            if clear:
+                buttons["清空"].invoke()
+            else:
+                self.assertEqual(box.curselection(), (2,))
+                box.selection_set(1)
+            buttons["确定"].invoke()
+            self.assertEqual(self.p.v_points.get(), "" if clear else "2，3")
+            self.assertFalse(self.started)
+
     def test_restart_starts_the_next_round_by_itself(self):
         self.p.v_from.set("5")
         self.play()
@@ -567,6 +662,22 @@ class NextRound(unittest.TestCase):
         self.assertIsNone(self.p.grant)
 
     # —— A07：键位
+    def test_new_server_in_external_ruler_revokes_restart(self):
+        self.play()
+        self.P.gamesettings.choose_server("jp")
+        self.restart()
+        self.assertIsNone(self.p.grant)
+        self.assertEqual(len(self.started), 1)
+        self.assertIn("区服", self.log())
+
+    def test_requested_restart_is_not_a_failure_dialog(self):
+        self.rep = {"result": "停止：已点重新开始", "end": "battle_over",
+                    "info": {"checkpoints": {"restart_clicked": True}}}
+        self.play()
+        self.assertFalse(self.p.aborted)
+        self.assertNotIn("要把这次的日志发回来", self.log())
+        self.assertIsNotNone(self.p.grant)
+
     def test_keys_must_be_the_ones_the_player_confirmed(self):
         self.info = {}                                        # 没读到游戏设置、用的默认键：这一局照打，不自动接下一局
         self.play()

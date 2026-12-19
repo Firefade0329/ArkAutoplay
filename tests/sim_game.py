@@ -29,6 +29,15 @@ MACHINES = {
 }
 
 
+# 读到的设置不是正在玩的这个客户端的（区服选错）：程序按 120 帧算，游戏其实每秒只画 60 帧。真机 2026-12-18 三局的毛病用它能复现。
+WRONG_SETTINGS = dict(hz=60, think=120, esc=(0, 6), space=(0, 4), show=(18, 26), sample=(16.5, 18.5), speed=1)
+
+
+# 第三台电脑的一种假设：暂停键松开才生效，按多久游戏就多跑多久。
+# 旧日志没有收到按键的时刻，无法排除上面的“键盘晚到”。两种情况分开测。
+ON_RELEASE = dict(hz=144, esc=(0, 6), space=(0, 4), show=(20, 28), sample=(16.5, 23.5), speed=1, release=True)
+
+
 class VT:
     """虚拟时间。perf_counter 每问一次走 1 微秒，忙等才出得来。"""
     strftime, localtime = staticmethod(REAL.strftime), staticmethod(REAL.localtime)
@@ -104,6 +113,7 @@ class Game:
             return
         f, p = self._frame_at(te)
         self.hist.append((te, f, not p))
+        return te
 
     def press(self, kind):
         if self.vt.now - self.base[0] > 0.15:                 # 一步里的两下隔得近，底子一样，差的只是暂停多晚到的那一截（真机 5～58 毫秒）
@@ -147,15 +157,30 @@ class SimInput(I.NullInput):
 
     def key(self, name, hold_ms=30, force=False):
         if name in self.pause_keys:
-            self._send(name, hold_ms / 1000)
-            self.g.vt.sleep(hold_ms / 1000)
+            late = self.g.m.get("release") and name != "esc"
+            if late:
+                self.g.vt.sleep(hold_ms / 1000)
+            self._send(name, 1.0 if late else hold_ms / 1000)
+            if not late:
+                self.g.vt.sleep(hold_ms / 1000)
 
     def key_down(self, name, tap=False, force=False):
         if name in self.held:
             return
         self.held.add(name)
         if name in self.pause_keys:
-            self._send(name, 1.0)                             # 步进的两个键都按着不止一个渲染帧（按住 15.5 毫秒以上）
+            at = self.g.press("esc" if name == "esc" else "space")
+            wait = self.g.m.get("release") and name != "esc"
+            self.down_at[name] = None if wait else self.g.toggle(at), at - self.g.vt.now
+
+    def key_up(self, name):
+        super().key_up(name)
+        te, delay = self.down_at.pop(name, (None, None))
+        if delay is not None and te is None:                  # 松开才生效的
+            self.g.toggle(self.g.vt.now + delay)
+        if te is not None and name != "esc" and self.g.vt.now + delay < te:      # 松开了游戏还没画下一帧：这一下它看不到
+            self.g.hist = [h for h in self.g.hist if h[0] != te]
+            self.g.lost += 1
 
     def touch_tap(self, x, y, toggles_pause=False, force=False):
         if toggles_pause:
@@ -171,7 +196,7 @@ class SimInput(I.NullInput):
         self.g.vt.sleep(ms / 1000)
 
 
-def one(path, m, seed, lags=None):
+def one(path, m, seed, lags=None, hold=None):
     names = Names.default()
     ax = AX.load(path, names)
     stage = load_stage(ax.level_id)
@@ -183,10 +208,13 @@ def one(path, m, seed, lags=None):
     logs = []
     try:
         g = Game(vt, m, random.Random(seed))
-        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, math.ceil(1000 / min(m["hz"], 120))), save_shots=False)
-        ex = E.Executor(ax, stage, g, SimInput(g), None, s, names, logs.append, size=(1920, 1080))
+        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, math.ceil(1000 / min(m.get("think", m["hz"]), 120))), save_shots=False)
+        ex = E.Executor(ax, stage, g, SimInput(g), None, s, names, logs.append, size=(1920, 1080),
+                        info={"game_settings": {"server": "模拟", "fps": m.get("think", m["hz"]), "vsync": False}})
         if lags and hasattr(ex, "use_lags"):
             ex.use_lags(lags)
+        if hold and hasattr(ex, "use_hold"):
+            ex.use_hold(hold)
         step, wrong = ex._step_to, []
 
         def checked(target, cur):

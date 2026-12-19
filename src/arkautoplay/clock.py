@@ -29,6 +29,33 @@ class Reading:
     source: str
     t: float
     note: str = ""
+    life: int | None = None         # 只在启用实战检查点时取样。未知绝不当掉耐久
+
+
+def guarded_costbar(roi, frames_per_dp=None):
+    """显式 --fpd 校准备用白条，默认时钟和印章条辅助计步完全交给费用尺。"""
+    from dataclasses import replace
+    from ark_costruler.core.costbar import CostBarFallback
+
+    if frames_per_dp is None:
+        return CostBarFallback(roi)
+
+    class CalibratedCostBar(CostBarFallback):
+        def read(self, frame):
+            """只有明确给了每费帧数、用白条单独估帧时才修正。印章条的辅助步数仍走 observe_step。"""
+            r = super().read(frame)
+            if r.white_px == 0 or (frame.width, frame.height) != (1920, 1080):
+                return r
+            # 费用面板宽 181，滑条又往左伸 6。尺子只数亮白段，游戏按整条宽度推进。
+            roi = self.cost_bar_roi
+            scale = {(1758, 838, 162): 0.9, (1740, 811, 180): 1.0}.get((roi.x, roi.y, r.total_px))
+            if scale is None:
+                return r
+            full = 187 * scale
+            phase = (r.white_px + full - r.total_px) / full
+            return replace(r, estimated_subframe=self._dp_wraps * self.frames_per_dp + round(phase * self.frames_per_dp))
+
+    return CalibratedCostBar(roi, frames_per_dp=frames_per_dp)
 
 
 class SealClock:
@@ -47,6 +74,7 @@ class SealClock:
         self._thread = None
         self.error = None
         self.engine = None
+        self.life_probe = None
 
     def _window_profile(self):
         """profile 是 auto、知道窗口时：按窗口客户区大小挑 pc_1440p / pc_1080p（和费用尺 _auto_select_pc_profile 一样的规则）。
@@ -76,8 +104,7 @@ class SealClock:
         backend.start()
         try:
             lut, alt = RulerEngine._load_profile_luts(profile)
-            from ark_costruler.core.costbar import CostBarFallback
-            costbar = CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp or 30))
+            costbar = guarded_costbar(profile.cost_bar_roi, self.frames_per_dp)
             engine = RulerEngine(profile=profile, backend=backend, clock=OrangeClock(profile, lut=lut, alt_lut=alt, costbar=costbar))
         except Exception:
             try:
@@ -96,11 +123,26 @@ class SealClock:
             return
         period = 1.0 / float(self.hz or profile.capture.target_hz or 60.0)
         self.log(Detail(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}"))
+        base_rows = getattr(backend, "rois", ())
+        active = None
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
                 try:
-                    snap = self.engine.tick()
+                    probe = self.life_probe
+                    if probe is not active:
+                        # WGC 只取扫描线，在截图线程内切换。关掉检查点恢复原取样量。
+                        if base_rows:
+                            backend.rois = base_rows + (probe.rows if probe else ())
+                        active = probe
+                    life = None
+                    if probe is None:
+                        snap = self.engine.tick()
+                    else:
+                        image = backend.grab_frame()
+                        snap = self.engine.step_frame(image) if image is not None else None
+                        if snap is not None and snap.reading.in_battle:
+                            life = probe.sample(image)
                 except Exception as e:  # noqa: BLE001
                     with self._lock:
                         self._latest = Reading(None, None, False, "error", t0, f"{type(e).__name__}: {e}")
@@ -111,7 +153,7 @@ class SealClock:
                     src = getattr(r.source, "value", str(r.source))
                     frame = snap.adjusted_total_frame if src != "idle" else None
                     with self._lock:
-                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note)
+                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, life)
                 dt = time.perf_counter() - t0
                 if dt < period:
                     time.sleep(period - dt)

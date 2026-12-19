@@ -4,7 +4,6 @@
 都读不到；恢复后两条和之前一模一样，当时费用尺把“费用条从 0 变回几像素”当成走了 1 帧，程序停在“继续前游戏不在暂停”。
 这里用合成画面走一遍同样的过程（数值照他的时钟记录：印章条 400 像素、费用条 5 像素）。"""
 import json
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
 import sys
 import unittest
 from pathlib import Path
@@ -217,7 +216,12 @@ class SealClockUsesTheRulersClock(unittest.TestCase):
                 _profile, _backend, engine = C.SealClock(profile="pc_1080p", frames_per_dp=fpd, log=lambda *_: None)._build()
             self.assertEqual(type(engine.clock).__name__, "OrangeClock")                # 费用尺自己的时钟（2026-12-18）
             self.assertEqual(type(engine.clock.solver).__name__, "MonotonicSolver")
-            self.assertEqual(type(engine.clock.costbar).__name__, "CostBarFallback")
+            if fpd is None:
+                self.assertIs(type(engine.clock.costbar), CostBarFallback)
+            else:
+                self.assertIsInstance(engine.clock.costbar, CostBarFallback)
+                # --fpd 只校准备用读数，印章主钟仍要用费用尺自己的计步。
+                self.assertIs(type(engine.clock.costbar).observe_step, CostBarFallback.observe_step)
             self.assertEqual(engine.clock.costbar.frames_per_dp, 30)
             self.assertEqual(engine.clock.costbar.cost_bar_roi, engine.clock.active_cost_roi)
 

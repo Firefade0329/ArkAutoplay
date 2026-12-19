@@ -1,7 +1,7 @@
 """打包日志（pack-logs）：只拿选中的那几次运行、那段时间的截图、明细里点名的轴和停下证据；文本里的本机路径换成占位符。"""
 import json
 import os
-import os as _os, tempfile as _tf; _os.environ["ARK_COSTRULER_SETTINGS"] = _os.path.join(_tf.mkdtemp(prefix="arkautoplay-tests-"), "settings.json")  # noqa: E401,E702  不碰这台电脑真的费用尺设置（区服）
+import stat
 import sys
 import tempfile
 import time
@@ -82,7 +82,7 @@ class PackLogs(unittest.TestCase):
         self.assertEqual(res["zip"].parent, self.root)
 
     def test_run_folder_of_shots(self):
-        """实战的截图在 shots/<运行名>/ 里：整个文件夹进包，停下截图（明细里也点了名）不重复放。"""
+        """实战的截图在 shots/<运行名>/ 里，停下截图（明细里也点了名）不重复放。"""
         now = time.time()
         stem = f"run-{stamp(now - 60)}-live"
         own = self.root / "shots" / stem
@@ -104,12 +104,83 @@ class PackLogs(unittest.TestCase):
         stems = [f"run-20261216-1{i:02d}000-live" for i in range(8)]
         for s in stems:
             (shots / s).mkdir()
-            (shots / s / "x.png").write_bytes(b"png")
+            (shots / s / "120000_stop.png").write_bytes(b"png")
+            (shots / s / "120000_stop_clock.json").write_bytes(b"[]")
+            (self.root / "logs" / f"{s}.json").write_bytes(b"{}")
         (shots / "我的截图").mkdir()
         feedback.prune_shots(shots)
         self.assertEqual(sorted(p.name for p in shots.iterdir() if p.is_dir()), sorted(stems[3:] + ["我的截图"]))
         self.assertTrue((shots / "stray.png").is_file())
         feedback.prune_shots(shots / "没有这个文件夹")     # 文件夹不在：不出错
+
+    def test_prune_leaves_unrelated_and_mixed_folders_intact(self):
+        shots = self.root / "shots"
+        for name in ("run-20261216-103000-live-备份", "run-20261216-103000-dry", "run-20261216-103000-live", self.new, self.old):
+            folder = shots / name
+            folder.mkdir()
+            (folder / "103005_error.png").write_bytes(b"png")
+        (shots / self.new / "x.png").write_bytes(b"other")
+        (shots / self.old / "子目录").mkdir()
+        before = set(shots.rglob("*"))
+        feedback.prune_shots(shots, keep=0)
+        self.assertEqual(before, set(shots.rglob("*")))
+
+    def test_only_known_shots_and_traces_in_the_selected_run_are_packed(self):
+        shots = self.root / "shots"
+        own = shots / self.new
+        own.mkdir()
+        keep = ("101510_cardbar.png", "101511_side.png", "101512_swipe_8.png", "101513_menu_1.png",
+                "101514_crash.png", "101514_crash_clock.json")
+        end = (self.root / "logs" / f"{self.new}.json").stat().st_mtime
+        for name in (*keep, "private.png", "101514_other.json"):
+            self.touch(own / name, end)
+        for name in ("private.txt", "shot_101510.png", "calib_101511_grid.png", "101512_select_mouse.png"):
+            self.touch(shots / name, end)
+        outside = self.root / "101514_stop.png"
+        outside.write_bytes(b"other")
+        self.patch_report(self.new, evidence={"screenshot": str(outside), "clock_trace": str(own / keep[-1])})
+        files = self.names(feedback.pack(self.root))
+        self.assertEqual(sorted(n for n in files if n.startswith(f"shots/{self.new}/")), sorted(f"shots/{self.new}/{p}" for p in keep))
+        self.assertNotIn("shots/private.txt", files)
+        self.assertNotIn("shots/101514_stop.png", files)
+        for name in ("shot_101510.png", "calib_101511_grid.png", "101512_select_mouse.png"):
+            self.assertIn(f"shots/{name}", files)
+        files = self.names(feedback.pack(self.root, shots=False))
+        self.assertEqual([n for n in files if n.startswith("shots/")], [f"shots/{self.new}/{keep[-1]}"])
+
+    def test_shot_links_are_neither_packed_nor_pruned(self):
+        own = self.root / "shots" / self.new
+        own.mkdir()
+        shot = own / "120000_stop.png"
+        shot.hardlink_to(self.axis)
+        self.patch_report(self.new, evidence={"screenshot": str(shot)})
+        self.assertNotIn(f"shots/{self.new}/{shot.name}", self.names(feedback.pack(self.root)))
+        feedback.prune_shots(own.parent, keep=0)
+        self.assertTrue(shot.exists())
+
+    def test_missing_run_folder_still_lists_its_evidence(self):
+        shot = self.root / "shots" / self.new / "120000_stop.png"
+        self.patch_report(self.new, evidence={"screenshot": str(shot)})
+        self.assertEqual(feedback.pack(self.root)["missing"], [str(shot)])
+
+    def test_windows_reparse_points_are_neither_packed_nor_pruned(self):
+        own = self.root / "shots" / self.new
+        own.mkdir()
+        shot = own / "120000_stop.png"
+        shot.write_bytes(b"png")
+        self.patch_report(self.new, evidence={"screenshot": str(shot)})
+        # 只模拟重解析点标志，测试不需要创建目录联接或取得符号链接权限。
+        original = Path.lstat
+        for linked in (own.parent, own, shot):
+            def fake_lstat(p):
+                info = original(p)
+                if p == linked:
+                    return mock.Mock(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_mode=info.st_mode, st_nlink=1)
+                return info
+            with self.subTest(linked=linked.name), mock.patch.object(Path, "lstat", fake_lstat):
+                self.assertNotIn(f"shots/{self.new}/{shot.name}", self.names(feedback.pack(self.root)))
+                feedback.prune_shots(own.parent, keep=0)
+                self.assertTrue(shot.exists())
 
     def test_note_typed_by_the_user_is_scrubbed_too(self):
         """Dot 2026-12-11 B3：面板“打包日志”里人填的那句说明以前原样写进包，贴了路径就带出去了。"""
@@ -154,6 +225,59 @@ class PackLogs(unittest.TestCase):
         self.assertIn("<轴所在目录>", text["axis/我的轴.axis"])
         self.assertIn("见 examples 文件夹里的说明", text[f"logs/{stem}.txt"])           # 普通词没被换掉
         self.assertIn("<本机路径>Shots", text[f"logs/{stem}.txt"])                     # 没点到名的盘符路径：兜底，只留最后一段
+
+    def test_panel_axis_from_another_run_keeps_only_the_filename(self):
+        panel = self.root / "panel.json"
+        for folder in ("E:/Other Folder/没打包的目录", r"\\server\Other Folder\没打包的目录", "上次的轴/没打包的目录"):
+            with self.subTest(folder=folder):
+                raw = json.dumps({"axis": folder + "/别的 轴.txt", "ui": 90}, ensure_ascii=False)
+                panel.write_text(raw, encoding="utf-8")
+                with zipfile.ZipFile(feedback.pack(self.root)["zip"]) as z:
+                    data = json.loads(z.read("work/panel.json"))
+                    self.assertEqual(data, {"axis": "<本机路径>别的 轴.txt", "ui": 90})
+                self.assertEqual(panel.read_text(encoding="utf-8"), raw)
+
+    def test_unreadable_panel_is_not_sent_verbatim(self):
+        (self.root / "panel.json").write_bytes(b'{"axis":"private folder/')
+        files = self.names(feedback.pack(self.root))
+        self.assertNotIn("work/panel.json", files)
+        self.assertIn(f"logs/{self.new}.txt", files)
+
+    def test_only_run_logs_count_and_no_other_extensions_are_packed(self):
+        logs = self.root / "logs"
+        for name in ("panel-console.txt", "notes.txt", "private.json", self.new + ".png"):
+            (logs / name).write_text("unrelated", encoding="utf-8")
+        self.assertEqual([r["stem"] for r in feedback.list_runs(self.root)], [self.new, self.old])
+        res = feedback.pack(self.root, count=3, shots=False)
+        with zipfile.ZipFile(res["zip"]) as z:
+            self.assertNotIn(f"logs/{self.new}.png", z.namelist())
+            self.assertFalse(any(b"unrelated" in z.read(n) for n in z.namelist()))
+
+    def test_text_only_runs_and_step_tests_still_count(self):
+        logs = self.root / "logs"
+        for name in ("run-20261209-101010-dry.txt", "run-20261209-101011-watch.json", "step-test-20261209-101012.json"):
+            (logs / name).write_text("{}", encoding="utf-8")
+        names = self.names(feedback.pack(self.root, count=5))
+        self.assertIn("logs/run-20261209-101010-dry.txt", names)
+        self.assertIn("logs/run-20261209-101011-watch.json", names)
+        self.assertIn("logs/step-test-20261209-101012.json", names)
+
+    def test_log_links_and_linked_settings_are_not_packed(self):
+        logs = self.root / "logs"
+        js = logs / f"{self.new}.json"
+        original = Path.lstat
+
+        def fake_lstat(p):
+            info = original(p)
+            if p in (js, self.root / "side_pose.json"):
+                return mock.Mock(st_file_attributes=0, st_mode=info.st_mode, st_nlink=2)
+            return info
+
+        with mock.patch.object(Path, "lstat", fake_lstat):
+            names = self.names(feedback.pack(self.root))
+            self.assertIn(f"logs/{self.new}.txt", names)
+            self.assertNotIn(f"logs/{self.new}.json", names)
+            self.assertNotIn("work/side_pose.json", names)
 
     def test_count_run_filter_and_no_shots(self):
         res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "two.zip")
