@@ -1748,15 +1748,15 @@ class Feedback1212(unittest.TestCase):
     ex_with = Gate.ex_with
 
     def test_step_holds_the_pause_key_for_ex_hold(self):
-        """步进：ESC 按下 → 等间隔 → 暂停键按下 → 按住 ex.hold 毫秒再松开。按 30 毫秒时第三台电脑一步走两帧；
-        改成 8 毫秒后另一台 120 帧的电脑偶尔按不上（比一个渲染帧短）。现在是一个半渲染帧加 2 毫秒。"""
+        """步进：ESC 按下 → 等间隔 → 暂停键按下 → 按住 ex.hold 毫秒再松开。按 8、15.5 毫秒都有电脑按不上（比一个渲染帧短），
+        默认 30；按 30 毫秒一步走两帧的第三台电脑自己会改短（test_executor.PauseKeyHold）。"""
         import arkautoplay.executor as EX
         ex, fw = self.ex_with(FakeClock(paused=True))
         slept = []
         with mock.patch.object(EX, "precise_sleep", slept.append):
             ex._tap_step()
         self.assertEqual(slept, [ex.gap, ex.hold])
-        self.assertTrue(ex.s.min_gap_ms < ex.hold < 30, ex.hold)                         # 比一个渲染帧长，比以前的 30 短
+        self.assertEqual(ex.hold, 30)
         self.assertEqual([e[1:] for e in fw.sent], [("down", "esc"), ("down", "space"), ("up", "esc"), ("up", "space")])
 
     def test_fast_segment_gets_a_note_and_no_input(self):

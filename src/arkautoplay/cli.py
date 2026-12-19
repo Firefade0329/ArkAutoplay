@@ -633,7 +633,7 @@ def start_stop_watcher(stop, settings, hwnd, log):
 
 def _learned():
     """这台电脑上学到的东西（工作文件夹的 lead.json，换新版时跟着一起拷）：lags 是上一局最后几次的暂停延迟（帧），
-    hold 是步进时暂停键要按住多久、在什么设置下学的。没有或读不懂就是空的。"""
+    hold 是步进时暂停键该按久还是按短（long / short，试出来过才有）。没有或读不懂就是空的。"""
     try:
         d = json.loads((work_dir() / "lead.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
@@ -649,21 +649,20 @@ def load_lags():
 
 
 def load_hold():
-    return _learned().get("hold")
+    kind = _learned().get("hold")
+    return kind if kind in ("long", "short") else None        # build-914cd2b 记的是毫秒数，用不上了
 
 
 def save_learned(ex):
-    """这一局量到过新的暂停延迟、或者学到了按住时间，就存下来给下一局用（Executor.use_lags、use_hold）。"""
+    """这一局量到过新的暂停延迟、或者试出来暂停键该按久还是按短，就存下来给下一局用（Executor.use_lags、use_hold）。"""
     hold = getattr(ex, "hold_new", None)
-    if not getattr(ex, "lags_new", 0) and hold is None:
+    if not getattr(ex, "lags_new", 0) and not hold:
         return
     d = _learned()
     if getattr(ex, "lags_new", 0):
         d["lags"] = ex._lags
     if hold:
         d["hold"] = hold
-    elif hold is not None:
-        d.pop("hold", None)
     (work_dir() / "lead.json").write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
 

@@ -233,17 +233,12 @@ class StepGap(unittest.TestCase):
         ex, _, gaps = self.stepper([100, 100, 100, 100, 100, 102, 103])
         self.assertEqual(gaps[-1], 25.0)                                               # 31 时走了两帧：下一步直接 25
 
-    def test_a_missed_pause_tap_lengthens_the_hold_not_the_gap(self):
-        """步进后游戏在跑 = 暂停那一下游戏没认到。真机 2026-12-12（120 帧的电脑，暂停键只按 8 毫秒）452 次步进里 8 次，
-        每次多跑三四帧。补按暂停以后把按住的时间加长一个渲染帧；间隔不动——以前一律加 8 毫秒，对两个键的按法没用，
-        还更容易一步两帧。"""
+    def test_a_missed_pause_tap_leaves_the_gap_alone(self):
+        """步进后游戏在跑 = 暂停那一下游戏没认到，补按一次。间隔不动——以前一律加 8 毫秒，对两个键的按法没用，还更容易一步两帧。"""
         ex, end, gaps = self.stepper([101, 104, 105], states=["running", "paused", "paused"])
         self.assertEqual(end, 105)
         self.assertEqual(gaps, [25.0, 25.0, 25.0])
-        self.assertEqual(ex.gap, 25.0)
-        self.assertEqual(ex.hold, 15.5 + 9.0)
-        ex, _, _ = self.stepper([101, 104, 106, 109, 110, 113, 114], states=["running", "paused"] * 3 + ["paused"])
-        self.assertEqual(ex.hold, 30.0)                                                # 加到 30 毫秒为止（以前一直按这么久）
+        self.assertEqual((ex.gap, ex.hold), (25.0, 30.0))
 
     def test_same_key_mode_still_lengthens_the_gap_too(self):
         """同一个键按两下：两下还可能挨得太近被并成一下，间隔照旧加 8，之后每正常走一步收回 3（审计 C14）。"""
@@ -252,11 +247,11 @@ class StepGap(unittest.TestCase):
         self.assertEqual(ex.gap, 30.0)
         self.assertEqual(ex.hold, 15.5 + 9.0)
 
-    def test_hold_is_a_frame_and_a_half_plus_two(self):
-        """暂停键按住多久跟着渲染帧走（min_gap_ms 是一个渲染帧）：比一帧短游戏可能看不到，所以一个半帧再加 2 毫秒；
+    def test_the_short_hold_is_a_frame_and_a_half_plus_two(self):
+        """改短时按多久跟着渲染帧走（min_gap_ms 是一个渲染帧）：比一帧短游戏可能看不到，所以一个半帧再加 2 毫秒；
         最多 30 毫秒；key_hold_ms 是下限。"""
         def hold(**kw):
-            return self.stepper([101], **kw)[0].hold
+            return self.stepper([101], **kw)[0]._hold_short
         self.assertEqual(hold(), 15.5)                                                 # 120 / 144 帧：一帧按 9 毫秒算
         self.assertEqual(hold(min_gap_ms=17.0), 27.5)                                  # 60 帧，或读不到帧率
         self.assertEqual(hold(min_gap_ms=34.0), 30.0)                                  # 30 帧：封顶
@@ -293,10 +288,9 @@ class StepGap(unittest.TestCase):
         self.assertEqual(ex.gap, 9.0)
 
 
-class LearnedHold(unittest.TestCase):
-    """步进时暂停那一下游戏没认到：多走五帧以上，这一局就停了。学到的按住时间要记给以后每一局，不只是下一局。"""
-    GAME = dict(server="繁中服", fps=120, vsync=False, keys={"pauseBattle": "space"})
-
+class PauseKeyHold(unittest.TestCase):
+    """步进时暂停键按多久：默认 30 毫秒，不看读到的帧率（日服国际服设 120、实际没画到，真机 2026-12-18 三局都漏在这里）。
+    按久了一步走两帧的电脑改短并记住；按短了漏过的再也不改短。"""
     def setUp(self):
         from arkautoplay import cli
         self.cli = cli
@@ -309,85 +303,70 @@ class LearnedHold(unittest.TestCase):
         self.ax = make_axis("卡栏: 伊内丝\n282 部署 伊内丝 D5 右\n")
         self.logs = []
 
-    def new(self, game=None, **kw):
-        """和 build_run 一样开一局：读上次学到的。"""
-        ex = Executor(self.ax, None, FakeClock(), NullInput(), settings=Settings(**kw), log=self.logs.append, size=(1920, 1080),
-                      info={} if game is False else {"game_settings": dict(self.GAME, **(game or {}))})
+    def new(self, **kw):
+        """和 build_run 一样开一局：读上次记下的。"""
+        ex = Executor(self.ax, None, FakeClock(), NullInput(), settings=Settings(**kw), log=self.logs.append, size=(1920, 1080))
         ex.use_lags(self.cli.load_lags())
         ex.use_hold(self.cli.load_hold())
         return ex
 
-    def steps(self, ex, *replies):
-        """从第 280 帧步进到 282：每次确认读到什么照 replies 来。返回每一步暂停键按了多久。"""
+    def steps(self, ex, target, *replies):
+        """从第 280 帧步进到 target：每次确认读到什么照 replies 来。返回每一步暂停键按了多久，跑完存下学到的。"""
         it = iter(replies)
         ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
         ex._settle = lambda *_a, **_k: next(it)
         with mock.patch("arkautoplay.executor.precise_sleep") as wait:
-            ex._step_to(282, 280)
+            ex._step_to(target, 280)
+        self.cli.save_learned(ex)
         return [a.args[0] for a in wait.call_args_list][1::2]
 
-    def test_remembered_for_every_later_round(self):
+    def test_long_by_default_whatever_frame_rate_was_read(self):
+        for gap in (9.0, 17.0):
+            ex = self.new(min_gap_ms=gap)
+            self.assertEqual(self.steps(ex, 282, (281, "paused"), (281, "paused"), (282, "paused")), [30, 30, 30])
+        self.assertFalse(self.file.exists())                   # 正常步进什么都不记
+
+    def test_short_and_remembered_where_a_long_press_means_two_frames(self):
         ex = self.new()
-        # 真机 2026-12-18 三次都是这样：空一步，下一步没停住，补按以前已经走了 7 帧
-        self.assertEqual(self.steps(ex, (280, "paused"), (287, "running"), (288, "paused")), [15.5, 15.5])
-        self.assertEqual(ex.last_advs, [0, 8])
-        self.assertEqual((ex.last_rescue["running_at"], ex.last_rescue["hold_ms"]), (287, 15.5))
-        self.cli.save_learned(ex)
-        for _ in range(3):                                     # 打顺了也不忘：忘了的话隔一局又要废一局
+        held = self.steps(ex, 286, (282, "paused"), (284, "paused"), (285, "paused"), (286, "paused"))
+        self.assertEqual(held, [30, 30, 15.5, 15.5])           # 连着两次一步两帧就改短
+        self.assertEqual(ex._base_gap, 17)                     # 间隔照旧也收短
+        for _ in range(3):
             ex = self.new()
-            self.assertEqual(self.steps(ex, (281, "paused"), (282, "paused")), [24.5, 24.5])
-            self.assertEqual(ex.info["hold_seed"], 24.5)
-            self.cli.save_learned(ex)
-        self.steps(ex, (287, "running"), (288, "paused"))     # 还是没认到：再长，最多 30
-        self.cli.save_learned(ex)
-        self.assertEqual(self.new().hold, 30)
+            self.assertEqual(self.steps(ex, 281, (281, "paused")), [15.5])
+            self.assertEqual(ex.info["hold_kind"], "short")
 
-    def test_only_under_the_same_settings(self):
+    def test_once_short_was_missed_it_stays_long(self):
+        self.file.write_text('{"lags": [2, 2], "hold": "short"}', encoding="utf-8")
         ex = self.new()
-        self.steps(ex, (287, "running"), (288, "paused"))
-        self.cli.save_learned(ex)
-        self.assertEqual(self.new().hold, 24.5)
-        for why, kw in (("换区服", dict(game={"server": "国际服"})), ("换帧率", dict(game={"fps": 144})), ("开垂直同步", dict(game={"vsync": True})),
-                        ("读不到设置", dict(game=False)), ("换暂停键", dict(pause_key="f")), ("同一个键步进", dict(step_mode="same_key"))):
-            with self.subTest(why=why):
-                self.assertEqual(self.new(**kw).hold, 15.5)
-        self.assertEqual(self.new(min_gap_ms=17.0).hold, 27.5)                    # 默认就比学到的长：用默认
+        self.assertEqual(self.steps(ex, 282, (280, "paused"), (287, "running"), (288, "paused")), [15.5, 15.5])
+        self.assertEqual((ex.last_advs, ex.last_rescue["running_at"], ex.last_rescue["hold_ms"]), ([0, 8], 287, 15.5))
+        ex = self.new()
+        self.assertEqual(self.steps(ex, 284, (282, "paused"), (284, "paused")), [30, 30])   # 又连着两次一步两帧：不再改短
+        self.assertEqual((self.new().hold, self.cli.load_hold(), self.cli.load_lags()), (30, "long", [2, 2]))
 
-    def test_normal_steps_teach_nothing(self):
-        ex = self.new()
-        self.steps(ex, (280, "paused"), (281, "paused"), (281, "paused"), (282, "paused"))
-        self.assertIsNone(ex.hold_new)
-        self.cli.save_learned(ex)
-        self.assertFalse(self.file.exists())
+    def test_a_miss_while_already_long_teaches_nothing(self):
+        ex = self.new()                                        # 卡一下谁都可能漏；不能因此认定这台电脑是哪一种
+        self.steps(ex, 282, (287, "running"), (288, "paused"))
+        self.assertEqual((ex.hold, ex.hold_new, self.file.exists()), (30, None, False))
+        self.assertTrue(any("没认到" in (getattr(x, "brief", None) or "") for x in self.logs))
 
-    def test_forgotten_when_longer_means_two_frames_a_step(self):
-        ex = self.new()
-        self.steps(ex, (287, "running"), (288, "paused"))
-        ex._note_lag(2)
-        self.cli.save_learned(ex)
-        ex = self.new()
-        ex._settle = lambda *_a, _f=iter((282, 284)), **_k: (next(_f), "paused")
-        ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+    def test_same_key_stepping_keeps_the_short_press(self):
+        self.file.write_text('{"hold": "long"}', encoding="utf-8")
+        ex = self.new(step_mode="same_key")                    # 第一下按住的时间算进游戏跑的时间里
+        self.assertEqual((ex.hold, ex.hold_kind), (15.5, None))
         with mock.patch("arkautoplay.executor.precise_sleep"):
-            ex._step_to(284, 280)                              # 连着两次一步两帧：和按得久有关（第三台电脑）
-        self.assertEqual(ex.hold_new, {})
-        self.cli.save_learned(ex)
-        self.assertEqual((self.new().hold, self.cli.load_lags()), (15.5, [2]))    # 提前量照旧记着
+            it = iter(((282, "paused"), (284, "paused")))
+            ex._gate = lambda *_a, **_k: Reading(280, True, True, "orange_seal", time.perf_counter())
+            ex._settle = lambda *_a, **_k: next(it)
+            ex._step_to(284, 280)
+        self.assertIsNone(ex.hold_new)
 
-    def test_player_is_told_to_check_the_server_once(self):
-        ex = self.new()
-        self.steps(ex, (287, "running"), (288, "paused"))
-        said = [getattr(x, "brief", None) for x in self.logs if getattr(x, "brief", None)]
-        self.assertEqual(len(said), 1, said)
-        self.assertIn("繁中服、每秒 120 帧", said[0])
-
-    def test_junk_in_the_file_is_ignored(self):
-        key = ["繁中服", 120, False, "space", "two_keys"]
-        for junk in ("[]", '{"hold": 24.5}', '{"hold": {"ms": "24.5", "for": %s}}', '{"hold": {"ms": 500, "for": %s}}',
-                     '{"hold": {"ms": NaN, "for": %s}}', '{"hold": {"ms": true, "for": %s}}', '{"hold": {"ms": 5, "for": %s}}'):
+    def test_junk_and_the_old_format_are_ignored(self):
+        for junk in ("[]", '{"hold": 24.5}', '{"hold": {"ms": 24.5, "for": ["繁中服", 120, false, "space", "two_keys"]}}', '{"hold": "medium"}', '{"hold": ["long"]}'):
             with self.subTest(junk=junk):
-                self.file.write_text(junk.replace("%s", json.dumps(key)), encoding="utf-8")
-                self.assertEqual(self.new().hold, 15.5)
+                self.file.write_text(junk, encoding="utf-8")
+                self.assertEqual((self.new().hold, self.cli.load_hold()), (30, None))
 
 
 class NearGroups(unittest.TestCase):
@@ -1114,7 +1093,8 @@ class ScreenShowsThePauseLate(unittest.TestCase):
         self.assertEqual(len(scenes), 3)
         for name, sc in scenes.items():
             for lag in range(20, 125, 5):                      # 记录里没有按键时刻：按下到画面开始跑，20～120 毫秒都试
-                self.assertEqual(self.settle(sc["rows"], sc["gap_ms"] + 15.5 - lag), (sc["to"], "paused"), (name, lag))
+                for hold in (15.5, 30):                        # 松开以后才开始看：按短、按久都要认得出停住了
+                    self.assertEqual(self.settle(sc["rows"], sc["gap_ms"] + hold - lag), (sc["to"], "paused"), (name, lag, hold))
 
     def test_a_game_that_really_keeps_running_is_still_noticed(self):
         rows = [[i * 17.0, 100 + int(i * 17 / 33.3), 0] for i in range(60)]

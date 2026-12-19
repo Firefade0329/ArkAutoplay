@@ -33,6 +33,11 @@ MACHINES = {
 WRONG_SETTINGS = dict(hz=60, think=120, esc=(0, 6), space=(0, 4), show=(18, 26), sample=(16.5, 18.5), speed=1)
 
 
+# 第三台电脑：暂停键松开才生效，按多久游戏就多跑多久。真机日志（间隔 25）：按 30 毫秒每步跑 61 毫秒，按 15.5 跑 49；
+# 别的电脑按多久都一样，只等于间隔。上面那个“键盘晚到”是早先按延迟范围估的，也留着。
+ON_RELEASE = dict(hz=144, esc=(0, 6), space=(0, 4), show=(20, 28), sample=(16.5, 23.5), speed=1, release=True)
+
+
 class VT:
     """虚拟时间。perf_counter 每问一次走 1 微秒，忙等才出得来。"""
     strftime, localtime = staticmethod(REAL.strftime), staticmethod(REAL.localtime)
@@ -152,8 +157,12 @@ class SimInput(I.NullInput):
 
     def key(self, name, hold_ms=30, force=False):
         if name in self.pause_keys:
-            self._send(name, hold_ms / 1000)
-            self.g.vt.sleep(hold_ms / 1000)
+            late = self.g.m.get("release") and name != "esc"
+            if late:
+                self.g.vt.sleep(hold_ms / 1000)
+            self._send(name, 1.0 if late else hold_ms / 1000)
+            if not late:
+                self.g.vt.sleep(hold_ms / 1000)
 
     def key_down(self, name, tap=False, force=False):
         if name in self.held:
@@ -161,11 +170,14 @@ class SimInput(I.NullInput):
         self.held.add(name)
         if name in self.pause_keys:
             at = self.g.press("esc" if name == "esc" else "space")
-            self.down_at[name] = self.g.toggle(at), at - self.g.vt.now
+            wait = self.g.m.get("release") and name != "esc"
+            self.down_at[name] = None if wait else self.g.toggle(at), at - self.g.vt.now
 
     def key_up(self, name):
         super().key_up(name)
-        te, delay = self.down_at.pop(name, (None, 0))
+        te, delay = self.down_at.pop(name, (None, None))
+        if delay is not None and te is None:                  # 松开才生效的
+            self.g.toggle(self.g.vt.now + delay)
         if te is not None and name != "esc" and self.g.vt.now + delay < te:      # 松开了游戏还没画下一帧：这一下它看不到
             self.g.hist = [h for h in self.g.hist if h[0] != te]
             self.g.lost += 1
