@@ -226,6 +226,42 @@ class PackLogs(unittest.TestCase):
         self.assertIn("见 examples 文件夹里的说明", text[f"logs/{stem}.txt"])           # 普通词没被换掉
         self.assertIn("<本机路径>Shots", text[f"logs/{stem}.txt"])                     # 没点到名的盘符路径：兜底，只留最后一段
 
+    def test_only_run_logs_count_and_no_other_extensions_are_packed(self):
+        logs = self.root / "logs"
+        for name in ("panel-console.txt", "notes.txt", "private.json", self.new + ".png"):
+            (logs / name).write_text("unrelated", encoding="utf-8")
+        self.assertEqual([r["stem"] for r in feedback.list_runs(self.root)], [self.new, self.old])
+        res = feedback.pack(self.root, count=3, shots=False)
+        with zipfile.ZipFile(res["zip"]) as z:
+            self.assertNotIn(f"logs/{self.new}.png", z.namelist())
+            self.assertFalse(any(b"unrelated" in z.read(n) for n in z.namelist()))
+
+    def test_text_only_runs_and_step_tests_still_count(self):
+        logs = self.root / "logs"
+        for name in ("run-20261209-101010-dry.txt", "run-20261209-101011-watch.json", "step-test-20261209-101012.json"):
+            (logs / name).write_text("{}", encoding="utf-8")
+        names = self.names(feedback.pack(self.root, count=5))
+        self.assertIn("logs/run-20261209-101010-dry.txt", names)
+        self.assertIn("logs/run-20261209-101011-watch.json", names)
+        self.assertIn("logs/step-test-20261209-101012.json", names)
+
+    def test_log_links_and_linked_settings_are_not_packed(self):
+        logs = self.root / "logs"
+        js = logs / f"{self.new}.json"
+        original = Path.lstat
+
+        def fake_lstat(p):
+            info = original(p)
+            if p in (js, self.root / "side_pose.json"):
+                return mock.Mock(st_file_attributes=0, st_mode=info.st_mode, st_nlink=2)
+            return info
+
+        with mock.patch.object(Path, "lstat", fake_lstat):
+            names = self.names(feedback.pack(self.root))
+            self.assertIn(f"logs/{self.new}.txt", names)
+            self.assertNotIn(f"logs/{self.new}.json", names)
+            self.assertNotIn("work/side_pose.json", names)
+
     def test_count_run_filter_and_no_shots(self):
         res = feedback.pack(self.root, count=2, out=Path(self.tmp.name) / "two.zip")
         self.assertEqual(res["runs"], [self.new, self.old])

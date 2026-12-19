@@ -34,6 +34,7 @@ SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下
 RUN_MATCH_MAX = 20            # 按名字筛、没说要几次时最多打这么多次（一次带截图几兆，免得打出几百兆）
 SHOT_RUNS_KEPT = 5            # shots/ 里只留最近这么多次实战的截图文件夹（用户 2026-12-16：常用，截图越攒越大）
 _RUN_DIR = re.compile(r"run-[0-9]{8}-[0-9]{6}-live")
+_RUN_LOG = re.compile(r"run-[0-9]{8}-[0-9]{6}-(?:live|dry|watch)\.(?:txt|json)|step-test-[0-9]{8}-[0-9]{6}\.json")
 # Executor._save / _evidence。加新图时先在这里登记，未知文件一律不收、不清。
 _SHOT = re.compile(r"[0-9]{6}_(?:(?:cardbar|side|(?:card|swipe)_[0-9]+|(?:select|menu)_[01])\.png"
                    r"|(?:stop|error|crash)(?:\.png|_clock\.json))")
@@ -92,9 +93,10 @@ def list_runs(work_root):
     """logs/ 里的运行，新的在前：[{"stem", "files", "start", "end"}]。同名不同后缀的算一次。"""
     logs = Path(work_root) / "logs"
     by = {}
-    if logs.is_dir():
+    if _plain(logs, directory=True):
         for p in logs.iterdir():
-            if p.is_file():
+            # 先筛再分组。面板控制台不是一次运行，同名图片也不能随明细进包。
+            if _RUN_LOG.fullmatch(p.name) and _plain(p):
                 by.setdefault(p.stem, []).append(p)
     runs = []
     for stem, files in by.items():
@@ -266,7 +268,7 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
                     add_shot(p, r["stem"])
     for name in ROOT_FILES:                               # 面板设置、侧视标定。以前工作目录里所有小 .json 都放，
         p = work_root / name                              # 别人放在那里的文件也会被带走（第二次全量审计 C04）
-        if p.is_file() and p.stat().st_size < 1_000_000:
+        if _plain(p) and p.stat().st_size < 1_000_000:
             add(p, f"work/{name}")
 
     from arkautoplay import build_label
