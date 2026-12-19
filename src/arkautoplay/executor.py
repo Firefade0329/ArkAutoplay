@@ -680,9 +680,14 @@ class Executor:
                 self.log(f"  按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：没法确认游戏跑起来了；"
                          f"不停，接着等下一组（游戏要是真停着，手动按一下{self._pk()}）")
         elif st != "running":
-            why = f"按了{self._pk()}继续，时钟没在走（{st}，第 {f} 帧）：游戏可能还停着"
+            why = f"按了{self._pk()}继续，没能确认游戏正常运行（{st}，第 {f} 帧）"
         if why and not self.s.simple:
-            raise Abort(why + "，停下")
+            # 菜单开着时游戏可能在慢动作，时钟仍显示暂停。只改停下原因，不重按。
+            steps = self.report[-1]["steps"] if self.report else []
+            why += "，程序停下"
+            if steps and steps[-1].get("menu_after_diff", -1) >= self.s.menu_diff_limit:
+                why += "。请先看单位菜单是否还开着，游戏可能在慢动作"
+            raise Abort(why)
         if why:                                               # 简易模式：不停，接着等下一组的帧；游戏真停着时等待那里每 10 秒会说一句
             self.log(f"  简易模式：{why}；不停，接着等下一组（游戏要是真停着，手动按一下{self._pk()}）")
         r = self._read()

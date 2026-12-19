@@ -295,6 +295,23 @@ class Gate(unittest.TestCase):
             ex._resume()
         self.assertEqual(fw.sent, [])
 
+    def test_resume_after_menu_warning_does_not_say_the_game_is_still(self):
+        # 4302 帧按技能，画面没恢复。继续后时钟仍报暂停，但已经读到 4303。
+        for steps, menu in (([{"menu_after_diff": 0.573}], True),
+                            ([{"menu_after_diff": 0.009}], False),
+                            ([{"menu_after_diff": 0.573}, {}], False)):
+            with self.subTest(steps=steps):
+                ex, fw = self.ex_with(LiveStub(4302, True, "orange_seal"))
+                ex._cur = 4302
+                ex.report.append({"steps": steps})
+                ex._settle = lambda *a, **kw: (4303, "paused")
+                with self.assertRaises(inputs.Abort) as caught:
+                    ex._resume()
+                self.assertEqual(fw.sent, [(GAME, "key", "space")])
+                self.assertEqual("单位菜单" in str(caught.exception), menu)
+                self.assertIn("4303", str(caught.exception))
+                self.assertNotIn("没在走", str(caught.exception))
+
     def test_no_resume_when_already_running(self):
         ex, fw = self.ex_with(StubClock(Reading(100, False, True, "orange_seal", time.perf_counter())))
         ex._cur = 100
