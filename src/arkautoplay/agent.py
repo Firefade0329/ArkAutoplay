@@ -5,6 +5,8 @@
 指令文件：agent/cmd-<编号>.json，一份一个指令，按文件名顺序做，一次只做一个。
   {"do": "restart"}
   {"do": "run", "axis": "七人.txt", "from": 63, "resume": true, "exit_at_pause": true, "stop_at": 70, "slow_drag": true}
+  {"do": "run", "axis": "七人.txt", "restart": true, "exit_at_pause": true}   同一个程序里先重开、马上从第 1 组打
+  （从头打、不带 restart 时加 --no-skip：开始时已经过了第 1 组就停，不跳着打）
   {"do": "shot"}                       截图，存到 agent/shots/<编号>.png
   {"do": "clock", "seconds": 5}        读几秒时钟（1～30 秒）
 只认这几种、这几个字段；轴只能是 axes/ 文件夹里的文件名（不带路径）。别的一律拒绝，不执行。
@@ -28,7 +30,7 @@ from pathlib import Path
 
 POLL_S = 0.5
 NAME_RE = re.compile(r"^cmd-([A-Za-z0-9_-]{1,40})\.json$")
-RUN_KEYS = {"do", "axis", "from", "resume", "exit_at_pause", "stop_at", "slow_drag"}
+RUN_KEYS = {"do", "axis", "from", "resume", "exit_at_pause", "stop_at", "slow_drag", "restart"}
 
 
 class Rejected(ValueError):
@@ -85,6 +87,12 @@ def build_argv(cmd, cid, folder, axis_dir):
         s = _int(cmd, "stop_at", 2, 10000)
         if f is not None:
             argv += ["--from", str(f)]
+        if _bool(cmd, "restart"):
+            if f is not None:
+                raise Rejected("restart（先重开）只能从第 1 组打，不能和 from 一起用")
+            argv.append("--restart-first")
+        elif f is None:
+            argv.append("--no-skip")                       # 从头打：开始时已经过了第 1 组就停，不跳着打
         if s is not None:
             argv += ["--stop-at", str(s)]
         for k, flag in (("resume", "--resume"), ("exit_at_pause", "--exit-at-pause"), ("slow_drag", "--slow-drag")):

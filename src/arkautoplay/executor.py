@@ -208,6 +208,7 @@ class Settings:
     # —— 本机实验（Claude 用命令行自动打，到关键点停下回报）——
     exit_at_pause: bool = False     # 轴里的“暂停”：不等玩家继续，游戏留在暂停、程序退出（命令行 --exit-at-pause）
     stop_at: int = -1               # 跑到这一组（从 0 数）的帧就停住、不做这一组、退出（命令行 --stop-at 从 1 数）；-1 = 不停
+    no_skip: bool = False           # 开始时已经过了第 1 组就停下，不跳着打（命令行 --no-skip；--restart-first 带上）
     resume_paused: bool = False     # 开始时游戏停着、离第一组还远：自己按暂停键继续（命令行 --resume；接着关键点往下打用）
 
 
@@ -1682,6 +1683,8 @@ class Executor:
         start = 0
         while start < n and self.target_of(self.groups[start][0]) < cur:
             start += 1
+        if start and self.s.no_skip:
+            raise Abort(f"开始时已经是第 {cur} 帧，过了第 1 组（第 {self.target_of(self.groups[0][0])} 帧）：不跳着打，停下", "missed")
         if start and self.s.again:
             raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行", "missed")
         if start:

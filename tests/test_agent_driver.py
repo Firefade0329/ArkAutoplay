@@ -141,6 +141,14 @@ class Checkpoints(unittest.TestCase):
         rep2, _, _ = t.run(start_group=3)
         self.assertIn("1200 帧的整数倍", rep2["result"])
 
+    def test_no_skip_stops_when_first_group_passed(self):
+        """从头打（--no-skip / --restart-first）：开始时已经过了第 1 组就停下，不跳过（真机 2026-12-19：伊内丝那组被跳过）。"""
+        t = Table(self.path, seed=13)
+        t.vt.now += 8.0                                             # 开局 2.5 秒后开打，再跑 5.5 秒：过了第 90 帧
+        rep, _, logs = t.run(no_skip=True, exit_at_pause=True)
+        self.assertEqual(rep["end"], "missed", (rep["result"], logs[-4:]))
+        self.assertIn("不跳着打", rep["result"])
+
     def test_pause_in_axis_still_waits_for_the_player_without_the_flag(self):
         """不加 --exit-at-pause：照旧等玩家继续（这里没人继续，急停把它停下）。"""
         t = Table(self.path, seed=3)
@@ -632,6 +640,20 @@ class AgentFiles(unittest.TestCase):
         ag.serve(once=True)
         done = [e for e in self.events() if e.get("event") == "done"][0]
         self.assertEqual(done["exit"], 1)
+
+    def test_run_from_start_restart_and_no_skip(self):
+        ag = self.agent()
+        (self.axes / "a.txt").write_text("x", encoding="utf-8")
+        self.put("1", {"do": "run", "axis": "a.txt", "restart": True, "exit_at_pause": True})
+        self.put("2", {"do": "run", "axis": "a.txt"})
+        self.put("3", {"do": "run", "axis": "a.txt", "restart": True, "from": 5})
+        ag.serve(once=True)
+        self.assertEqual(self.calls[0][-2:], ["--restart-first", "--exit-at-pause"])
+        self.assertIn("--no-skip", self.calls[1])
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue((self.dir / "cmd-3.rejected").exists())
+        a1 = cli.main.__globals__["argparse"]                      # 参数真的认得
+        self.assertTrue(a1)
 
     def test_argv_parses_in_cli(self):
         self.assertEqual(cli.main(["agent"]), 2)                     # 不加 --live 不开

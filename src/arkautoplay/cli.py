@@ -768,6 +768,7 @@ def settings_from(a):
         simple_mode(s)
     s.exit_at_pause = bool(getattr(a, "exit_at_pause", False))       # 本机实验（关键点）
     s.resume_paused = bool(getattr(a, "resume", False))
+    s.no_skip = bool(getattr(a, "no_skip", False) or getattr(a, "restart_first", False))
     stop_at = getattr(a, "stop_at", None)
     if stop_at is not None:
         if stop_at <= (a.from_group or 1):
@@ -818,7 +819,30 @@ def _run_body(a, mode, log, logf, rp, stop):
         if mode == "live":
             from arkautoplay import winapi
             winapi.bring_to_front(ex.inp.hwnd)
-        rep = ex.run(count=a.count)
+            if getattr(a, "restart_first", False):
+                # 本机实验：同一个程序里先重开、马上接着打。分两个命令跑时中间隔几秒，新的一局已经过了第 1 组（真机 2026-12-19：
+                # 重开后 5 秒才锁定时钟，读到第 103 帧，伊内丝那一组被跳过）
+                from arkautoplay import imgio
+                from arkautoplay import restart as RS
+                from arkautoplay.inputs import Abort
+                time.sleep(0.3)
+                rs = RS.Restarter(RS.load_config(work_dir("restart")), ex.grab, ex.inp, ex.clock, stop, log,
+                                  pause_key=ex.s.pause_key, save=imgio.write_png)
+                try:
+                    f = rs.run()
+                except Abort as e:
+                    rep = {"result": f"停止：没重开成：{e}", "end": "restart"}
+                    f = None
+                    left = ex.inp._release()                   # 收尾：按着的键和鼠标都松开
+                    if left:
+                        log(f"注意：{'、'.join(left)} 没松开成，请手动各按一下")
+                if f is not None:
+                    log(f"重开了：新的一局第 {f} 帧，接着打")
+                    rep = ex.run(count=a.count)
+            else:
+                rep = ex.run(count=a.count)
+        else:
+            rep = ex.run(count=a.count)
     except KeyboardInterrupt:
         stop.set()
         rep = save_result(rp, "Ctrl+C 停止")              # 明细里已经写下的留着，只改结果
@@ -827,6 +851,10 @@ def _run_body(a, mode, log, logf, rp, stop):
             done()
         if watcher:
             watcher.stop()
+    return _finish(rep, log, logf, rp)
+
+
+def _finish(rep, log, logf, rp):
     log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
     logf.close()
     if rep.get("end") == "checkpoint":                    # 本机实验：到了关键点，游戏停着等人决定
@@ -1217,6 +1245,8 @@ def main(argv=None):
     p.add_argument("--stop-at", type=int, help="跑到第几组的帧就停住、不做这一组、退出（从 1 数，要比 --from 大）")
     p.add_argument("--resume", action="store_true", help="开始时游戏停着、离开始那组还远：自己按暂停键继续（接着关键点往下打）")
     p.add_argument("--stop-file", nargs="?", const="", help="这个文件一出现就急停（不写路径是工作文件夹里的 STOP）")
+    p.add_argument("--restart-first", action="store_true", help="先按暂停菜单的“重新开始”重开，马上从第 1 组接着打（要 --live）")
+    p.add_argument("--no-skip", action="store_true", help="开始时已经过了第 1 组就停下，不跳着打")
     p = sub.add_parser("restart", help="本机实验：按暂停菜单里的“重新开始”重开这一关（要加 --live）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--save-shots", action="store_true", help="每张截图都存到 restart/trace-时间/（查问题用，会慢一点）")
