@@ -571,3 +571,22 @@ class TraceRecordsOpenBranch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StretchedSealReanchor(unittest.TestCase):
+    """ArkAutoplay device log 2026-12-20 03:21:18 (pc_1080p, 1X): an effect stretched the seal reading
+    by ~4 px. A re-anchor branch went 3857 -> 3865 in 85 ms and confirmed (6 frames ahead of time),
+    the DP bar carried on to 3880, and the true re-anchor then stepped back to 3876."""
+
+    def test_no_step_back_and_on_the_time_line(self) -> None:
+        sc = json.loads((DATA / "seal_stretched_reanchor_1080p.json").read_text(encoding="utf-8"))
+        rows = sc["rows"]
+        got = [f for f, _ in feed(rows, sc["height"], sc["start"]["cyc"], sc["start"]["dir"])]
+        self.assertTrue(all(b >= a for a, b in zip(got, got[1:])), "frame stepped back")
+        times = [r[0] + (r[1] - r[0]) * (k / (r[2] - 1) if r[2] > 1 else 0.0) for r in rows for k in range(r[2])]
+        t0 = next(t for t, r in zip(times, [r for r in rows for _ in range(r[2])]) if r[6] == 3856)
+        for t, f in zip(times, got):
+            if t >= t0:  # 1X: 30 frames per second from the last clean read (3856)
+                self.assertLessEqual(f, 3856 + int((t - t0) * 30) + 2, f"ahead of time at {t:.3f}")
+        self.assertEqual(got[-1], rows[-1][6])  # back on the device's (correct) line afterwards
+

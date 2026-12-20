@@ -527,9 +527,28 @@ class MonotonicSolver:
         min_distinct = min(3, max(2, self.confirm_advance))
         normal_lock = self.net_advance >= self.confirm_advance and self._pending_distinct_px >= min_distinct
         locked = normal_lock or fast_peak_lock or fast_falling_lock or fast_hint_lock
+        if locked and self._branch_outran_time():
+            return False
         if locked and not fast_hint_lock and self._reanchor_too_far_ahead(best, hint_frame):
             return False
         return locked
+
+    def _branch_outran_time(self) -> bool:
+        """The pending branch claims more frames than wall time since it started allows.
+
+        The confirmation thresholds count frames the branch claims, not time, so a reading that
+        an effect stretches by a few px reaches them in one tick (device 2026-12-20 03:21:18: 8
+        frames in 85 ms, re-anchored 6 ahead, later corrected 4 back). Same bound as synced
+        tracking: the start pixel's own frame span, <= 65 fps of elapsed time, plus 1 frame jitter.
+        """
+        if not self._has_wall_clock or self._pending_start_fill is None:
+            return False
+        if self._pending_rising:
+            slack = max(0, self.lut.rise_pixel_span(self._pending_start_fill) - 1)
+        else:
+            slack = 1
+        room = slack + int(self._pending_age_s * SYNC_PHYS_FPS) + SYNC_PHYS_JITTER_FRAMES
+        return self.net_advance > room
 
     def _reanchor_too_far_ahead(self, best: TentativeSolution, hint_frame: int | None) -> bool:
         if not self._hint_tracking or hint_frame is None or self._anchor_frame is None:
