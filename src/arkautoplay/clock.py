@@ -99,18 +99,24 @@ class SealClock:
             return
         period = 1.0 / float(self.hz or profile.capture.target_hz or 60.0)
         self.log(Detail(f"时钟：配置 {profile.name}，截图后端 {getattr(backend, 'name', '?')}"))
-        base_rows = getattr(backend, "rois", ())
-        active = None
+        # 分辨印章条涨落的那几行（费用尺 direction_cue）只在刚读钟、还没认准时才取。一直取的话，慢的那 5% 截图
+        # 从 3 毫秒变成 8～18 毫秒（2026-12-20 量的），暂停会跟着晚
+        from ark_costruler.capture.registry import _direction_cue_rois
+        rows = tuple(getattr(backend, "rois", ()) or ())
+        cue = _direction_cue_rois(profile) if rows else []
+        base_rows = tuple(r for r in rows if r not in cue)
+        cue_rows = tuple(r for r in rows if r in cue)
+        active = (None, True)                                 # 现在取的是哪几行：（耐久取样，要不要看涨落）
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
                 try:
                     probe = self.life_probe
-                    if probe is not active:
-                        # WGC 只取扫描线，在截图线程内切换。关掉检查点恢复原取样量。
-                        if base_rows:
-                            backend.rois = base_rows + (probe.rows if probe else ())
-                        active = probe
+                    want = (probe, bool(cue_rows) and self.engine.clock.wants_direction_cue)
+                    if rows and want != active:
+                        # WGC 只取扫描线，在截图线程内切换。关掉检查点、认准涨落以后恢复原取样量。
+                        backend.rois = base_rows + (cue_rows if want[1] else ()) + (probe.rows if probe else ())
+                        active = want
                     life = None
                     if probe is None:
                         snap = self.engine.tick()

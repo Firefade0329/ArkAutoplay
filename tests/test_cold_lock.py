@@ -48,6 +48,43 @@ class ColdLock(unittest.TestCase):
                     self.assertFalse(trace["dir_open"])
                     self.assertIsNone(trace["alt_F"])
 
+    def grabs(self, scene, hide=False, gone=()):
+        """照真的截图线程跑 6 张图，返回每次截了几行。gone 里的那几张不在战斗中。"""
+        be = SimpleNamespace(name="wgc", start=lambda: None, stop=lambda: None)
+        n, image = [], self.images[scene]
+
+        def grab():
+            rois, i = be.rois, len(n)
+            n.append(len(rois))
+            if i == 5:
+                ck._stop.set()
+
+            def sample(roi):
+                if roi not in rois or i in gone or (hide and roi.height == 1):
+                    return []
+                raw = base64.b64decode(self.fx["rows"][image[self.ids[roi]]])
+                return list(zip(raw[::3], raw[1::3], raw[2::3]))
+            return Frame(width=1920, height=1080, timestamp_s=1 + i, row_sampler=sample)
+
+        def backend(**kwargs):
+            be.rois, be.grab_frame = kwargs["rois"], grab
+            return be
+        ck = SealClock(profile="pc_1080p", backend="wgc", hz=1000, log=lambda *_: None)
+        with mock.patch.dict(registry.BACKEND_CLASSES, {"wgc": backend}):
+            ck._run()
+        self.assertIsNone(ck.error)
+        return n
+
+    def test_direction_rows_are_dropped_once_the_direction_is_known(self):
+        """多截那几行会让一部分截图慢好几毫秒，认准以后整局都不该再截。"""
+        full, few = 14, 6
+        self.assertEqual(self.grabs("paused_falling_601"), [full] + [few] * 5)
+        self.assertEqual(self.grabs("paused_falling_601", hide=True), [full] * 6)      # 看不清的时候接着看
+
+    def test_direction_rows_come_back_for_the_next_battle(self):
+        n = self.grabs("paused_falling_601", gone=(2, 3, 4))
+        self.assertEqual((n[0], n[1], n[-1]), (14, 6, 14), n)
+
     def test_missing_rows_leave_two_possibilities_in_trace(self):
         frame, trace = self.read("wgc", "paused_falling_601", hide=True)
         self.assertEqual(frame, 580)

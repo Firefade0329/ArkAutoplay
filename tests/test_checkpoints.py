@@ -15,6 +15,7 @@ from arkautoplay.axis import Axis, Step
 from arkautoplay.clock import Reading, SealClock
 from arkautoplay.executor import Executor, Settings
 from arkautoplay.inputs import Abort, NullInput
+from ark_costruler.config import resolve_profile
 from ark_costruler.types import Frame
 
 
@@ -355,7 +356,7 @@ class GuardFlow(unittest.TestCase):
         engine.step_frame.side_effect = step
         engine.tick.side_effect = done
         backend.grab_frame.return_value = Frame(width=1920, height=1080, timestamp_s=1.0, pixel_format="rgb", pixels=self.battle)
-        ck._build = lambda: (SimpleNamespace(name="test"), backend, engine)
+        ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
         ck._run()
         self.assertEqual(observed, [1])
         self.assertIsNone(ck.latest().life)

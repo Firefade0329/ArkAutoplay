@@ -293,9 +293,17 @@ class OrangeClock:
             return self._configured_hz, min(dt, 10.0)
         return 1.0 / dt, dt
 
+    @property
+    def wants_direction_cue(self) -> bool:
+        """Whether the next tick reads the bar's look: before the first lock, or while its branch is unproven.
+
+        Backends that copy single scanlines may leave the cue rows out while this is False.
+        """
+        return self.solver.current_total_frame is None or self.solver.direction_open
+
     def _direction_hint(self, frame: Frame) -> Direction | None:
         """Rising/falling from the bar's look, read only while the anchor's branch is unproven."""
-        if self.solver.current_total_frame is not None and not self.solver.direction_open:
+        if not self.wants_direction_cue:
             return None
         alt = self.profile.alt_ui_scale
         cfg = alt.direction_cue if (self._active_ui_scale_is_alt and alt is not None) else self.profile.direction_cue
