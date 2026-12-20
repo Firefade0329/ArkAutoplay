@@ -631,6 +631,43 @@ def start_stop_watcher(stop, settings, hwnd, log):
     return w
 
 
+def watch_stop_file(path, stop, log):
+    """文件只读。单独轮询，文件系统卡住时不能耽误 15 毫秒一次的键鼠急停。"""
+    def reason():
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return ""
+        except (OSError, ValueError) as e:
+            return f"无法检查停止文件（{e}）"
+        return "停止文件已存在"
+
+    why = reason()
+    if why:
+        raise SystemExit(f"{why}，请核对后再启动")
+    if not path.parent.is_dir():
+        raise SystemExit("停止文件所在的目录不存在或无法访问")
+    quit_event = threading.Event()
+
+    def poll():
+        while not quit_event.is_set() and not stop.is_set():
+            why = reason()
+            if why and not quit_event.is_set():
+                stop.set()
+                log(f"急停：{why}")
+                return
+            quit_event.wait(0.05)
+
+    thread = threading.Thread(target=poll, name="stop-file", daemon=True)
+    log("建立指定的停止文件也会急停，程序不会删除它")
+    thread.start()
+
+    def close():
+        quit_event.set()
+        thread.join(timeout=0.2)
+    return close
+
+
 def _learned():
     """这台电脑上学到的东西（工作文件夹的 lead.json，换新版时跟着一起拷）：lags 是上一局最后几次的暂停延迟（帧），
     hold 是步进时暂停键该按久还是按短（long / short，试出来过才有）。没有或读不懂就是空的。"""
@@ -800,15 +837,19 @@ def cmd_run(a):
 def _run_body(a, mode, log, logf, rp, stop):
     from arkautoplay.executor import save_result
     watcher = None
+    close_file_watch = None
     rep = {"result": "没开始"}
     done = None
     try:
+        if a.stop_file is not None:
+            path = Path(a.stop_file) if a.stop_file else work_dir() / "STOP"
+            close_file_watch = watch_stop_file(path, stop, log)
         hwnd = _find_window() if mode != "dry" else None
         ex, done = build_run(a.axis, mode, settings_from(a), log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp)
         if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
-        if mode == "live":
+        if mode == "live" and not stop.is_set():
             from arkautoplay import winapi
             winapi.bring_to_front(ex.inp.hwnd)
         rep = ex.run(count=a.count)
@@ -820,6 +861,8 @@ def _run_body(a, mode, log, logf, rp, stop):
             done()
         if watcher:
             watcher.stop()
+        if close_file_watch:
+            close_file_watch()
     log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
     logf.close()
     return 0 if rep.get("result") in ("完成", "停止报轴") else 1
@@ -1126,6 +1169,7 @@ def main(argv=None):
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
     p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
+    p.add_argument("--stop-file", nargs="?", const="", metavar="路径", help="出现这个文件就急停，已有则不开跑。省略路径用工作目录的 STOP")
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")
