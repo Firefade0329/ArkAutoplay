@@ -222,35 +222,36 @@ class Checkpoints:
         ex._check_stop()
         ex.inp.click(*gear_point(img, ui))
         ex.log(f"第 {current.frame} 帧，耐久 3 → {r.life}，已点齿轮，核对重开菜单")
-        self._restart(ui)
+        click_restart(ex, ui, self.probe.size, self.allowed)
+        self.detail["restart_clicked"] = True
+        raise Abort("已点“重新开始”，等待确认下一局", "battle_over")
 
-    def _restart(self, ui):
-        # 系统菜单切掉了战斗时钟，只有这一次菜单点击以连续两张菜单图代替战斗读数。
-        # 每次移动、按下、松开仍由 PcInput 检查前台与急停，失败绝不连点或点继续。
-        ex = self.ex
-        deadline = time.perf_counter() + 1.8
-        seen = None
-        while time.perf_counter() < deadline:
-            ex._sleep(65)
-            t = time.perf_counter()
-            if not self.allowed():
+
+def click_restart(ex, ui, size, allowed):
+    # 系统菜单切掉了战斗时钟，只有这一次菜单点击以连续两张菜单图代替战斗读数。
+    # 每次移动、按下、松开仍由 PcInput 检查前台与急停，失败绝不连点或点继续。
+    deadline = time.perf_counter() + 1.8
+    seen = None
+    while time.perf_counter() < deadline:
+        ex._sleep(65)
+        t = time.perf_counter()
+        if not allowed():
+            break
+        img = ex.grab_menu() if ex.grab_menu else ex._shot()
+        if img is None and ex.grab_menu:
+            seen = None
+            continue
+        if img is None or img.shape[:2] != size[::-1]:
+            break
+        # 还在战斗、钟没有继续刷新时，不能只凭一张像菜单的截图往屏幕中央点。
+        r = ex.clock.latest()
+        matches = (not r.in_battle and r.source == "idle" and time.perf_counter() - r.t <= ex.s.fresh_s
+                   and restart_visible(img, ui))
+        if seen is not None and matches and r.t > seen:
+            ex._check_stop()
+            if not allowed() or time.perf_counter() > min(deadline, min(t, r.t) + ex.s.fresh_s):
                 break
-            img = ex.grab_menu() if ex.grab_menu else ex._shot()
-            if img is None and ex.grab_menu:
-                seen = None
-                continue
-            if img is None or img.shape[:2] != self.probe.size[::-1]:
-                break
-            # 还在战斗、钟没有继续刷新时，不能只凭一张像菜单的截图往屏幕中央点。
-            r = ex.clock.latest()
-            matches = (not r.in_battle and r.source == "idle" and time.perf_counter() - r.t <= ex.s.fresh_s
-                       and restart_visible(img, ui))
-            if seen is not None and matches and r.t > seen:
-                ex._check_stop()
-                if not self.allowed() or time.perf_counter() > min(deadline, min(t, r.t) + ex.s.fresh_s):
-                    break
-                ex.inp.click(*restart_point(img, ui))
-                self.detail["restart_clicked"] = True
-                raise Abort("已点“重新开始”，等待确认下一局", "battle_over")
-            seen = r.t if matches else None
-        raise Abort("未能确认重开菜单或许可已失效，没有点重新开始，请手动核对", "step")
+            ex.inp.click(*restart_point(img, ui))
+            return
+        seen = r.t if matches else None
+    raise Abort("未能确认重开菜单或许可已失效，没有点重新开始，请手动核对", "step")

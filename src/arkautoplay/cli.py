@@ -2,7 +2,7 @@
 
 不发输入的：selftest、check、grid-guess、convert、map、demo、probe、calib-side、shot、clock、
 run（不加 --live 时是“报轴”：只提示、不发输入；加 --dry 是离线演练）。
-会发输入的只有：run --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
+会发输入的只有：run --live、restart --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
 以及面板里选“实战”点开始。
 """
 from __future__ import annotations
@@ -619,6 +619,10 @@ def _apply_game_keys(settings, g, log, info):
     if info is not None:
         info["game_settings"] = {"server": g["server"], "keys": k, "source": g.get("source"), "fps": g["fps"],
                                  "vsync": g["vsync"]}
+        if settings.again:
+            menu = {name: key for name, key in g.get("all_keys", {}).items() if "battleLeftPopup" in name}
+            info["menu_v"] = (menu.get("battleLeftPopup") == "v" and set(menu.values()) == {"v"}
+                              and "v" not in k.values() and settings.stop_key.lower() != "v")
 
 
 def start_stop_watcher(stop, settings, hwnd, log):
@@ -712,9 +716,12 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     from arkautoplay import inputs
     from arkautoplay.executor import Executor
     names = Names.default()
-    ax = axis if axis is not None else _load_axis(axis_path, names)
-    stage = load_stage(ax.level_id)
-    errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
+    if mode == "restart":                              # 独立重开不运行轴，复用同一套时钟、输入和收尾
+        ax, stage, errs, warns = AX.Axis([]), None, [], []
+    else:
+        ax = axis if axis is not None else _load_axis(axis_path, names)
+        stage = load_stage(ax.level_id)
+        errs, warns = check_axis(ax, stage, names, simple=bool(getattr(settings, "simple", False)))
     for w in warns:
         log(Detail("提示：" + w))
     if errs:
@@ -766,11 +773,12 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         inp = inputs.PcInput(hwnd, armed=True, stop_event=stop_event)
         # 每次实战的截图放自己的文件夹（和日志同名）；收尾时 shots/ 里只留最近 SHOT_RUNS_KEPT 次的（用户 2026-12-16）
         shots = work_dir("shots") / report_path.stem if report_path is not None else work_dir("shots")
-        if report_path is not None:
+        if report_path is not None and mode != "restart":
             from arkautoplay.feedback import prune_shots
             cleanup.append(lambda: prune_shots(shots.parent))  # 收尾时做：这时 ex.run 已经结束，停下截图写完了
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
-                      side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
+                      side_pose=load_side_pose(w, h, log, ax.level_id) if mode != "restart" else None,
+                      size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
         ex.grab_menu = g.grab_fresh
         ex.use_lags(load_lags())
@@ -792,6 +800,10 @@ def _run_all(cleanup):
 
 def settings_from(a):
     from arkautoplay.executor import Settings
+    if a.cmd == "restart":
+        return Settings(ui_percent=a.ui, stop_key=a.stop_key or saved_stop_key(), server=a.server or chosen_server(), again=True)
+    if a.restart_first and (a.dry or not a.live or a.resume or a.from_group not in (None, 1) or a.clock != "seal"):
+        raise SystemExit("--restart-first 只用于内置印章时钟实战，必须从头开始，不能和 --resume 一起用")
     s = Settings(ui_percent=a.ui, lead=a.lead, frame_offset=a.offset, max_late=a.max_late,
                  start_group=max(0, (a.from_group or 1) - 1), select_mode=a.select, step_mode=a.step_mode,
                  stop_key=a.stop_key or saved_stop_key(), server=a.server or chosen_server(), menu_check=a.menu_check)
@@ -808,7 +820,8 @@ def settings_from(a):
         simple_mode(s)
     s.exit_at_pause = a.exit_at_pause
     s.stop_at = a.stop_at or 0
-    s.no_skip = a.no_skip
+    s.again = a.restart_first
+    s.no_skip = a.no_skip or a.restart_first
     s.resume = a.resume
     if s.resume and (a.dry or not a.live or s.start_group < 1 or a.clock != "seal"):
         raise SystemExit("--resume 只用于内置印章时钟实战，要用 --from 指定存档中的下一组（第 2 组或以后）")
@@ -827,6 +840,11 @@ def settings_from(a):
 
 def cmd_run(a):
     mode = "dry" if a.dry else ("live" if a.live else "watch")
+    if a.cmd == "restart":
+        if not a.live:
+            print("重开会操作游戏，需要明确加 --live")
+            return 2
+        mode = "restart"
     logs = work_dir("logs")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     logf = (logs / f"run-{stamp}-{mode}.txt").open("w", encoding="utf-8")
@@ -841,7 +859,8 @@ def cmd_run(a):
     stop = threading.Event()
     from arkautoplay import build_label
     log(f"ArkAutoplay {build_label()}")
-    log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "报轴（读真时钟，只提示，不发任何输入；Ctrl+C 停）", "live": "实战（会发键鼠）"}[mode])
+    log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "报轴（读真时钟，只提示，不发任何输入；Ctrl+C 停）",
+         "live": "实战（会发键鼠）", "restart": "重开当前关卡（会发键鼠）"}[mode])
     try:
         return _run_body(a, mode, log, logf, rp, stop)
     except SystemExit as e:                               # 开跑前就拒绝了（键位、急停键……）：原因也写进日志文件
@@ -851,6 +870,21 @@ def cmd_run(a):
     finally:
         if not logf.closed:
             logf.close()
+
+
+def _restart_allowed(ex, a):
+    """主动重开前后复核轴和键位，不能拿旧的配置去操作新一局。"""
+    import hashlib
+    from arkautoplay import gamesettings
+    old = ex.info.get("game_settings")
+    if not old or (a.server is None and chosen_server() != ex.s.server):
+        return False
+    if a.axis and hashlib.sha256(Path(a.axis).read_bytes()).hexdigest() != ex.axis.sha256:
+        return False
+    g = gamesettings.read(ex.inp.hwnd, ex.s.server)
+    return (g and not g.get("ambiguous") and g["server"] == old["server"] and g["keys"] == old["keys"]
+            and not stop_key_problem(ex.s.stop_key, ex.s, _game_keys(g))
+            and (not ex.info.get("menu_v") or g.get("all_keys", {}).get("battleLeftPopup") == "v"))
 
 
 def _run_body(a, mode, log, logf, rp, stop):
@@ -871,10 +905,23 @@ def _run_body(a, mode, log, logf, rp, stop):
             ex.resume_file = work_dir() / "checkpoint.json"
         if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
-        if mode == "live" and not stop.is_set():
+        if mode in ("live", "restart") and not stop.is_set():
             from arkautoplay import winapi
             winapi.bring_to_front(ex.inp.hwnd)
-        rep = ex.run(count=a.count)
+        if mode == "restart" or a.restart_first:
+            from arkautoplay import restart
+            from arkautoplay.inputs import Abort
+            try:
+                restart.perform(ex, lambda: _restart_allowed(ex, a))
+            except (Abort, OSError) as e:
+                rep = {"result": f"重开停止：{e}", "end": "restart", "info": ex.info}
+            else:
+                rep = {"result": "完成", "end": "done", "info": ex.info} if mode == "restart" else ex.run(count=a.count)
+            if mode == "restart" or rep.get("end") == "restart":
+                from arkautoplay.executor import save_report
+                save_report(rp, rep)
+        else:
+            rep = ex.run(count=a.count)
     except KeyboardInterrupt:
         stop.set()
         rep = save_result(rp, "Ctrl+C 停止")              # 明细里已经写下的留着，只改结果
@@ -1198,6 +1245,14 @@ def main(argv=None):
     p.add_argument("--stop-at", type=int, metavar="N", help="到第 N 组的帧就停，不做这一组（从 1 数，退出码 3）")
     p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
     p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")
+    p.add_argument("--restart-first", action="store_true", help="在原局主动重开，确认新局后从第 1 组开始（要加 --live）")
+    p = sub.add_parser("restart", help="只重开当前关卡，确认开局后退出（要加 --live）")
+    p.set_defaults(axis=None, dry=False, clock="seal", speed=1.0, fpd=None)
+    p.add_argument("--live", action="store_true")
+    p.add_argument("--ui", type=int, choices=(90, 100), default=90)
+    p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"))
+    p.add_argument("--stop-key", help=STOP_KEY_HELP)
+    p.add_argument("--stop-file", nargs="?", const="", metavar="路径")
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")
@@ -1219,7 +1274,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
-          "run": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
+          "run": cmd_run, "restart": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
     try:
         return fn(a)
     except AX.AxisError as e:

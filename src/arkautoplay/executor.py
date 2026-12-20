@@ -427,6 +427,10 @@ class Executor:
             self._status(frame=r.frame, source=r.source)
             if self.s.resume and time.perf_counter() - t0 > 5:
                 raise Abort("续跑时没有锁定原局暂停画面，请手动核对")
+            if self.s.again and "restart" in self.info and not (
+                    r.in_battle and r.source == "orange_seal" and r.frame is not None
+                    and 0 <= r.frame <= OPENING_FRAMES and time.perf_counter() - r.t <= self.s.fresh_s):
+                raise Abort("重开后已失去刚确认的开局读数，不继续等下一局")
             if r.in_battle and r.frame is not None:
                 # 刚关掉暂停菜单就点开始：时钟先闪一下第 0 帧（真机最长 0.18 秒），再从少几帧的地方爬回来（455 → 462，约 0.3 秒）。
                 # 锁在那上面会停在“时钟帧跳了（0 → 455）”（真机 2026-12-12 两次）。等它稳住再锁；开局第 0 帧要站 1.4 秒，不耽误

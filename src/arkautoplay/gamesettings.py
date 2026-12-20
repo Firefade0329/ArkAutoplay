@@ -9,7 +9,7 @@
 各区服注册表位置不同（SERVERS）。几个区服都有设置、键位又不一样时分不清在玩哪个，要人指定（server 参数）。
 
 区服只记一份，记在费用尺那里（ark_costruler.server，用户 2026-12-18）：面板的“区服”和费用尺悬浮窗、费用尺命令行改的是同一份，
-ArkAutoplay 不另外存，命令行也没有 --server。没选过就按注册表自动挑（chosen_server 给 "auto"）。
+ArkAutoplay 不另外存，命令行 --server 只覆盖本次运行。没选过就按注册表自动挑（chosen_server 给 "auto"）。
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ SERVERS = (("cn", "国服 / B 服", r"Software\HyperGryph\Arknights"), ("tc", "�
            ("en", "国际服", r"Software\Yostar\Arknights_EN"))
 SERVER_IDS = tuple(s[0] for s in SERVERS)
 DEFAULT_KEYS = {"pauseBattle": "space", "releaseSkill": "e", "retreatChar": "q", "changeSpeed": "f"}
-DEFAULT_OTHER = {"battleLeftPopup": "v", "homeKey": "tab"}     # 程序不按，但急停键要避开（本机注册表里的默认值）
+DEFAULT_OTHER = {"battleLeftPopup": "v", "homeKey": "tab"}     # 急停键要避开。命令行重开仅在设置确认后才按 V
 USED = (("pause_key", "pauseBattle"), ("skill_key", "releaseSkill"), ("retreat_key", "retreatChar"))
 FUNC_CN = {"pauseBattle": "暂停", "releaseSkill": "技能", "retreatChar": "撤退", "changeSpeed": "倍速"}
 
