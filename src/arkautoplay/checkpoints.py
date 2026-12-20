@@ -8,6 +8,7 @@ import numpy as np
 
 from arkautoplay.hud import Hud
 from arkautoplay.inputs import Abort
+from arkautoplay.logtext import Detail
 from arkautoplay.paths import setup_ruler_path
 
 setup_ruler_path()
@@ -15,6 +16,7 @@ setup_ruler_path()
 DIMO = "level_crisis_v2_05-01"
 REVIEW_MARGIN = 12  # 距执行器按暂停的触发点至少留出这些游戏帧。二倍速时 12 帧约 200 毫秒。
 REVIEW_GAP_S = 0.25
+MENU_WAIT_S = 4.0  # 打开菜单后最多等这么久认出重开菜单。真机按 V 后菜单 1～2 秒才出来，原来的 1.8 秒等不到（2026-12-20）
 
 
 def parse_groups(text, count):
@@ -230,28 +232,55 @@ class Checkpoints:
 def click_restart(ex, ui, size, allowed):
     # 系统菜单切掉了战斗时钟，只有这一次菜单点击以连续两张菜单图代替战斗读数。
     # 每次移动、按下、松开仍由 PcInput 检查前台与急停，失败绝不连点或点继续。
-    deadline = time.perf_counter() + 1.8
+    t0 = time.perf_counter()
+    deadline = t0 + MENU_WAIT_S
     seen = None
+    # 没确认时要知道看到了什么（2026-12-20 真机一次没确认，日志里什么都没有）：每张图记一笔，最后一张存下来
+    tally = {"shots": 0, "no_image": 0, "menu": 0, "battle": 0, "stale": 0, "not_idle": 0}
+    last = {}
+    img = None
+    why = "超时"
     while time.perf_counter() < deadline:
         ex._sleep(65)
         t = time.perf_counter()
         if not allowed():
+            why = "许可失效（窗口、前台或轴设置变了）"
             break
         img = ex.grab_menu() if ex.grab_menu else ex._shot()
         if img is None and ex.grab_menu:
+            tally["no_image"] += 1
             seen = None
             continue
         if img is None or img.shape[:2] != size[::-1]:
+            why = "截图为空或画面大小变了"
             break
+        tally["shots"] += 1
         # 还在战斗、钟没有继续刷新时，不能只凭一张像菜单的截图往屏幕中央点。
         r = ex.clock.latest()
-        matches = (not r.in_battle and r.source == "idle" and time.perf_counter() - r.t <= ex.s.fresh_s
-                   and restart_visible(img, ui))
+        age = time.perf_counter() - r.t
+        menu = restart_visible(img, ui)
+        tally["menu"] += bool(menu)
+        tally["battle"] += bool(r.in_battle)
+        tally["stale"] += age > ex.s.fresh_s
+        tally["not_idle"] += r.source != "idle"
+        last = {"menu": menu, "in_battle": r.in_battle, "source": r.source, "frame": r.frame, "age_s": round(age, 2),
+                "at_s": round(t - t0, 2)}
+        matches = not r.in_battle and r.source == "idle" and age <= ex.s.fresh_s and menu
         if seen is not None and matches and r.t > seen:
             ex._check_stop()
             if not allowed() or time.perf_counter() > min(deadline, min(t, r.t) + ex.s.fresh_s):
+                why = "确认后许可失效或读数过期"
                 break
             ex.inp.click(*restart_point(img, ui))
+            ex.info["restart_menu"] = dict(tally, confirmed_s=round(t - t0, 2))
+            ex.log(Detail(f"  {t - t0:.1f} 秒后连续两张图认出重开菜单"))
             return
         seen = r.t if matches else None
+    ex.info["restart_menu"] = dict(tally, why=why, last=last, waited_s=round(time.perf_counter() - t0, 2))
+    ex.log(f"  没确认重开菜单（{why}，等了 {time.perf_counter() - t0:.1f} 秒）：截图 {tally['shots']} 张、拿不到新图 {tally['no_image']} 次，"
+           f"认出菜单 {tally['menu']} 张，时钟说在战斗 {tally['battle']} 次、来源不是 idle {tally['not_idle']} 次、读数过期 {tally['stale']} 次；"
+           f"最后一张：菜单{'认出' if last.get('menu') else '没认出'}，时钟 {last.get('source')}（在战斗 {last.get('in_battle')}，"
+           f"第 {last.get('frame')} 帧，{last.get('age_s')} 秒前）")
+    if img is not None:
+        ex._save(img, "restart_menu")
     raise Abort("未能确认重开菜单或许可已失效，没有点重新开始，请手动核对", "step")

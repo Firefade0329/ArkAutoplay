@@ -283,6 +283,37 @@ class GuardFlow(unittest.TestCase):
         self.assertEqual(result.exception.code, "step")
         self.assertEqual(self.clicks, [(107, 71)])
 
+    def test_menu_that_takes_two_seconds_still_gets_confirmed(self):
+        """真机 2026-12-20：按 V 后菜单 1～2 秒才出来，原来 1.8 秒就放弃了。"""
+        from arkautoplay.checkpoints import click_restart
+        t0 = time.perf_counter()
+        late = lambda: time.perf_counter() - t0 >= 2.2
+        self.ex.grab_menu = lambda: self.menu if late() else self.battle
+        self.clock.latest = lambda: (Reading(None, True, False, "idle", time.perf_counter()) if late() else self.read(1))
+        click_restart(self.ex, 90, (1920, 1080), lambda: True)
+        self.assertEqual(self.clicks, [(960, 504)])
+        self.assertGreaterEqual(self.ex.info["restart_menu"]["confirmed_s"], 2.2)
+
+    def test_unconfirmed_menu_records_what_was_seen(self):
+        from arkautoplay.checkpoints import click_restart
+        logs = []
+        self.ex.log = logs.append
+        self.ex.grab_menu = lambda: self.menu
+        self.clock.latest = lambda: self.read(1)               # 菜单认出来了，可时钟一直说在战斗
+        saved = []
+        self.ex._save = lambda img, tag: saved.append(tag)
+        with self.assertRaises(Abort):
+            click_restart(self.ex, 90, (1920, 1080), lambda: True)
+        rec = self.ex.info["restart_menu"]
+        self.assertEqual(rec["why"], "超时")
+        self.assertGreater(rec["shots"], 10)
+        self.assertEqual(rec["menu"], rec["shots"])
+        self.assertEqual(rec["battle"], rec["shots"])
+        self.assertTrue(rec["last"]["menu"])
+        self.assertEqual(saved, ["restart_menu"])
+        self.assertFalse(self.clicks)
+        self.assertTrue(any("没确认重开菜单" in str(x) and "时钟说在战斗" in str(x) for x in logs))
+
     def test_cached_wgc_menu_is_not_two_new_screens(self):
         from arkautoplay.capture import Grabber
         from ark_costruler.capture.pc.wgc import WgcCaptureBackend
