@@ -231,7 +231,7 @@ TAKE_RELEASE_WAIT_MS = 300          # 放下以后等镜头转回普通视角（
 TAP_HOLD_S = 0.04                   # 原地点一下卡按住多久（和 InputBackend.click 的默认一样）
 PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
-CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：当费用尺修正读数，暂停游戏等人看，不停程序（用户 2026-12-20）。重开、开菜单、失败退得远得多
+CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：当费用尺修正读数，暂停游戏等人看，不停程序（PR #3，2026-12-20）。重开、开菜单、失败退得远得多
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
@@ -484,7 +484,9 @@ class Executor:
             if self._clock_back is not None and self._slow:     # 拿着卡在子弹时间里：不另外按暂停，只记日志
                 self._clock_back = None
             elif self._clock_back is not None:
-                self._pause_for_clock_back(frame)
+                at = self._pause_for_clock_back(frame)
+                if at is not None:
+                    return at
                 still_f, still_t, said_t = None, time.perf_counter(), None
                 continue
             # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
@@ -921,14 +923,20 @@ class Executor:
         return {"at": at, "resumed_frame": r.frame, "waited_s": round(waited, 1)}
 
     def _pause_for_clock_back(self, frame):
-        """等下一组时时钟小幅倒退（_read）：暂停游戏，像轴里的“暂停”一样等人在游戏里继续，然后接着等第 frame 帧。不停程序。"""
+        """等下一组时时钟小幅倒退（_read）：暂停游戏，像轴里的“暂停”一样等人在游戏里继续，然后接着等第 frame 帧。不停程序。
+        停住时离下一组已经很近（和 run 里两组挨得近时同一条规矩）就不等人，返回停在第几帧，直接步进过去：
+        这时再让人按继续，马上又要暂停，会走过头（整局模拟里超过 3 帧，这一局就停了）。"""
         lf, f = self._clock_back
         self._clock_back = None
         prev = self.state
         at = self._pause_now()
+        self.info.setdefault("clock_back_pauses", []).append({"from": lf, "to": f, "at": at, "trigger": frame})
+        if frame + self.lead - at <= max(self.lead + self.s.lead_margin, self.s.near_frames):
+            self._seg = None                                  # 这段里时钟改过读数，不拿来估倍速
+            self.log(f"  时钟倒退了（{lf} → {f}），停在第 {at} 帧，离下一组很近：不等人继续，直接做下一组")
+            return at
         self.log(f"  时钟倒退了（{lf} → {f}），已暂停在第 {at} 帧，没停程序：看过画面在游戏里按{self._pk()}继续，"
                  f"程序接着等第 {frame} 帧")
-        self.info.setdefault("clock_back_pauses", []).append({"from": lf, "to": f, "at": at, "trigger": frame})
         self._wait_player(at)
         self.state = prev
 

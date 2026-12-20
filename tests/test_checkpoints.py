@@ -309,7 +309,7 @@ class GuardFlow(unittest.TestCase):
         self.assertGreater(rec["shots"], 10)
         self.assertEqual(rec["menu"], rec["shots"])
         self.assertEqual(rec["battle"], rec["shots"])
-        self.assertTrue(rec["last"]["menu"])
+        self.assertIs(rec["last"]["menu"], True)               # numpy 的真假写进明细会变成文字
         self.assertEqual(saved, ["restart_menu"])
         self.assertFalse(self.clicks)
         self.assertTrue(any("没确认重开菜单" in str(x) and "时钟说在战斗" in str(x) for x in logs))

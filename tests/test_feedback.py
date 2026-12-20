@@ -98,6 +98,18 @@ class PackLogs(unittest.TestCase):
         self.assertEqual([n for n in self.names(res) if n.startswith("shots/")],
                          [f"shots/{stem}/115900_card_6.png", f"shots/{stem}/115930_select_0.png", f"shots/{stem}/120000_stop.png"])
 
+    def test_restart_command_logs_and_menu_picture_are_packed(self):
+        """命令行单独重开也要能打包发回来：日志、明细，和没认出菜单时存的那张图。"""
+        stem = f"run-{stamp(time.time())}-restart"
+        own = self.root / "shots" / stem
+        own.mkdir()
+        (own / "120000_restart_menu.png").write_bytes(b"png")
+        (self.root / "logs" / f"{stem}.json").write_text('{"result": "重开停止"}', encoding="utf-8")
+        (self.root / "logs" / f"{stem}.txt").write_text("结果：重开停止\n", encoding="utf-8")
+        res = feedback.pack(self.root)
+        self.assertEqual(res["runs"], [stem])
+        self.assertLessEqual({f"logs/{stem}.json", f"logs/{stem}.txt", f"shots/{stem}/120000_restart_menu.png"}, set(self.names(res)))
+
     def test_prune_keeps_the_latest_five_runs(self):
         """用户 2026-12-16：截图只留最近 5 次实战的，多的不出声删掉；shots/ 根下的文件、别的文件夹不动。"""
         shots = self.root / "shots"
@@ -129,7 +141,7 @@ class PackLogs(unittest.TestCase):
         shots = self.root / "shots"
         own = shots / self.new
         own.mkdir()
-        keep = ("101510_cardbar.png", "101511_side.png", "101512_swipe_8.png", "101513_menu_1.png",
+        keep = ("101510_cardbar.png", "101511_side.png", "101512_swipe_8.png", "101513_menu_1.png", "101513_restart_menu.png",
                 "101514_crash.png", "101514_crash_clock.json")
         end = (self.root / "logs" / f"{self.new}.json").stat().st_mtime
         for name in (*keep, "private.png", "101514_other.json"):

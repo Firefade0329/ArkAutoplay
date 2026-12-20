@@ -258,8 +258,8 @@ def click_restart(ex, ui, size, allowed):
         # 还在战斗、钟没有继续刷新时，不能只凭一张像菜单的截图往屏幕中央点。
         r = ex.clock.latest()
         age = time.perf_counter() - r.t
-        menu = restart_visible(img, ui)
-        tally["menu"] += bool(menu)
+        menu = bool(restart_visible(img, ui))                 # numpy 的真假写进明细会变成文字
+        tally["menu"] += menu
         tally["battle"] += bool(r.in_battle)
         tally["stale"] += age > ex.s.fresh_s
         tally["not_idle"] += r.source != "idle"

@@ -33,10 +33,10 @@ SHOT_BEFORE_S = 10.0          # 运行开始前这么多秒内存的截图也算
 SHOT_AFTER_S = 120.0          # 运行结束后这么多秒内的也算（停下时的截图写得慢）
 RUN_MATCH_MAX = 20            # 按名字筛、没说要几次时最多打这么多次（一次带截图几兆，免得打出几百兆）
 SHOT_RUNS_KEPT = 5            # shots/ 里只留最近这么多次实战的截图文件夹（用户 2026-12-16：常用，截图越攒越大）
-_RUN_DIR = re.compile(r"run-[0-9]{8}-[0-9]{6}-live")
-_RUN_LOG = re.compile(r"run-[0-9]{8}-[0-9]{6}-(?:live|dry|watch)\.(?:txt|json)|step-test-[0-9]{8}-[0-9]{6}\.json")
+_RUN_DIR = re.compile(r"run-[0-9]{8}-[0-9]{6}-(?:live|restart)")
+_RUN_LOG = re.compile(r"run-[0-9]{8}-[0-9]{6}-(?:live|dry|watch|restart)\.(?:txt|json)|step-test-[0-9]{8}-[0-9]{6}\.json")
 # Executor._save / _evidence。加新图时先在这里登记，未知文件一律不收、不清。
-_SHOT = re.compile(r"[0-9]{6}_(?:(?:cardbar|side|(?:card|swipe)_[0-9]+|(?:select|menu)_[01])\.png"
+_SHOT = re.compile(r"[0-9]{6}_(?:(?:cardbar|side|restart_menu|(?:card|swipe)_[0-9]+|(?:select|menu)_[01])\.png"
                    r"|(?:stop|error|crash)(?:\.png|_clock\.json))")
 _ROOT_SHOT = re.compile(r"(?:shot_[0-9]{6}|calib_[0-9]{6}(?:_grid)?|[0-9]{6}_select_(?:touch|mouse|click))\.png")
 

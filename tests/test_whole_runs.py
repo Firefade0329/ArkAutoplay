@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -16,6 +17,21 @@ def long_axis():
         f += gap
         lines.append(f"{f} 技能 {'D5' if i % 2 else 'E4'}")
     return "\n".join(lines) + "\n"
+
+
+class ClockStepsBack(S.Game):
+    """到第 fix 帧以前多读 back 帧，从第 fix 帧起改正回来。程序说在等人以后 1.5 秒，有人按一下暂停键。"""
+    fix, back, wait_from = 0, 3, None
+
+    def latest(self):
+        if self.wait_from is not None and self.vt.now - self.wait_from > 1.5:
+            self.wait_from = None
+            self.toggle(self.vt.now)
+        r = super().latest()
+        if r.frame is not None and self.fix - 60 <= r.frame < self.fix and not hasattr(r, "moved"):
+            r.frame += self.back
+            r.moved = True
+        return r
 
 
 class WholeRuns(unittest.TestCase):
@@ -47,6 +63,28 @@ class WholeRuns(unittest.TestCase):
                         self.assertLessEqual(max(late), 2)
                         if name.startswith("1-2-4"):
                             self.assertEqual(set(late), {0})
+
+    def test_step_back_right_before_a_group_does_not_wait_for_the_player(self):
+        """时钟改正读数、停住时离下一组已经很近：再让人按继续就会走过头，直接步进过去。离得远的照样等人。"""
+        wait = S.E.Executor._wait_player
+
+        def wait_player(ex, at):
+            ex.clock.wait_from = ex.clock.vt.now
+            return wait(ex, at)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "倒退.txt"
+            p.write_text("卡栏: 伊内丝 望\n200 部署 伊内丝 D5 右\n400 部署 望 E4 上\n520 技能 D5\n", encoding="utf-8")
+            with mock.patch.object(S, "Game", ClockStepsBack), mock.patch.object(S.E.Executor, "_wait_player", wait_player):
+                for name, m in S.MACHINES.items():
+                    if name.startswith("极端"):
+                        continue
+                    for left in (7, 8, 60):
+                        for seed in range(1, 13):
+                            with self.subTest(name=name, left=left, seed=seed), mock.patch.object(ClockStepsBack, "fix", 400 - left):
+                                late, ex, logs = self.play(p, m, seed, [5 if m["speed"] == 2 else 3] * 5)
+                                self.assertLessEqual(max(late), 2)
+                                asked = any("玩家继续了" in str(x) for x in logs)
+                                self.assertEqual(asked, left == 60 and bool(ex.info.get("clock_back_pauses")))
 
     def test_first_step_right_after_the_opening(self):
         """第一步在第 6 帧的轴（真机 2026-12-09 有一条）：开局动画里时钟读“第 0 帧、暂停”，不能当成停着就去步进。"""
