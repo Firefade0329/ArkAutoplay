@@ -719,6 +719,8 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         log(Detail("提示：" + w))
     if errs:
         raise SystemExit("轴有问题，先改：\n" + "\n".join(errs))
+    if settings.stop_at > len(ax.groups()):
+        raise SystemExit(f"--stop-at 指定第 {settings.stop_at} 组，轴只有 {len(ax.groups())} 组")
     first = ax.groups()[0][0] + ax.offset + settings.frame_offset if ax.steps else 0
     if first < 0:
         raise SystemExit(f"偏移太大：第 1 组在第 {ax.groups()[0][0]} 帧，加上偏移（轴里 {ax.offset}，面板或命令行 {settings.frame_offset}）"
@@ -803,6 +805,17 @@ def settings_from(a):
     if getattr(a, "simple", False):
         from arkautoplay.executor import simple_mode
         simple_mode(s)
+    s.exit_at_pause = a.exit_at_pause
+    s.stop_at = a.stop_at or 0
+    s.no_skip = a.no_skip
+    if s.no_skip or s.exit_at_pause or a.stop_at is not None:
+        if not (a.dry or a.live):
+            raise SystemExit("报轴不执行分组操作，--no-skip、--exit-at-pause、--stop-at 只用于实战或离线演练")
+        if (a.from_group is not None and a.from_group < 1) or (a.count is not None and a.count < 1):
+            raise SystemExit("起始组号和组数都要大于 0")
+        if a.stop_at is not None and (s.stop_at <= s.start_group + 1 or
+                                      (a.count is not None and s.stop_at > s.start_group + a.count)):
+            raise SystemExit("--stop-at 要在起始组之后，且不能超出 --count 指定的组数")
     return s
 
 
@@ -844,8 +857,9 @@ def _run_body(a, mode, log, logf, rp, stop):
         if a.stop_file is not None:
             path = Path(a.stop_file) if a.stop_file else work_dir() / "STOP"
             close_file_watch = watch_stop_file(path, stop, log)
+        settings = settings_from(a)
         hwnd = _find_window() if mode != "dry" else None
-        ex, done = build_run(a.axis, mode, settings_from(a), log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
+        ex, done = build_run(a.axis, mode, settings, log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp)
         if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
@@ -865,6 +879,8 @@ def _run_body(a, mode, log, logf, rp, stop):
             close_file_watch()
     log(f"结果：{rep.get('result')}；日志 {logf.name}；明细 {rp}")
     logf.close()
+    if rep.get("end") == "checkpoint":
+        return 3
     return 0 if rep.get("result") in ("完成", "停止报轴") else 1
 
 
@@ -1170,6 +1186,9 @@ def main(argv=None):
     p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
     p.add_argument("--stop-file", nargs="?", const="", metavar="路径", help="出现这个文件就急停，已有则不开跑。省略路径用工作目录的 STOP")
+    p.add_argument("--no-skip", action="store_true", help="从头打时若已错过第 1 组就停，不跳过")
+    p.add_argument("--stop-at", type=int, metavar="N", help="到第 N 组的帧就停，不做这一组（从 1 数，退出码 3）")
+    p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")

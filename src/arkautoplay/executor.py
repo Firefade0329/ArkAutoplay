@@ -147,6 +147,9 @@ class Settings:
     paused_step_max: int = 20       # 游戏本来就停着、离目标不到这么多帧：直接步进过去（不等人取消暂停）
     frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
     start_group: int = 0            # 从第几组开始（从 0 数；命令行 --from 从 1 数）
+    no_skip: bool = False           # 从头打时漏掉第一组就停，不把它当作已做
+    stop_at: int = 0                # 到第几组的帧停下，不做这一组（与日志一样从 1 数，0 关闭）
+    exit_at_pause: bool = False     # 做完轴里的暂停组后退出
     max_late: int = 2               # 停下时超过目标帧多于这么多帧就不做、停下（负数 = 不管）
     pause_key: str = "space"        # 游戏里的暂停键（开跑前从游戏设置读）
     unpause_key: str = "esc"        # 步进 / 选中时用来“取消暂停”的另一个键（参考工具说 ESC 在战斗里也切换暂停，没实测）
@@ -1648,10 +1651,22 @@ class Executor:
             start += 1
         if start and self.s.again:
             raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行", "missed")
+        if start and (self.s.no_skip or self.s.stop_at or self.s.exit_at_pause):
+            raise Abort(f"开始时已经是第 {cur} 帧，过了第 1 组，不跳着打，停下", "missed")
         if start:
             self._replay(start)
             self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
         return start
+
+    def _stop_point(self, next_group, cur, why):
+        r = self._gate("分段停止", paused_at=cur)
+        if r.paused is not True or r.frame != cur:
+            raise Abort("分段停止时无法确认仍暂停在原帧，请手动核对")
+        self.state, self.end = "关键点", "checkpoint"
+        self.info["checkpoint"] = {"next_group": next_group, "frame": cur, "why": why}
+        result = f"关键点：{why}，停在第 {cur} 帧，下次从第 {next_group} 组开始"
+        self.log(result)
+        return result
 
     def _save_report(self, result=None):
         if self.report_path is None:
@@ -1767,6 +1782,10 @@ class Executor:
                         raise Abort(f"超了 {late} 帧（上限 {self.s.max_late}），这组不做，停下（游戏留在暂停）", "late")
                 if self.checkpoints:
                     self.checkpoints.reached(gi + 1, cur)
+                if self.s.stop_at == gi + 1:
+                    rec["checkpoint"] = True
+                    result = self._stop_point(gi + 1, cur, f"到了第 {gi + 1} 组，这一组没做")
+                    break
                 if not self.learned and any(s.op == "deploy" or (s.op == "take" and s.take_kind() == "card") for s in steps):
                     self._learn_cards()
                 # 视窗里只留组号（“从第几组”接着跑要用）和超了几帧；帧、步进次数、间隔写日志文件（用户 2026-12-16）
@@ -1782,6 +1801,9 @@ class Executor:
                     self.log("  解除子弹时间")
                 self._save_report()
                 if any(s.op == "pause" for s in steps):       # 轴里的“暂停”：不按继续，等玩家自己继续（用户 2026-12-16）
+                    if self.s.exit_at_pause and gi + 1 < len(self.groups):
+                        result = self._stop_point(gi + 2, cur, f"第 {gi + 1} 组有暂停，这一组已做完")
+                        break
                     if gi + 1 < end:                          # 最后一组就不等了：游戏留在暂停，轴到这里结束
                         rec["player_pause"] = self._wait_player(cur)
                     paused = False
@@ -1801,10 +1823,11 @@ class Executor:
                     continue                                  # 下一组很近（near_frames 或 提前量 + margin 以内）：不取消暂停，直接步进过去
                 self._resume()
                 paused = False
-            self.state = "完成"
-            self._status()
-            self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
-                     + ("，游戏停在暂停" if end > start else ""))
+            else:
+                self.state = "完成"
+                self._status()
+                self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
+                         + ("，游戏停在暂停" if end > start else ""))
         except Abort as e:
             result, self.end = f"停止：{e}", e.code
             self.state = "停止"
