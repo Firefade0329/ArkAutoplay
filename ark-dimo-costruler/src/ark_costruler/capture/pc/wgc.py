@@ -716,7 +716,7 @@ class WgcCaptureBackend(CaptureBackend):
             break
         return latest
 
-    def grab_frame(self) -> Frame | None:
+    def grab_frame(self, *, allow_cached: bool = True) -> Frame | None:
         if self._fallback is not None:
             return self._fallback.grab_frame()
         if self._window is None or self._frame_pool is None or self._api is None:
@@ -737,6 +737,8 @@ class WgcCaptureBackend(CaptureBackend):
         wgc_frame = self._drain_latest_wgc_frame(wait_first_ms=0 if has_cache else 80)
 
         if wgc_frame is None:
+            if not allow_cached:
+                return None
             if use_roi_mode and self._cached_rows is not None:
                 return self._build_roi_frame(self._cached_size[0], self._cached_size[1], self._cached_rows)
             if not use_roi_mode and self._cached_full_pixels is not None:

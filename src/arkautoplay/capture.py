@@ -58,7 +58,11 @@ class Grabber:
         img = self.grab()
         return img is None or float((img.max(axis=2) < 8).mean()) > 0.95
 
-    def grab(self, tries=5):
+    def grab_fresh(self):
+        """菜单核对用。不能把两次读到同一张缓存当作两张图。"""
+        return self.grab(allow_cached=False)
+
+    def grab(self, tries=5, *, allow_cached=True):
         """返回当前画面 H×W×3 RGB uint8；连续几次拿不到给 None。"""
         if self.backend is None:
             self.start()
@@ -66,7 +70,10 @@ class Grabber:
             self.backend.grab_frame()                           # 取掉积压的旧帧
             time.sleep(WGC_WAIT)
         for _ in range(tries):
-            f = self.backend.grab_frame()
+            if not allow_cached and self.mode.startswith("wgc"):
+                f = self.backend.grab_frame(allow_cached=False)
+            else:
+                f = self.backend.grab_frame()
             if f is not None and f.pixels is not None:
                 return frame_to_rgb(f)
             time.sleep(0.01)

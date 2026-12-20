@@ -772,6 +772,7 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
                       side_pose=load_side_pose(w, h, log, ax.level_id), size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
+        ex.grab_menu = g.grab_fresh
         ex.use_lags(load_lags())
         ex.use_hold(load_hold())
         cleanup.append(lambda: save_learned(ex))

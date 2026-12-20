@@ -235,7 +235,10 @@ class Checkpoints:
             t = time.perf_counter()
             if not self.allowed():
                 break
-            img = ex._shot()
+            img = ex.grab_menu() if ex.grab_menu else ex._shot()
+            if img is None and ex.grab_menu:
+                seen = None
+                continue
             if img is None or img.shape[:2] != self.probe.size[::-1]:
                 break
             # 还在战斗、钟没有继续刷新时，不能只凭一张像菜单的截图往屏幕中央点。

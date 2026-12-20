@@ -282,6 +282,29 @@ class GuardFlow(unittest.TestCase):
         self.assertEqual(result.exception.code, "step")
         self.assertEqual(self.clicks, [(107, 71)])
 
+    def test_cached_wgc_menu_is_not_two_new_screens(self):
+        from arkautoplay.capture import Grabber
+        from ark_costruler.capture.pc.wgc import WgcCaptureBackend
+        g = Grabber()
+        g.mode = "wgc"
+        b = g.backend = WgcCaptureBackend(full_frame=True)
+        b._frame_pool = object()
+        b._window = SimpleNamespace(hwnd=1)
+        b._api = {"user32": SimpleNamespace(IsWindow=lambda _: True, IsIconic=lambda _: False)}
+        b._cached_full_pixels = self.menu
+        b._cached_size = (1920, 1080)
+        b._drain_latest_wgc_frame = lambda **kw: None
+        with mock.patch("arkautoplay.capture.time.sleep"):
+            self.assertTrue(restart_visible(g.grab(), 90))
+            self.assertIsNone(g.grab_fresh())
+
+    def test_restart_never_uses_cached_fallback(self):
+        self.ex.grab_menu = mock.Mock(side_effect=[self.menu, None, np.zeros((2, 2, 3))])
+        with self.assertRaises(Abort) as result:
+            self.guard.observe(self.read(1))
+        self.assertNotEqual(result.exception.code, "battle_over")
+        self.assertEqual(self.clicks, [(107, 71)])
+
     def test_stale_menu_or_no_idle_is_not_permission(self):
         self.idle = False
         def grab():

@@ -302,6 +302,7 @@ class Executor:
         self.groups = axis.groups()
         self._may_pause_on_error = False
         self.checkpoints = None  # 仅由面板在确认后安装，报轴、演练和普通实战都不装
+        self.grab_menu = None    # 实战核对重开菜单时，WGC 不允许拿缓存当新图
         self.resume_file = None  # 仅分段实战使用，离线演练不能覆盖真机存档
         self._resume_data = None
         self._clock_shift = 0    # 重新开时钟少读的整圈帧数，单独记，不改用户的偏移
