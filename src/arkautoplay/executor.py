@@ -147,7 +147,6 @@ class Settings:
     paused_step_max: int = 20       # 游戏本来就停着、离目标不到这么多帧：直接步进过去（不等人取消暂停）
     frame_offset: int = 0           # 时钟帧 = 轴里的帧 + 轴文件“偏移:” + 这个数（真机测试第 8 步定）
     start_group: int = 0            # 从第几组开始（从 0 数；命令行 --from 从 1 数）
-    no_skip: bool = False           # 从头打时漏掉第一组就停，不把它当作已做
     stop_at: int = 0                # 到第几组的帧停下，不做这一组（与日志一样从 1 数，0 关闭）
     exit_at_pause: bool = False     # 做完轴里的暂停组后退出
     resume: bool = False            # 只在原局暂停时读回分段存档，需明确给出下一组
@@ -204,7 +203,7 @@ class Settings:
     stale_s: float = 1.0            # 时钟读数多久没更新算停了
     max_clock_speed: float = 2.5    # 时钟帧最快每秒涨 30×这个数，再快就当跳变（离线演练按模拟倍速放宽）
     midway_limit: int = 600         # 开始时战斗已经过了这么多帧，又没指定从第几组开始，就不跑
-    again: bool = False             # 这次是面板“重开自动接上”开始的：错过了第 1 组就不打，不跳着打
+    again: bool = False             # 这次是面板“重开自动接上”开始的
     beep: bool = False              # 报轴的提示音（只有 caller.py 用；面板默认开）
     checkpoints: tuple[int, ...] = ()  # 面板实战主动重开截止点，按组号从 1 数。空时不额外取样
     menu_check: str = "warn"        # 选中单位后截图核对菜单开 / 关：warn 只记日志（默认）；stop 觉得不对就停；off 不截图
@@ -1664,17 +1663,11 @@ class Executor:
         if cur > self.s.midway_limit:
             raise Abort(f"战斗已经开始 {cur} 帧了。从中间接着跑要指定从第几组开始（命令行 --from，面板“从第几组”）："
                         "时钟中途接上可能差 1200 帧的整数倍，程序要拿组号核对")
-        start = 0
-        while start < n and self.target_of(self.groups[start][0]) < cur:
-            start += 1
-        if start and self.s.again:
-            raise Abort(f"自动接上晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行", "missed")
-        if start and (self.s.no_skip or self.s.stop_at or self.s.exit_at_pause):
-            raise Abort(f"开始时已经是第 {cur} 帧，过了第 1 组，不跳着打，停下", "missed")
-        if start:
-            self._replay(start)
-            self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
-        return start
+        # 以前手动开始时会跳过已经过了的组、当作做过。真机 58 局里有 8 局这样，没有一局真的往下打：人都是马上重开
+        if n and self.target_of(self.groups[0][0]) < cur:
+            raise Abort(f"开始晚了：现在已经是第 {cur} 帧，过了第 1 组。这一局不打，重开就行。"
+                        "前面的组自己做过了、想从中间接着打，先填从第几组开始（面板“从第几组”，命令行 --from）", "missed")
+        return 0
 
     def _confirm_point(self, cur):
         r = self._gate("分段执行", paused_at=cur)

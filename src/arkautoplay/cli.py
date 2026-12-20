@@ -824,15 +824,14 @@ def settings_from(a):
     s.exit_at_pause = a.exit_at_pause
     s.stop_at = a.stop_at or 0
     s.again = a.restart_first
-    s.no_skip = a.no_skip or a.restart_first
     s.resume = a.resume
     if s.resume and (a.dry or not a.live or s.start_group < 1 or a.clock != "seal"):
         raise SystemExit("--resume 只用于内置印章时钟实战，要用 --from 指定存档中的下一组（第 2 组或以后）")
     if a.live and not a.dry and (s.exit_at_pause or s.stop_at) and a.clock != "seal":
         raise SystemExit("分段实战只支持内置印章时钟（--clock seal）")
-    if s.no_skip or s.exit_at_pause or a.stop_at is not None or s.resume:
+    if s.exit_at_pause or a.stop_at is not None or s.resume:
         if not (a.dry or a.live):
-            raise SystemExit("报轴不执行分组操作，--no-skip、--exit-at-pause、--stop-at 只用于实战或离线演练")
+            raise SystemExit("报轴不执行分组操作，--exit-at-pause、--stop-at 只用于实战或离线演练")
         if (a.from_group is not None and a.from_group < 1) or (a.count is not None and a.count < 1):
             raise SystemExit("起始组号和组数都要大于 0")
         if a.stop_at is not None and (s.stop_at <= s.start_group + 1 or
@@ -1282,7 +1281,7 @@ def main(argv=None, *, session=None):
     p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     p.add_argument("--menu-check", choices=("warn", "stop", "off"), default="warn", help=MENU_HELP)
     p.add_argument("--stop-file", nargs="?", const="", metavar="路径", help="出现这个文件就急停，已有则不开跑。省略路径用工作目录的 STOP")
-    p.add_argument("--no-skip", action="store_true", help="从头打时若已错过第 1 组就停，不跳过")
+    p.add_argument("--no-skip", action="store_true", help="错过第 1 组就停、不跳着打，现在默认就是这样，写不写都一样")
     p.add_argument("--stop-at", type=int, metavar="N", help="到第 N 组的帧就停，不做这一组（从 1 数，退出码 3）")
     p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
     p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")

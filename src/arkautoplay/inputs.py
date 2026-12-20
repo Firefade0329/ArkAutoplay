@@ -20,7 +20,7 @@ from arkautoplay.logtext import Detail
 class Abort(RuntimeError):
     """停下。code 说明为什么停，给程序看（面板据此决定还要不要自动接下一局，只认 executor.GO_ON 里的几种）：
     user 人叫停的（急停、甩角、读不到鼠标）；focus 游戏不在前台；input 系统拒绝输入；battle_over 这一局没了（帧倒退、不在战斗）；
-    late 超帧；missed 自动接上晚了；空的是别的原因。"""
+    late 超帧；missed 开始晚了、过了第 1 组；空的是别的原因。"""
 
     def __init__(self, msg="", code=""):
         super().__init__(msg)

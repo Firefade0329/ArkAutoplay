@@ -89,7 +89,7 @@ class Session:
             raise ValueError("中途开始必须与存档一起使用")
         if cmd.get("restart") and "from" in cmd:
             raise ValueError("重开不能指定起始组")
-        args = ["run", str(path), "--live", "--no-skip"]
+        args = ["run", str(path), "--live"]
         if start > 1:
             args += ["--from", str(start)]
         if "stop_at" in cmd:

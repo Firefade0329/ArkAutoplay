@@ -60,7 +60,6 @@ class Agent(unittest.TestCase):
             self.put(str(i), cmd)
             self.assertEqual(self.session.handle(lambda args: self.calls.append(args) or 0), 0)
         self.assertEqual([a[0] for a in self.calls], ["shot", "clock", "restart", "run"])
-        self.assertIn("--no-skip", self.calls[-1])
 
     def test_no_silent_parameters_or_paths(self):
         for cmd in (dict(self.run, axis="../轴.txt"), dict(self.run, axis="轴.txt:abc"), dict(self.run, resume=True),

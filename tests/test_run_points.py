@@ -234,9 +234,9 @@ class RunPoints(unittest.TestCase):
         self.assertIn("1200 帧的整数倍", rep["result"])
         self.assertTrue(self.save.exists())
 
-    def test_no_skip_never_replays_a_missed_deployment(self):
+    def test_a_missed_deployment_is_never_taken_as_done(self):
         self.vt.sleep(8)
-        rep = self.play(no_skip=True)
+        rep = self.play()
         self.assertEqual(rep["end"], "missed")
         self.assertEqual(rep["groups"], [])
         self.assertEqual(self.ex.bar.deployed, set())

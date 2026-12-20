@@ -76,11 +76,14 @@ class DryRun(unittest.TestCase):
         if at > 10:
             self.assertTrue(any("超了" in s for s in logs))
 
-    def test_start_midway_skips_passed_groups(self):
-        rep, _, _, logs = run(self.AX1, start_frame=60)
-        self.assertEqual(rep["result"], "完成")
-        self.assertEqual([g["axis_frame"] for g in rep["groups"]], [120])
-        self.assertTrue(any("已经过了" in s for s in logs))
+    def test_start_after_the_first_group_does_not_play(self):
+        """错过第 1 组就不打，等重开（真机 58 局里 8 局跳着开始，没有一局往下打）。指定了从第几组就照打。"""
+        rep, inp, _, _ = run(self.AX1, start_frame=60)
+        self.assertEqual((rep["end"], rep["groups"]), ("missed", []), rep["result"])
+        self.assertIn("开始晚了", rep["result"])
+        self.assertEqual(inp.records, [])
+        rep, _, _, _ = run(self.AX1, start_frame=60, start_group=2)
+        self.assertEqual((rep["result"], [g["axis_frame"] for g in rep["groups"]]), ("完成", [120]))
 
     def test_emergency_stop(self):
         rep, _, _, _ = run("卡栏: 伊内丝\n900 部署 伊内丝 D5 右\n", speed=1.0, stop_after=0.3)
@@ -1316,13 +1319,9 @@ class NextRound(unittest.TestCase):
         self.assertTrue(inp.records)
 
     def test_automatic_start_never_skips_the_first_group(self):
-        """面板“重开自动接上”开始的那次（Settings.again）：错过了第 1 组就停，不像手动开始那样跳过去接着打。"""
-        axis = self.AXIS
-        rep, inp, logs, _ = run(axis, start_frame=60, again=True)
-        self.assertIn("自动接上晚了", rep["result"])
-        self.assertEqual((rep["groups"], rep["end"]), ([], "missed"))
-        rep, _, _, _ = run(axis, start_frame=60)
-        self.assertEqual((rep["result"], [g["group"] for g in rep["groups"]]), ("完成", [2]))
+        """面板“重开自动接上”开始的那次（Settings.again）：错过了第 1 组也不打，接着等下一局（GO_ON 里有 missed）。"""
+        rep, _, _, _ = run(self.AXIS, start_frame=60, again=True)
+        self.assertEqual((rep["groups"], rep["end"]), ([], "missed"), rep["result"])
 
 
 class WhyItEnded(unittest.TestCase):

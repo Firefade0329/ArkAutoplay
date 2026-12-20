@@ -168,4 +168,4 @@ class RestartArgs(unittest.TestCase):
                     cli.main(["run", "x", "--restart-first"] + flags)
                     cli.settings_from(call.call_args.args[0])
             cli.main(["run", "x", "--restart-first", "--live"])
-            self.assertTrue(cli.settings_from(call.call_args.args[0]).no_skip)
+            self.assertTrue(cli.settings_from(call.call_args.args[0]).again)
