@@ -2,7 +2,7 @@
 
 不发输入的：selftest、check、grid-guess、convert、map、demo、probe、calib-side、shot、clock、
 run（不加 --live 时是“报轴”：只提示、不发输入；加 --dry 是离线演练）。
-会发输入的只有：run --live、restart --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
+会发输入的只有：run --live、restart --live、agent --live、step-test --live（只按暂停键和 ESC）、select-test --live（暂停并选中一个单位），
 以及面板里选“实战”点开始。
 """
 from __future__ import annotations
@@ -421,7 +421,7 @@ def _find_window():
 def cmd_shot(a):
     from arkautoplay import imgio
     from arkautoplay.capture import Grabber
-    hwnd = _find_window()
+    hwnd = a.session.hwnd if a.session else _find_window()
     if a.delay > 0:
         print(f"{a.delay} 秒后截图（这段时间可以去游戏里按住一张卡不放，截拖卡时的画面）")
         time.sleep(a.delay)
@@ -446,13 +446,15 @@ def make_clock(kind, hwnd=None, fpd=None, log=print):
 
 
 def cmd_clock(a):
-    hwnd = _find_window() if a.clock == "seal" else None
+    hwnd = a.session.hwnd if a.session else (_find_window() if a.clock == "seal" else None)
     ck = make_clock(a.clock, hwnd, a.fpd)
     ck.start()
     t_end = time.time() + a.seconds
     last = None
     try:
         while time.time() < t_end:
+            if a.session and not a.session.valid():
+                return 1
             r = ck.latest()
             key = (r.frame, r.paused, r.source)
             if key != last:
@@ -461,8 +463,9 @@ def cmd_clock(a):
                 last = key
             time.sleep(0.01)
     except KeyboardInterrupt:
-        pass
-    ck.stop()
+        return 1 if a.session else 0
+    finally:
+        ck.stop()
     return 0
 
 
@@ -856,7 +859,7 @@ def cmd_run(a):
         logf.write(line + "\n")
         logf.flush()
 
-    stop = threading.Event()
+    stop = a.session.stop if a.session else threading.Event()
     from arkautoplay import build_label
     log(f"ArkAutoplay {build_label()}")
     log({"dry": "离线演练（模拟时钟，不连游戏）", "watch": "报轴（读真时钟，只提示，不发任何输入；Ctrl+C 停）",
@@ -898,12 +901,21 @@ def _run_body(a, mode, log, logf, rp, stop):
             path = Path(a.stop_file) if a.stop_file else work_dir() / "STOP"
             close_file_watch = watch_stop_file(path, stop, log)
         settings = settings_from(a)
-        hwnd = _find_window() if mode != "dry" else None
+        hwnd = a.session.hwnd if a.session else (_find_window() if mode != "dry" else None)
+        axis = None
+        if a.session and a.axis:
+            axis = _load_axis(a.axis, Names.default())
+            if not axis.sha256 or axis.sha256 != a.session.known.get(Path(a.axis).name):
+                raise SystemExit("代理启动后轴已改变，不执行")
         ex, done = build_run(a.axis, mode, settings, log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
-                             report_path=rp)
+                             report_path=rp, **({"axis": axis} if axis is not None else {}))
         if mode == "live" and (settings.resume or settings.exit_at_pause or settings.stop_at):
             ex.resume_file = work_dir() / "checkpoint.json"
-        if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
+        if a.session:
+            if (not a.session.valid() or (settings.server, settings.stop_key) != a.session.controls
+                    or ex.info.get("game_settings") != a.session.game_settings):
+                raise SystemExit("代理的游戏窗口或设置已变，停止")
+        elif mode != "dry":                               # 代理已有贯穿整个会话的看门线程
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
         if mode in ("live", "restart") and not stop.is_set():
             from arkautoplay import winapi
@@ -1137,6 +1149,35 @@ def cmd_pack_logs(a):
     return 0
 
 
+def cmd_agent(a):
+    from contextlib import ExitStack
+    from arkautoplay import agent
+    from arkautoplay.executor import Settings
+    if not a.live or agent.elevated():
+        print("文件代理只允许在普通权限下用 agent --live 启动")
+        return 2
+    try:
+        with ExitStack() as stack:
+            stop = threading.Event()
+            folder = work_dir("agent")
+            for path in (folder.parent / "STOP", folder / "QUIT"):
+                stack.callback(watch_stop_file(path, stop, print))
+            hwnd = _find_window()
+            session = agent.Session(folder, hwnd, stop)
+            settings = Settings(server=chosen_server(), stop_key=saved_stop_key(), again=True)
+            info = {}
+            apply_game_settings(settings, hwnd, print, info)
+            session.game_settings = info.get("game_settings")
+            if not session.game_settings:
+                raise SystemExit("代理没有读到游戏设置，不启动")
+            session.controls = settings.server, settings.stop_key
+            stack.callback(start_stop_watcher(stop, settings, hwnd, print).stop)
+            return session.serve(lambda args: main(args, session=session))
+    except (OSError, ValueError, KeyboardInterrupt) as e:
+        print(f"代理已停止（{e}）")
+        return 1
+
+
 def cmd_panel(_a):
     from arkautoplay import panel
     return panel.main()
@@ -1153,7 +1194,7 @@ def _utf8_stdout():
             pass
 
 
-def main(argv=None):
+def main(argv=None, *, session=None):
     _utf8_stdout()
     if argv is None:
         argv = sys.argv[1:]
@@ -1246,7 +1287,9 @@ def main(argv=None):
     p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
     p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")
     p.add_argument("--restart-first", action="store_true", help="在原局主动重开，确认新局后从第 1 组开始（要加 --live）")
-    p = sub.add_parser("restart", help="只重开当前关卡，确认开局后退出（要加 --live）")
+    p = sub.add_parser("agent", allow_abbrev=False, help="普通权限本机文件代理，可按轴操作、重开、截图、读时钟（要加 --live）")
+    p.add_argument("--live", action="store_true")
+    p = sub.add_parser("restart", allow_abbrev=False, help="只重开当前关卡，确认开局后退出（要加 --live）")
     p.set_defaults(axis=None, dry=False, clock="seal", speed=1.0, fpd=None)
     p.add_argument("--live", action="store_true")
     p.add_argument("--ui", type=int, choices=(90, 100), default=90)
@@ -1272,9 +1315,10 @@ def main(argv=None):
     p.add_argument("--stop-key", help=STOP_KEY_HELP)
     p.add_argument("--server", choices=("auto", "cn", "tc", "en", "jp", "kr"), help="仅本次指定区服，不改费用尺记录")
     a = ap.parse_args(argv)
+    a.session = session
     fn = {"panel": cmd_panel, "selftest": cmd_selftest, "pack-logs": cmd_pack_logs, "check": cmd_check, "grid-guess": cmd_grid_guess, "convert": cmd_convert, "map": cmd_map,
           "demo": cmd_demo, "probe": cmd_probe, "calib-side": cmd_calib_side, "shot": cmd_shot, "clock": cmd_clock,
-          "run": cmd_run, "restart": cmd_run, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
+          "run": cmd_run, "restart": cmd_run, "agent": cmd_agent, "step-test": cmd_step_test, "select-test": cmd_select_test}[a.cmd]
     try:
         return fn(a)
     except AX.AxisError as e:

@@ -9,7 +9,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_checkpoints import menu, screenshot
 from sim_game import VT
-from arkautoplay import cli, executor, inputs, checkpoints, winapi
+from arkautoplay import cli, executor, checkpoints, winapi
 from arkautoplay.axis import Axis
 from arkautoplay.clock import Reading
 from arkautoplay.inputs import Abort
