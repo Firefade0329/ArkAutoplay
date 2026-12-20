@@ -231,6 +231,7 @@ TAKE_RELEASE_WAIT_MS = 300          # 放下以后等镜头转回普通视角（
 TAP_HOLD_S = 0.04                   # 原地点一下卡按住多久（和 InputBackend.click 的默认一样）
 PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
+CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：当费用尺修正读数，暂停游戏等人看，不停程序（用户 2026-12-20）。重开、开菜单、失败退得远得多
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
@@ -306,6 +307,7 @@ class Executor:
         self._resume_data = None
         self._clock_shift = 0    # 重新开时钟少读的整圈帧数，单独记，不改用户的偏移
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
+        self._clock_back = None                             # 小幅倒退（旧帧, 新帧），等 _wait_until 暂停游戏
         self._armed = False
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
         self.lead = max(1, int(self.s.lead))                # 现在用的提前量（auto_lead 时按实测调）；0 或负数等于到点才按暂停，一定晚
@@ -360,7 +362,12 @@ class Executor:
         if self._armed and r.frame is not None:
             if self._last is not None and r.t > self._last[1]:
                 lf, lt = self._last
-                if r.frame < lf - 1:
+                if (r.frame < lf - 1 and lf - r.frame <= CLOCK_BACK_PAUSE_FRAMES and r.frame > CLOCK_BACK_PAUSE_FRAMES
+                        and r.in_battle):   # 退到头一秒里的是重开了，照旧停
+                    # 费用尺改正了读数（真机 2026-12-20：3880 → 3876）：不停程序，在等下一组时暂停游戏（_wait_until）
+                    self.log(f"注意：时钟帧倒退了 {lf - r.frame} 帧（{lf} → {r.frame}），当成时钟修正读数，按新的读数接着算")
+                    self._clock_back = (lf, r.frame)
+                elif r.frame < lf - 1:
                     raise Abort(f"时钟帧倒退了（{lf} → {r.frame}）：这一局结束了、打开了暂停菜单或者重开了都会这样"
                                 f"（看停下截图）；都不是的话是时钟重新锁定了，停下", "battle_over")
                 if r.frame - lf > (r.t - lt) * 30.0 * self.s.max_clock_speed + 15:
@@ -470,9 +477,16 @@ class Executor:
         """运行中等到时钟读到 frame。到了就把这段运行的帧速记进日志（_end_segment）。"""
         last_none = None
         still_f, still_t, said_t = None, time.perf_counter(), None
+        self._clock_back = None                               # 步进、暂停中出的小幅倒退只记日志
         while True:
             self._check_stop()
             r = self._read()
+            if self._clock_back is not None and self._slow:     # 拿着卡在子弹时间里：不另外按暂停，只记日志
+                self._clock_back = None
+            elif self._clock_back is not None:
+                self._pause_for_clock_back(frame)
+                still_f, still_t, said_t = None, time.perf_counter(), None
+                continue
             # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
             # 只看“说暂停”不够：选中单位的慢动作印章条也变暗，可帧还在慢慢走
             held = (not self._slow and r.paused is True and r.frame is not None and r.frame >= 1 and r.frame == still_f
@@ -905,6 +919,18 @@ class Executor:
                         brief="  继续了，程序接着往下打"))
         self._seg = (r.frame, r.t, r.source)                  # 这段运行从玩家继续那一下算（_end_segment 估倍速用）
         return {"at": at, "resumed_frame": r.frame, "waited_s": round(waited, 1)}
+
+    def _pause_for_clock_back(self, frame):
+        """等下一组时时钟小幅倒退（_read）：暂停游戏，像轴里的“暂停”一样等人在游戏里继续，然后接着等第 frame 帧。不停程序。"""
+        lf, f = self._clock_back
+        self._clock_back = None
+        prev = self.state
+        at = self._pause_now()
+        self.log(f"  时钟倒退了（{lf} → {f}），已暂停在第 {at} 帧，没停程序：看过画面在游戏里按{self._pk()}继续，"
+                 f"程序接着等第 {frame} 帧")
+        self.info.setdefault("clock_back_pauses", []).append({"from": lf, "to": f, "at": at, "trigger": frame})
+        self._wait_player(at)
+        self.state = prev
 
     def _wait_occluded_resume(self, f):
         """按了继续以后印章条被挡住、帧没动：最多等 RESUME_OCCLUDED_WAIT_S，看到帧往前走（费用条推的或印章条读回来的），
