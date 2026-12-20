@@ -321,5 +321,29 @@ class CostBarHiddenLead(unittest.TestCase):
         self.assertEqual(resolve_profile("emulator_1080p").cost_bar_lead_px, 0.0)
 
 
+class PausedCardOverCostBar(unittest.TestCase):
+    """ArkAutoplay device log 2026-12-19 11:46:00 (pc_1080p): long after the pause began, a dragged
+    card covered the DP bar (144 -> 16 px); the drop was read as a wrap and the plateau got +1."""
+
+    def test_frame_held_while_the_card_passes(self) -> None:
+        sc = json.loads((DATA / "paused_card_over_costbar_1080p.json").read_text(encoding="utf-8"))
+        rows = sc["rows"]
+        out = feed(rows, sc["height"], sc["start"]["cyc"], sc["start"]["dir"])
+        self.assertEqual(out[-1][0], 3216)
+        self.assertNotIn("costbar_assist_plateau", [n for _, n in out[-80:]])
+
+    def test_paused_wrap_only_from_almost_full(self) -> None:
+        from ark_costruler.core.costbar import CostBarFallback
+        for prev, paused, expected in [(144, True, 0), (155, True, 0), (156, True, 1),
+                                       (158, True, 1), (144, False, 1)]:
+            with self.subTest(prev=prev, paused=paused):
+                cb = CostBarFallback(Rect(0, 0, 162, 5))
+                cb._last_white_px = prev
+                cb._measure_white_px = lambda _: (16, 162)
+                r = cb.observe_step(None, is_paused=paused)
+                self.assertEqual((r.wrapped, r.step_frames, cb._dp_wraps), (bool(expected), expected, expected))
+                self.assertEqual(cb.read(None).estimated_subframe, 3 + 30 * expected)
+
+
 if __name__ == "__main__":
     unittest.main()

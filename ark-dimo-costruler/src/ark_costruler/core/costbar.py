@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from math import ceil
 from statistics import median
 
 from ark_costruler.core.color import extract_row_rgb, is_costbar_white
@@ -140,18 +141,30 @@ class CostBarFallback:
             wrapped=wrapped,
         )
 
+    def _wrapped(self, prev_px: int, white_px: int, total_px: int, is_paused: bool) -> bool:
+        if prev_px < int(total_px * 0.80) or white_px > int(total_px * 0.20):
+            return False
+        if not is_paused:
+            return True
+        # A single step can wrap only from almost full. Shorter bars can be covered by a card.
+        rate = self.mean_px_per_frame or self.estimated_px_per_frame or 1.0
+        return prev_px >= total_px - max(6, ceil(3 * rate))
+
     def moved_since_last(self, frame: Frame) -> bool:
-        """Whether the white bar differs from the last observed tick (read-only, no state change)."""
+        """Possible motion during a pause (read-only, no state change)."""
         if self._last_white_px is None:
             return False
         white_px, total_px = self._measure_white_px(frame)
-        return total_px > 0 and white_px != self._last_white_px
+        return total_px > 0 and (
+            white_px > self._last_white_px or self._wrapped(self._last_white_px, white_px, total_px, True)
+        )
 
     def observe_step(
         self,
         frame: Frame,
         *,
         master_committed_delta: int = 0,
+        is_paused: bool = False,
     ) -> CostBarReading:
         """Observe one tick of the white DP bar as a secondary frame-advance criterion.
 
@@ -185,7 +198,7 @@ class CostBarFallback:
             )
 
         delta_px = white_px - prev_px
-        wrapped = prev_px >= int(total_px * 0.80) and white_px <= int(total_px * 0.20)
+        wrapped = self._wrapped(prev_px, white_px, total_px, is_paused)
         if wrapped:
             self._dp_wraps += 1
 

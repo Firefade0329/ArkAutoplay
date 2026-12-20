@@ -241,13 +241,8 @@ class OrangeClock:
         """
         if not is_paused:
             return True
-        if cb.step_frames != 1 or self._paused_run_s > PAUSED_PLATEAU_ASSIST_S:
-            return False  # a step re-pauses after exactly one game frame
-        if cb.wrapped:
-            rate = self.costbar.mean_px_per_frame or self.costbar.estimated_px_per_frame or 1.0
-            near = max(6, int(3 * rate + 0.999))
-            return cb.prev_px is not None and cb.prev_px >= cb.total_px - near
-        return True
+        # observe_step has already rejected wraps from short bars.
+        return cb.step_frames == 1 and self._paused_run_s <= PAUSED_PLATEAU_ASSIST_S
 
     def _bridge_occlusion(self, cb, is_paused: bool) -> None:
         self.latest_frame += cb.step_frames
@@ -408,7 +403,7 @@ class OrangeClock:
             # Handle natural empty trough at end of FALLING seamlessly;
             # observe the bottom-right white DP bar first so a 33ms T-step pulse that
             # already re-paused can still advance smoothly across the 3-frame empty trough.
-            cb = self.costbar.observe_step(frame)
+            cb = self.costbar.observe_step(frame, is_paused=state.is_paused)
             self._note_cb_step(cb, frame.timestamp_s)
             step = self.solver.observe(
                 (),
@@ -481,7 +476,7 @@ class OrangeClock:
             )
         )
         paused_motion_ok = state.is_paused and not near_trough_paused and self.costbar.moved_since_last(frame)
-        cb_pre = self.costbar.observe_step(frame) if near_trough_paused else None
+        cb_pre = self.costbar.observe_step(frame, is_paused=True) if near_trough_paused else None
         self._note_cb_step(cb_pre, frame.timestamp_s)
         if cb_pre is not None:
             paused_motion_ok = cb_pre.step_frames > 0
@@ -512,7 +507,7 @@ class OrangeClock:
             self._secondary_assist_frames = 0
             self._plateau_assist_frames = 0
             self._flaky = False
-            cb_init = self.costbar.observe_step(frame)
+            cb_init = self.costbar.observe_step(frame, is_paused=state.is_paused)
             return ClockReading(
                 total_frame=0,
                 source=ClockSource.ORANGE_SEAL,
@@ -542,7 +537,7 @@ class OrangeClock:
             self.latest_frame = step_total
             self._secondary_assist_frames = 0
             self._plateau_assist_frames = 0
-            cb_mid = self.costbar.observe_step(frame)
+            cb_mid = self.costbar.observe_step(frame, is_paused=state.is_paused)
             return ClockReading(
                 total_frame=self.latest_frame,
                 source=ClockSource.ORANGE_SEAL,
@@ -585,7 +580,7 @@ class OrangeClock:
             if cb_pre is not None:
                 cb_step = cb_pre
             else:
-                cb_step = self.costbar.observe_step(frame, master_committed_delta=master_delta)
+                cb_step = self.costbar.observe_step(frame, master_committed_delta=master_delta, is_paused=state.is_paused)
                 self._note_cb_step(cb_step, frame.timestamp_s)
             costbar_px = cb_step.white_px if cb_step.total_px > 0 else None
             # Seed cursor sub-pixel phase immediately on landing at any rising plateau pixel
@@ -599,7 +594,7 @@ class OrangeClock:
             else:
                 self.cursor_subpixel.reset()
         else:
-            cb = cb_pre if cb_pre is not None else self.costbar.observe_step(frame)
+            cb = cb_pre if cb_pre is not None else self.costbar.observe_step(frame, is_paused=state.is_paused)
             self._note_cb_step(cb, frame.timestamp_s)
             costbar_px = cb.white_px if cb.total_px > 0 else None
             if self.latest_frame is not None:
