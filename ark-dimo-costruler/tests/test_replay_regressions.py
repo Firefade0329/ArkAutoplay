@@ -392,5 +392,182 @@ class SyncedStepPhysicsGate(unittest.TestCase):
         self.assertEqual(s.observe([294], is_paused=False, dt_s=1 / 60).note, "synced_advance")
 
 
+def feed_cold(rows, height):
+    """Replay reading-level rows from a fresh clock (real initial lock); return the ClockReadings."""
+    clock = _make_clock("pc_1440p" if height == 1440 else "pc_1080p")
+    cur: dict[str, list] = {}
+    total = clock.active_cost_roi.width
+    clock.costbar._measure_white_px = lambda _f: (cur["r"][4], total)
+    clock.battle_detector = SimpleNamespace(
+        detect=lambda *_a, **_k: SimpleNamespace(in_battle=True, is_paused=bool(cur["r"][3]))
+    )
+    clock.cursor_subpixel = SimpleNamespace(
+        reset=lambda: None, observe_plateau=lambda *_a, **_k: SimpleNamespace(shifted_right=False)
+    )
+    out = []
+    with mock.patch.object(clock_mod, "extract_row_rgb", lambda *_a, **_k: []), mock.patch.object(
+        clock_mod, "extract_candidates", lambda *_a, **_k: list(cur["r"][5])
+    ):
+        for r in rows:
+            for k in range(r[2]):
+                cur["r"] = r
+                t = r[0] + (r[1] - r[0]) * (k / (r[2] - 1) if r[2] > 1 else 0.0)
+                out.append(clock.tick(Frame(width=height * 16 // 9, height=height, timestamp_s=t, row_sampler=lambda _roi: [])))
+    return out
+
+
+class ColdLockDirection(unittest.TestCase):
+    """ArkAutoplay device log 2026-12-20 01:04:10 (pc_1080p): a new clock opened on a game paused at
+    frame 601. One still bar of 737 px fits rising oc 1120 (frame 580) and falling oc 1141 (601); the
+    lock took rising, and the falling truth arrived later as a 22-frame jump (583 -> 605)."""
+
+    def test_paused_lock_keeps_falling_branch_open_until_motion(self) -> None:
+        sc = json.loads((DATA / "paused_cold_lock_falling_1080p.json").read_text(encoding="utf-8"))
+        rows = sc["rows"]
+        got = feed_cold(rows, sc["height"])
+        first = got[0]
+        self.assertEqual((first.total_frame, first.direction_open), (580, True))
+        self.assertEqual(first.alt_total_frame, sc["true_frame_at_lock"])
+        n_open = next(i for i, x in enumerate(got) if not x.direction_open)
+        # the unproven branch is not advanced by any assist while open
+        self.assertEqual({x.total_frame for x in got[:n_open]}, {580})
+        self.assertEqual((got[n_open].note, got[n_open].total_frame), ("initial_direction_falling", 603))
+        after = [x.total_frame for x in got[n_open:]]
+        self.assertTrue(all(0 <= b - a <= 1 for a, b in zip(after, after[1:])), after)
+        self.assertEqual(after[-1], rows[-1][6])
+
+    def _solver(self, px, *, paused=False):
+        s = _make_clock("pc_1080p").solver
+        r = s.observe([px], is_paused=paused, dt_s=1 / 60)
+        assert r.note == "initial_lock", r
+        return s
+
+    def test_rising_motion_closes(self) -> None:
+        s = self._solver(500)
+        self.assertTrue(s.direction_open)
+        self.assertEqual(s.open_falling_offset(), 1160 - 759)
+        s.observe([501], is_paused=False, dt_s=1 / 60)
+        self.assertTrue(s.direction_open)  # 1 px may be read jitter
+        s.observe([502], is_paused=False, dt_s=1 / 60)
+        self.assertFalse(s.direction_open)
+
+    def test_paused_stays_open(self) -> None:
+        s = self._solver(737, paused=True)
+        for _ in range(30):
+            self.assertEqual(s.observe([737], is_paused=True, dt_s=1 / 60).total_frame, 580)
+        self.assertTrue(s.direction_open)
+
+    def test_one_falling_read_only_holds(self) -> None:
+        s = self._solver(737)
+        r = s.observe([725], is_paused=False, dt_s=1 / 60)
+        self.assertEqual((r.note, r.total_frame, s.direction_open), ("initial_direction_pending", 580, True))
+        r = s.observe([725], is_paused=False, dt_s=1 / 60)  # same falling frame again: still one read
+        self.assertEqual((r.note, r.total_frame), ("initial_direction_pending", 580))
+        r = s.observe([712], is_paused=False, dt_s=1 / 60)
+        self.assertEqual((r.note, r.oc, r.direction, s.direction_open), ("initial_direction_falling", 1143, Direction.FALLING, False))
+
+    def test_falling_read_too_far_for_elapsed_time_is_ignored(self) -> None:
+        s = self._solver(737)
+        r = s.observe([600], is_paused=False, dt_s=1 / 60)  # falling oc 1152: 11 frames in 17 ms
+        self.assertNotEqual(r.note, "initial_direction_pending")
+        self.assertTrue(s.direction_open)
+
+    def test_no_open_branch_at_the_peak(self) -> None:
+        self.assertFalse(self._solver(750).direction_open)  # rising and falling meet at the peak
+
+    def test_look_decides_the_lock(self) -> None:
+        s = _make_clock("pc_1080p").solver
+        r = s.observe([737], is_paused=True, dt_s=1 / 60, direction_hint=Direction.FALLING)
+        self.assertEqual((r.note, r.oc, r.direction, s.direction_open), ("initial_lock", 1141, Direction.FALLING, False))
+        s = _make_clock("pc_1080p").solver
+        r = s.observe([737], is_paused=True, dt_s=1 / 60, direction_hint=Direction.RISING)
+        self.assertEqual((r.oc, s.direction_open), (1120, False))
+
+    def test_look_resolves_an_open_lock_while_paused(self) -> None:
+        s = self._solver(737, paused=True)  # look hidden at the lock (e.g. an effect over the frame)
+        r = s.observe([737], is_paused=True, dt_s=1 / 60)
+        self.assertEqual((r.total_frame, s.direction_open), (580, True))
+        r = s.observe([737], is_paused=True, dt_s=1 / 60, direction_hint=Direction.FALLING)
+        self.assertEqual((r.note, r.total_frame, s.direction_open), ("initial_direction_falling", 601, False))
+
+
+class ColdLockFromTheBarsLook(unittest.TestCase):
+    """Global client recording 2026-12-20 01:03:27 (pc_1080p UI 90%): a fresh clock opened on a paused
+    game. The seal frame glows red while falling, gold late in rising and not at all early in rising,
+    so one still frame decides the branch; the falling case is the device log 2026-12-20 01:04:10."""
+
+    PATH = DATA / "global_pc_1080p_cold_lock_scanlines.json.gz"
+
+    def _run(self, segment):
+        out = replay_scanlines(self.PATH, segment)
+        return [out[v] for v in sorted(out)]
+
+    def test_paused_on_falling_locks_601(self) -> None:
+        got = self._run("paused_falling_601")
+        self.assertEqual((got[0].total_frame, got[0].direction, got[0].direction_open), (601, Direction.FALLING, False))
+        frames = [x.total_frame for x in got]
+        self.assertTrue(all(0 <= b - a <= 1 for a, b in zip(frames, frames[1:])), frames)
+        self.assertEqual(frames[-1], 608)  # 737 -> 650 px over 7 frames after the resume
+
+    def test_paused_late_in_rising_locks_446(self) -> None:
+        got = self._run("paused_late_rising_446")
+        self.assertEqual((got[0].total_frame, got[0].direction_open), (446, False))
+        self.assertNotEqual(got[0].direction, Direction.FALLING)
+
+    def test_roi_only_backends_capture_every_cue_row(self) -> None:
+        """Device run 2026-12-20 02:31 (WGC, ROI mode): the cue rows were never captured, so the
+        paused lock at 601 still took 580. ROI-only backends copy just the rows they are given."""
+        from ark_costruler.capture.registry import _direction_cue_rois
+        from ark_costruler.core.direction_cue import read_direction_cue
+
+        profile = resolve_profile("pc_1080p")
+        data = json.loads((DATA / "device_paused_601_cue_rows.json").read_text(encoding="utf-8"))
+        table = {}
+        for row in data["rows"]:
+            raw = base64.b64decode(row["rgb"])
+            table[Rect(*row["roi"])] = [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, len(raw), 3)]
+        base = [profile.seal_bar_roi, profile.cost_bar_roi, profile.battle_indicator_roi, profile.pause_indicator_roi]
+
+        def roi_only_frame(registered):
+            return Frame(width=1920, height=1080, timestamp_s=0.0,
+                         row_sampler=lambda roi: table.get(roi, ()) if roi in registered else ())
+
+        self.assertIsNone(read_direction_cue(roi_only_frame(set(base)), profile.seal_bar_roi, profile.direction_cue))
+        registered = set(base + _direction_cue_rois(profile))
+        self.assertEqual(
+            read_direction_cue(roi_only_frame(registered), profile.seal_bar_roi, profile.direction_cue),
+            Direction.FALLING,
+        )
+
+    def test_paused_early_in_rising_has_no_glow_and_locks_rising(self) -> None:
+        got = self._run("paused_early_rising")
+        self.assertEqual((got[0].total_frame, got[0].direction, got[0].direction_open), (739, Direction.RISING, False))
+
+
+class TraceRecordsOpenBranch(unittest.TestCase):
+    """The engine trace (saved as-is by ArkAutoplay as *_clock.json) carries the open-branch fields,
+    and a change in them alone starts a new record."""
+
+    def test_dir_open_and_alt_frame_are_recorded(self) -> None:
+        from ark_costruler.types import ClockReading, ClockSource
+
+        profile = resolve_profile("pc_1080p")
+        readings = iter(
+            [
+                ClockReading(580, ClockSource.ORANGE_SEAL, note="paused_hold", direction_open=True, alt_total_frame=601),
+                ClockReading(580, ClockSource.ORANGE_SEAL, note="paused_hold", direction_open=True, alt_total_frame=601),
+                ClockReading(580, ClockSource.ORANGE_SEAL, note="paused_hold"),
+            ]
+        )
+        clock = SimpleNamespace(tick=lambda _f: next(readings), lut=SimpleNamespace(calibrated=True))
+        backend = SimpleNamespace(name="stub")
+        engine = RulerEngine(profile, backend, clock=clock, auto_load_local_lut=False)
+        for i in range(3):
+            engine.step_frame(Frame(width=1920, height=1080, timestamp_s=float(i), row_sampler=lambda _r: []))
+        trace = engine.get_trace()
+        self.assertEqual([(r["F"], r["dir_open"], r["alt_F"], r["cnt"]) for r in trace], [(580, True, 601, 2), (580, False, None, 1)])
+        self.assertEqual(len(engine.get_trace(changes_only=True)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
