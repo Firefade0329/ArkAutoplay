@@ -14,6 +14,7 @@ class StopFile(unittest.TestCase):
         self.addCleanup(d.cleanup)
         self.root = Path(d.name)
         self.file = self.root / "STOP"
+        self.enterContext(mock.patch.object(cli, "chosen_server", return_value="auto"))
 
     def test_existing_file_blocks_start_and_is_never_removed(self):
         self.file.write_text("保留", encoding="utf-8")

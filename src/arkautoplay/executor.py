@@ -150,6 +150,7 @@ class Settings:
     no_skip: bool = False           # 从头打时漏掉第一组就停，不把它当作已做
     stop_at: int = 0                # 到第几组的帧停下，不做这一组（与日志一样从 1 数，0 关闭）
     exit_at_pause: bool = False     # 做完轴里的暂停组后退出
+    resume: bool = False            # 只在原局暂停时读回分段存档，需明确给出下一组
     max_late: int = 2               # 停下时超过目标帧多于这么多帧就不做、停下（负数 = 不管）
     pause_key: str = "space"        # 游戏里的暂停键（开跑前从游戏设置读）
     unpause_key: str = "esc"        # 步进 / 选中时用来“取消暂停”的另一个键（参考工具说 ESC 在战斗里也切换暂停，没实测）
@@ -301,6 +302,9 @@ class Executor:
         self.groups = axis.groups()
         self._may_pause_on_error = False
         self.checkpoints = None  # 仅由面板在确认后安装，报轴、演练和普通实战都不装
+        self.resume_file = None  # 仅分段实战使用，离线演练不能覆盖真机存档
+        self._resume_data = None
+        self._clock_shift = 0    # 重新开时钟少读的整圈帧数，单独记，不改用户的偏移
         self._last = None                                   # (帧, 取样时刻)：查时钟倒退 / 跳变
         self._armed = False
         self._cur = None                                    # 当前停在第几帧（选中单位时可能变）
@@ -392,7 +396,7 @@ class Executor:
                      "帧可能不准，界面缩放也认不出来（照你填的算）")
 
     def target_of(self, frame):
-        return frame + self.axis.offset + self.s.frame_offset
+        return frame + self.axis.offset + self.s.frame_offset - self._clock_shift
 
     def _hud(self, w, h):
         return Hud(w, h, self.s.ui_percent)
@@ -420,6 +424,8 @@ class Executor:
             self._check_stop()
             r = self._read()
             self._status(frame=r.frame, source=r.source)
+            if self.s.resume and time.perf_counter() - t0 > 5:
+                raise Abort("续跑时没有锁定原局暂停画面，请手动核对")
             if r.in_battle and r.frame is not None:
                 # 刚关掉暂停菜单就点开始：时钟先闪一下第 0 帧（真机最长 0.18 秒），再从少几帧的地方爬回来（455 → 462，约 0.3 秒）。
                 # 锁在那上面会停在“时钟帧跳了（0 → 455）”（真机 2026-12-12 两次）。等它稳住再锁；开局第 0 帧要站 1.4 秒，不耽误
@@ -1630,15 +1636,22 @@ class Executor:
         """决定从第几组开始。战斗已经过了一阵又没指定从哪组开始就不跑；指定了就核对时钟和那一组对得上。"""
         n = len(self.groups)
         start = self.s.start_group
+        if self.s.resume and (not start or self.resume_file is None):
+            raise Abort("续跑需要分段存档和起始组号")
         if start:
             if not 0 <= start < n:
                 raise Abort(f"轴只有 {n} 组，没有第 {start + 1} 组")
+            if self.s.resume:
+                from arkautoplay import resume
+                self._confirm_point(cur)
+                self._clock_shift, self._resume_data = resume.restore(self, start, cur)
+                self.info["clock_wrap_shift"] = self._clock_shift
             prev_t = self.target_of(self.groups[start - 1][0])
             tgt = self.target_of(self.groups[start][0])
             if cur < prev_t - 30:
                 raise Abort(f"时钟读到第 {cur} 帧，可第 {start + 1} 组之前那组在第 {prev_t} 帧：时钟可能差了 1200 帧的整数倍"
                             "（中途接上时会这样），或者组号写错了。停下")
-            if cur > tgt:
+            if cur > tgt and not self.s.resume:  # 存档可能停在 --stop-at 的允许迟到范围内，照常核对迟到
                 raise Abort(f"现在已经是第 {cur} 帧，过了第 {start + 1} 组的第 {tgt} 帧；从后面的组开始")
             self._replay(start)
             self.log(f"从第 {start + 1} 组开始（第 {tgt} 帧）；前 {start} 组当作已经做了，卡栏照样记账")
@@ -1658,13 +1671,24 @@ class Executor:
             self.log(f"现在已经是第 {cur} 帧：前 {start} 组已经过了，跳过（当作已经做了，卡栏照样记账）")
         return start
 
-    def _stop_point(self, next_group, cur, why):
-        r = self._gate("分段停止", paused_at=cur)
+    def _confirm_point(self, cur):
+        r = self._gate("分段执行", paused_at=cur)
         if r.paused is not True or r.frame != cur:
-            raise Abort("分段停止时无法确认仍暂停在原帧，请手动核对")
+            raise Abort("无法确认仍暂停在原帧，请手动核对")
+        if self.resume_file is not None and r.source != "orange_seal":
+            raise Abort("印章条读数不清楚，无法核对分段存档，请手动接手")
+
+    def _stop_point(self, next_group, cur, why):
+        self._confirm_point(cur)
+        frame = cur + self._clock_shift
+        if self.resume_file is not None:
+            from arkautoplay import resume
+            resume.save(self, next_group, frame)
         self.state, self.end = "关键点", "checkpoint"
-        self.info["checkpoint"] = {"next_group": next_group, "frame": cur, "why": why}
-        result = f"关键点：{why}，停在第 {cur} 帧，下次从第 {next_group} 组开始"
+        self.info["checkpoint"] = {"next_group": next_group, "frame": frame, "why": why}
+        result = f"关键点：{why}，停在第 {frame} 帧，下次从第 {next_group} 组开始"
+        if self.resume_file is not None:
+            result += f"（原局保持暂停，用 --from {next_group} --resume）"
         self.log(result)
         return result
 
@@ -1725,6 +1749,18 @@ class Executor:
                 except OSError as e:
                     raise Abort(f"触摸注入初始化失败（{e}）：换一种选中方式（面板“更多设置”里选“键盘+鼠标”，命令行 --select mouse）", "input") from e
             paused = False
+            if self.s.resume:
+                from arkautoplay import resume
+                target = self.target_of(self.groups[start][0])
+                self._wait_foreground(max(target - self.lead, 1))
+                resume.consume(self, self._resume_data)
+                self._may_pause_on_error = True
+                # 续跑时的第 0 帧可以是整圈。近处直接从已确认的暂停帧步进，远处才按继续。
+                if target - cur <= self.s.paused_step_max:
+                    paused = True
+                else:
+                    self._cur = cur
+                    self._resume()
             taking = False                                    # 上一组拿取了、还在子弹时间：这一组先按暂停、拿着步进到帧，再放下
             end = len(self.groups) if not count else min(len(self.groups), start + count)
             for gi in range(start, end):
@@ -1738,13 +1774,15 @@ class Executor:
                 rec = {"group": gi + 1, "axis_frame": f, "target": target, "steps": []}
                 self.report.append(rec)
                 released = False                              # 这一组开头放下了上一组拿着的：做完这一组再说“解除子弹时间”
+                if gi == start and paused:
+                    rec.update(paused_at=cur, trigger_seen=cur)
                 if not paused:
                     # 最早等到第 1 帧：开局动画里时钟读的是“第 0 帧、暂停”，可游戏只是还没开始，这时按什么都不算数
                     # （真机 2026-12-09：第一步在第 5～8 帧的 14 次开局，13 次从第 0 帧就去步进，其中 6 次游戏自己跑了起来，靠补按才停下）
                     trigger = max(target - self.lead, 1)
                     if gi == start and self.s.again:
                         self._wait_opening()
-                    if gi == start:
+                    if gi == start and not self.s.resume:
                         self._wait_foreground(trigger)
                         self._may_pause_on_error = True
                     r0 = self._read()

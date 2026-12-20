@@ -808,7 +808,12 @@ def settings_from(a):
     s.exit_at_pause = a.exit_at_pause
     s.stop_at = a.stop_at or 0
     s.no_skip = a.no_skip
-    if s.no_skip or s.exit_at_pause or a.stop_at is not None:
+    s.resume = a.resume
+    if s.resume and (a.dry or not a.live or s.start_group < 1 or a.clock != "seal"):
+        raise SystemExit("--resume 只用于内置印章时钟实战，要用 --from 指定存档中的下一组（第 2 组或以后）")
+    if a.live and not a.dry and (s.exit_at_pause or s.stop_at) and a.clock != "seal":
+        raise SystemExit("分段实战只支持内置印章时钟（--clock seal）")
+    if s.no_skip or s.exit_at_pause or a.stop_at is not None or s.resume:
         if not (a.dry or a.live):
             raise SystemExit("报轴不执行分组操作，--no-skip、--exit-at-pause、--stop-at 只用于实战或离线演练")
         if (a.from_group is not None and a.from_group < 1) or (a.count is not None and a.count < 1):
@@ -861,6 +866,8 @@ def _run_body(a, mode, log, logf, rp, stop):
         hwnd = _find_window() if mode != "dry" else None
         ex, done = build_run(a.axis, mode, settings, log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp)
+        if mode == "live" and (settings.resume or settings.exit_at_pause or settings.stop_at):
+            ex.resume_file = work_dir() / "checkpoint.json"
         if mode != "dry":                                  # 急停键在 build_run 里和游戏的键核对过。报轴也开：真机测试第 5 步靠它试急停
             watcher = start_stop_watcher(stop, ex.s, hwnd, log)
         if mode == "live" and not stop.is_set():
@@ -1189,6 +1196,7 @@ def main(argv=None):
     p.add_argument("--no-skip", action="store_true", help="从头打时若已错过第 1 组就停，不跳过")
     p.add_argument("--stop-at", type=int, metavar="N", help="到第 N 组的帧就停，不做这一组（从 1 数，退出码 3）")
     p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
+    p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")
     p = sub.add_parser("select-test", help="只测能不能选中单位（要加 --live；不按技能 / 撤退键）")
     p.add_argument("--live", action="store_true")
     p.add_argument("--tile", required=True, help="单位所在的格子，如 4,3 或 D5")

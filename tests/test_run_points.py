@@ -1,14 +1,19 @@
 """命令行分段执行，沿用整局模拟的游戏和输入。不碰真实窗口和设置。"""
+import json
 import random
 import sys
 import tempfile
 import unittest
+import zipfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sim_game as sim  # noqa: E402
-from arkautoplay import axis, cli, executor, inputs  # noqa: E402
+from arkautoplay import axis, cli, executor, feedback, inputs, winapi  # noqa: E402
 from arkautoplay.names import Names  # noqa: E402
 
 
@@ -23,15 +28,211 @@ class RunPoints(unittest.TestCase):
         self.vt = sim.VT()
         self.game = sim.Game(self.vt, sim.MACHINES["1-2-4 普通 120 帧"], random.Random(1))
         self.logs = []
+        self.save = self.folder / "checkpoint.json"
+        self.enterContext(mock.patch.object(cli, "chosen_server", return_value="auto"))
 
-    def play(self, count=None, **options):
+    def play(self, count=None, prepare=None, pid=56, **options):
         names = Names.default()
         ax = axis.load(self.path, names)
-        with mock.patch.object(executor, "time", self.vt), mock.patch.object(inputs, "time", self.vt):
+        with mock.patch.object(executor, "time", self.vt), mock.patch.object(inputs, "time", self.vt), \
+                mock.patch.object(winapi, "window_pid", return_value=pid), mock.patch.object(winapi, "foreground", return_value=123), \
+                mock.patch.object(winapi, "client_rect", return_value=(0, 0, 1920, 1080)):
             self.ex = executor.Executor(ax, cli.load_stage(ax.level_id), self.game, sim.SimInput(self.game),
                                         settings=executor.Settings(**options), names=names,
                                         log=self.logs.append, size=(1920, 1080))
+            self.ex.inp.hwnd = 123
+            self.ex.resume_file = self.save
+            if prepare:
+                prepare(self.ex)
             return self.ex.run(count=count)
+
+    def test_resume_requires_live_from_and_seal(self):
+        with mock.patch.object(cli, "cmd_run") as run, mock.patch.object(cli, "work_dir", return_value=self.folder):
+            for args in (["--dry", "--from", "2"], ["--live"], ["--live", "--from", "1"],
+                         ["--live", "--from", "2", "--clock", "http"]):
+                with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "--resume"):
+                    cli.main(["run", "x", "--resume", *args])
+                    cli.settings_from(run.call_args.args[0])
+            cli.main(["run", "x", "--live", "--from", "3", "--resume"])
+            self.assertTrue(cli.settings_from(run.call_args.args[0]).resume)
+
+    def test_stop_then_resume_does_the_untouched_group_once(self):
+        first = self.play(stop_at=2)
+        self.assertEqual(first["end"], "checkpoint")
+        rep = self.play(start_group=1, resume=True, exit_at_pause=True)
+        self.assertEqual(rep["end"], "checkpoint", rep["result"])
+        self.assertEqual([g["group"] for g in rep["groups"]], [2])
+        self.assertEqual(len(rep["groups"][0]["steps"]), 2)
+        last = self.play(start_group=2, resume=True)
+        self.assertEqual(last["result"], "完成")
+        self.assertEqual([g["group"] for g in last["groups"]], [3, 4, 5])
+        self.assertFalse(self.save.exists())
+
+    def wrap(self, frames):
+        latest = self.game.latest
+
+        def read():
+            r = latest()
+            return replace(r, frame=r.frame - frames) if r.frame is not None else r
+        self.game.latest = read
+
+    def test_two_resumes_keep_original_offset_and_absolute_frame(self):
+        self.path.write_text("卡栏: 伊内丝\n偏移: 2\n90 部署 伊内丝 D5 右\n2395 暂停\n"
+                             "2409 技能 D5\n4090 暂停\n4300 技能 D5\n", encoding="utf-8")
+        first = self.play(exit_at_pause=True, frame_offset=3)
+        self.assertEqual(first["info"]["checkpoint"]["frame"], 2400)
+        self.wrap(2400)
+        mid = self.play(start_group=2, resume=True, exit_at_pause=True, frame_offset=3)
+        self.assertEqual(mid["end"], "checkpoint", mid["result"])
+        self.assertEqual(mid["info"]["clock_wrap_shift"], 2400)
+        self.assertEqual(mid["settings"]["frame_offset"], 3)
+        self.assertEqual(mid["groups"][0]["target"], 14)
+        self.assertGreater(mid["groups"][0]["steps_taken"], 0)
+        self.assertEqual(mid["info"]["checkpoint"]["frame"], self.game.latest().frame + 2400)
+        self.wrap(1200)
+        last = self.play(start_group=4, resume=True, frame_offset=3)
+        self.assertEqual(last["result"], "完成", last["result"])
+        self.assertEqual(last["info"]["clock_wrap_shift"], 3600)
+        self.assertIn(int(self.game._frame_at(self.vt.now)[0]), range(4305, 4308))
+
+    def test_far_target_resumes_from_exact_cycle_boundary(self):
+        self.path.write_text("卡栏: 伊内丝\n90 部署 伊内丝 D5 右\n2400 暂停\n2700 技能 D5\n", encoding="utf-8")
+        first = self.play(exit_at_pause=True)
+        self.assertEqual(first["info"]["checkpoint"]["frame"], 2400)
+        self.wrap(2400)
+        last = self.play(start_group=2, resume=True)
+        self.assertEqual(last["result"], "完成")
+        self.assertIn(int(self.game._frame_at(self.vt.now)[0]), range(2700, 2703))
+
+    def test_resume_allows_only_the_configured_lateness(self):
+        self.play(stop_at=2)
+        d = json.loads(self.save.read_text(encoding="utf-8"))
+        d["frame"] += 1
+        self.save.write_text(json.dumps(d), encoding="utf-8")
+        self.wrap(-1)
+        self.refused(start=1, max_late=0)
+        rep = self.play(start_group=1, max_late=1, resume=True, exit_at_pause=True)
+        self.assertEqual(rep["end"], "checkpoint", rep["result"])
+        self.assertEqual(rep["groups"][0]["at"], 283)
+
+    def test_templates_pose_and_ledger_survive(self):
+        template = np.tile([1 / 16, -1 / 16], 128)
+
+        def prepare(ex):
+            ex.learned = True
+            ex.cards.cw, ex.cards.cw_full, ex.cards.n_learned = 160.1, True, 2
+            ex.cards.templates = {ex.axis.bar[0]: template}
+            ex.side_pose = executor.CAM.side_pose_guesses(ex.stage, *ex.size)[0]
+            ex.side_accepted = True
+
+        self.play(exit_at_pause=True, prepare=prepare)
+        pose = self.ex.side_pose
+        rep = self.play(start_group=2, resume=True, count=1)
+        self.assertEqual(rep["result"], "完成")
+        self.assertEqual(self.ex.side_pose, pose)
+        self.assertTrue(self.ex.learned and self.ex.side_accepted)
+        self.assertEqual(self.ex.bar.deployed, set(self.ex.axis.bar))
+        np.testing.assert_allclose(self.ex.cards.templates[self.ex.axis.bar[0]], template)
+
+    def refused(self, start=2, **options):
+        history = list(self.game.hist)
+        rep = self.play(start_group=start, resume=True, **options)
+        self.assertTrue(rep["result"].startswith("停止"), rep["result"])
+        self.assertFalse(self.ex.inp.records)
+        self.assertEqual(self.game.hist, history)
+        self.assertFalse(rep["groups"])
+
+    def test_missing_corrupt_or_mismatched_save_never_sends_input(self):
+        self.play(exit_at_pause=True)
+        data = json.loads(self.save.read_text(encoding="utf-8"))
+        self.refused(start=3)
+        self.refused(pid=57)
+        self.refused(frame_offset=1)
+        self.refused(ui_percent=100)
+        self.refused(server="jp")
+        self.refused(simple=True)
+        for bad in ("{", "[]", "{}", "null", json.dumps(dict(data, frame="282")),
+                    json.dumps(dict(data, frame=2682)), json.dumps(dict(data, side_pose={"x": 1})),
+                    json.dumps(dict(data, cards={"templates": {"x": [0]}}))):
+            self.save.write_text(bad, encoding="utf-8")
+            self.refused()
+        self.save.unlink()
+        self.refused()
+
+    def test_same_path_changed_axis_rejected(self):
+        self.play(exit_at_pause=True)
+        content = self.path.read_text(encoding="utf-8")
+        self.path.write_text(content + "# 另一份\n", encoding="utf-8")
+        self.refused()
+
+    def test_replaced_while_waiting_for_focus_is_left_alone(self):
+        self.play(exit_at_pause=True)
+
+        def changed(_trigger):
+            self.save.write_text("其他文件", encoding="utf-8")
+
+        with mock.patch.object(executor.Executor, "_wait_foreground", side_effect=changed):
+            self.refused()
+        self.assertEqual(self.save.read_text(encoding="utf-8"), "其他文件")
+
+    def test_lost_pause_at_last_check(self):
+        self.play(exit_at_pause=True)
+        real = self.game.latest
+
+        def moved(_trigger):
+            self.game.latest = lambda: replace(real(), paused=False)
+
+        with mock.patch.object(executor.Executor, "_wait_foreground", side_effect=moved):
+            self.refused()
+        self.assertTrue(self.save.is_file())
+
+    def test_feedback_does_not_include_saved_cards(self):
+        logs = self.folder / "logs"
+        logs.mkdir()
+        path = logs / "run-20261209-123456-live.json"
+
+        def prepare(ex):
+            ex.report_path = path
+            ex.learned = True
+            ex.cards.cw, ex.cards.n_learned = 160.1, 2
+            ex.cards.templates = {ex.axis.bar[0]: np.tile([1 / 16, -1 / 16], 128)}
+
+        self.play(exit_at_pause=True, prepare=prepare)
+        self.assertIn('"templates"', self.save.read_text(encoding="utf-8"))
+        with zipfile.ZipFile(feedback.pack(self.folder)["zip"]) as z:
+            self.assertIn("logs/" + path.name, z.namelist())
+            self.assertFalse(any(n.endswith("checkpoint.json") for n in z.namelist()))
+            self.assertFalse(any(b'"templates"' in z.read(n) for n in z.namelist()))
+
+    def test_unrelated_work_file_is_never_overwritten(self):
+        self.save.write_text("原文件", encoding="utf-8")
+        rep = self.play(exit_at_pause=True)
+        self.assertNotEqual(rep["end"], "checkpoint")
+        self.assertEqual(self.save.read_text(encoding="utf-8"), "原文件")
+
+    def test_clock_must_confirm_pause_at_same_seal_frame(self):
+        self.play(exit_at_pause=True)
+        real = self.game.latest
+        for change in (dict(paused=False), dict(source="costbar_fallback"), dict(source="orange_frozen"),
+                       dict(frame=real().frame + 1), dict(in_battle=False, frame=None, source="idle")):
+            with self.subTest(change=change):
+                self.game.latest = lambda: replace(real(), **change)
+                self.refused()
+
+    def test_save_failure_is_not_exit_three(self):
+        self.save.mkdir()
+        rep = self.play(exit_at_pause=True)
+        self.assertNotEqual(rep["end"], "checkpoint")
+        self.assertIn("存档", rep["result"])
+        self.assertTrue(self.game.latest().paused)
+
+    def test_without_resume_never_uses_save(self):
+        self.path.write_text("卡栏: 伊内丝\n90 部署 伊内丝 D5 右\n2600 暂停\n2700 技能 D5\n", encoding="utf-8")
+        self.play(exit_at_pause=True)
+        self.wrap(2400)
+        rep = self.play(start_group=2)
+        self.assertIn("1200 帧的整数倍", rep["result"])
+        self.assertTrue(self.save.exists())
 
     def test_no_skip_never_replays_a_missed_deployment(self):
         self.vt.sleep(8)
