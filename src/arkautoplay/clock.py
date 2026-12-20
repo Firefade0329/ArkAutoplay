@@ -32,32 +32,6 @@ class Reading:
     life: int | None = None         # 只在启用实战检查点时取样。未知绝不当掉耐久
 
 
-def guarded_costbar(roi, frames_per_dp=None):
-    """显式 --fpd 校准备用白条，默认时钟和印章条辅助计步完全交给费用尺。"""
-    from dataclasses import replace
-    from ark_costruler.core.costbar import CostBarFallback
-
-    if frames_per_dp is None:
-        return CostBarFallback(roi)
-
-    class CalibratedCostBar(CostBarFallback):
-        def read(self, frame):
-            """只有明确给了每费帧数、用白条单独估帧时才修正。印章条的辅助步数仍走 observe_step。"""
-            r = super().read(frame)
-            if r.white_px == 0 or (frame.width, frame.height) != (1920, 1080):
-                return r
-            # 费用面板宽 181，滑条又往左伸 6。尺子只数亮白段，游戏按整条宽度推进。
-            roi = self.cost_bar_roi
-            scale = {(1758, 838, 162): 0.9, (1740, 811, 180): 1.0}.get((roi.x, roi.y, r.total_px))
-            if scale is None:
-                return r
-            full = 187 * scale
-            phase = (r.white_px + full - r.total_px) / full
-            return replace(r, estimated_subframe=self._dp_wraps * self.frames_per_dp + round(phase * self.frames_per_dp))
-
-    return CalibratedCostBar(roi, frames_per_dp=frames_per_dp)
-
-
 class SealClock:
     """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。"""
 
@@ -104,7 +78,9 @@ class SealClock:
         backend.start()
         try:
             lut, alt = RulerEngine._load_profile_luts(profile)
-            costbar = guarded_costbar(profile.cost_bar_roi, self.frames_per_dp)
+            from ark_costruler.core.costbar import CostBarFallback
+            # 左端那段淡色渐变（cost_bar_lead_px）由费用尺的时钟设到 costbar 上（费用尺 42d8c74），这里不另外校准
+            costbar = CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp or 30))
             engine = RulerEngine(profile=profile, backend=backend, clock=OrangeClock(profile, lut=lut, alt_lut=alt, costbar=costbar))
         except Exception:
             try:

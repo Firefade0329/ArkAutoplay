@@ -216,12 +216,7 @@ class SealClockUsesTheRulersClock(unittest.TestCase):
                 _profile, _backend, engine = C.SealClock(profile="pc_1080p", frames_per_dp=fpd, log=lambda *_: None)._build()
             self.assertEqual(type(engine.clock).__name__, "OrangeClock")                # 费用尺自己的时钟（2026-12-18）
             self.assertEqual(type(engine.clock.solver).__name__, "MonotonicSolver")
-            if fpd is None:
-                self.assertIs(type(engine.clock.costbar), CostBarFallback)
-            else:
-                self.assertIsInstance(engine.clock.costbar, CostBarFallback)
-                # --fpd 只校准备用读数，印章主钟仍要用费用尺自己的计步。
-                self.assertIs(type(engine.clock.costbar).observe_step, CostBarFallback.observe_step)
+            self.assertIs(type(engine.clock.costbar), CostBarFallback)                 # 左端渐变由费用尺补（42d8c74），不再包一层
             self.assertEqual(engine.clock.costbar.frames_per_dp, 30)
             self.assertEqual(engine.clock.costbar.cost_bar_roi, engine.clock.active_cost_roi)
 

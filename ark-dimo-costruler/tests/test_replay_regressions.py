@@ -295,5 +295,31 @@ class PausedCostBarAssist(unittest.TestCase):
         self.assertIn("costbar_assist_plateau", [n for _, n in got])
 
 
+class CostBarHiddenLead(unittest.TestCase):
+    """PC HUD: each DP fills 187 panel units but cost_bar_roi sees only the bright 181 (Global 1080p
+    UI 90% recording 2026-12-18: the bar reads 0 for ~4 frames after a wrap at 1.4 px/frame)."""
+
+    def test_subframe_counts_the_hidden_lead(self) -> None:
+        from ark_costruler.core.costbar import CostBarFallback
+
+        cb = CostBarFallback(Rect(0, 0, 162, 5), frames_per_dp=120, lead_px=6.3)
+        self.assertEqual(cb._subframe(0, 162), 0)
+        self.assertEqual(cb._subframe(1, 162), 5)  # (1 + 6.3) / 168.3 x 120
+        self.assertEqual(cb._subframe(81, 162), 62)
+        self.assertEqual(cb._subframe(162, 162), 120)
+        self.assertEqual(CostBarFallback(Rect(0, 0, 162, 5), frames_per_dp=120)._subframe(81, 162), 60)
+
+    def test_profiles_and_ui_scale_switch(self) -> None:
+        profile = resolve_profile("pc_1080p")
+        lut, alt = RulerEngine._load_profile_luts(profile)
+        clock = OrangeClock(profile, lut=lut, alt_lut=alt)
+        self.assertAlmostEqual(clock.costbar.lead_px, 6.3)
+        clock._apply_ui_scale(True)
+        self.assertAlmostEqual(clock.costbar.lead_px, 7.0)
+        clock._apply_ui_scale(False)
+        self.assertAlmostEqual(clock.costbar.lead_px, 6.3)
+        self.assertEqual(resolve_profile("emulator_1080p").cost_bar_lead_px, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
