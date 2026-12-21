@@ -30,7 +30,8 @@ class ColdLock(unittest.TestCase):
         image = self.images[segment]
 
         def sample(roi):
-            if roi not in be.rois or (hide and roi.height == 1):
+            # 这份真机扫描线是 2026-12-20 截的，没有后来登记的暂停键各行（费用尺 478fb57）：当没截到，费用尺退回印章条变暗
+            if roi not in be.rois or roi not in self.ids or (hide and roi.height == 1):
                 return []
             raw = base64.b64decode(self.fx["rows"][image[self.ids[roi]]])
             return list(zip(raw[::3], raw[1::3], raw[2::3]))
@@ -60,7 +61,7 @@ class ColdLock(unittest.TestCase):
                 ck._stop.set()
 
             def sample(roi):
-                if roi not in rois or i in gone or (hide and roi.height == 1):
+                if roi not in rois or roi not in self.ids or i in gone or (hide and roi.height == 1):
                     return []
                 raw = base64.b64decode(self.fx["rows"][image[self.ids[roi]]])
                 return list(zip(raw[::3], raw[1::3], raw[2::3]))
@@ -77,13 +78,14 @@ class ColdLock(unittest.TestCase):
 
     def test_direction_rows_are_dropped_once_the_direction_is_known(self):
         """多截那几行会让一部分截图慢好几毫秒，认准以后整局都不该再截。"""
-        full, few = 14, 6
+        # 暂停键图示框每一行一直截（费用尺 478fb57，UI 90% 和 100% 共 88 行；用户 2026-12-21：准确度优先于截图快慢）
+        full, few = 14 + 88, 6 + 88
         self.assertEqual(self.grabs("paused_falling_601"), [full] + [few] * 5)
         self.assertEqual(self.grabs("paused_falling_601", hide=True), [full] * 6)      # 看不清的时候接着看
 
     def test_direction_rows_come_back_for_the_next_battle(self):
         n = self.grabs("paused_falling_601", gone=(2, 3, 4))
-        self.assertEqual((n[0], n[1], n[-1]), (14, 6, 14), n)
+        self.assertEqual((n[0], n[1], n[-1]), (14 + 88, 6 + 88, 14 + 88), n)
 
     def test_missing_rows_leave_two_possibilities_in_trace(self):
         frame, trace = self.read("wgc", "paused_falling_601", hide=True)

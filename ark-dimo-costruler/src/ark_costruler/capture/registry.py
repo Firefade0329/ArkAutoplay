@@ -17,6 +17,7 @@ from ark_costruler.capture.pc import BitBltCaptureBackend, DxgiCaptureBackend, W
 from ark_costruler.capture.replay import DirectoryReplayBackend, SyntheticSealReplayBackend
 from ark_costruler.config import ProfileConfig
 from ark_costruler.core.direction_cue import cue_rois
+from ark_costruler.core.pause_button import glyph_rows
 from ark_costruler.types import PlatformKind, TargetInfo
 
 BACKEND_CLASSES: dict[str, type[CaptureBackend]] = {
@@ -40,6 +41,20 @@ def _direction_cue_rois(profile: ProfileConfig) -> list:
     alt = profile.alt_ui_scale
     if alt is not None:
         rois.extend(cue_rois(alt.seal_bar_roi, alt.direction_cue))
+    return rois
+
+
+def _pause_button_rois(profile: ProfileConfig) -> list:
+    """Scanlines of the pause-button glyph at the profile's native size, for every UI scale it has."""
+    if not profile.pause_button:
+        return []
+    w, h = profile.native_resolution.width, profile.native_resolution.height
+    scales = [profile.capture.ui_scaler]
+    if profile.alt_ui_scale is not None:
+        scales.append(profile.alt_ui_scale.ui_scaler)
+    rois: list = []
+    for scale in dict.fromkeys(scales):
+        rois.extend(glyph_rows(w, h, scale))
     return rois
 
 
@@ -104,6 +119,7 @@ def create_backend(
                 roi_list.append(profile.alt_ui_scale.seal_bar_roi)
                 roi_list.append(profile.alt_ui_scale.cost_bar_roi)
             roi_list.extend(_direction_cue_rois(profile))
+            roi_list.extend(_pause_button_rois(profile))
             kwargs.setdefault("rois", tuple(roi_list))
     elif key == "bitblt" and profile is not None:
         kwargs.setdefault("title_patterns", profile.capture.window_title_patterns)
@@ -116,6 +132,7 @@ def create_backend(
             profile.pause_indicator_roi,
         ]
         roi_list.extend(_direction_cue_rois(profile))
+        roi_list.extend(_pause_button_rois(profile))
         kwargs.setdefault("rois", tuple(roi_list))
         kwargs.setdefault("target_fps", max(1, min(120, int(round(profile.capture.target_hz)))))
     elif key == "sck" and profile is not None:

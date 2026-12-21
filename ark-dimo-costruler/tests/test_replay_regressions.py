@@ -22,6 +22,7 @@ from ark_costruler.config import resolve_profile
 from ark_costruler.core import clock as clock_mod
 from ark_costruler.core.clock import OrangeClock
 from ark_costruler.core.engine import RulerEngine
+from ark_costruler.core.pause_button import glyph_rows
 from ark_costruler.types import Direction, Frame, Rect
 
 DATA = Path(__file__).parent / "data"
@@ -41,12 +42,21 @@ def replay_scanlines(path: Path, segment: str = "full") -> dict[int, object]:
     roi_ids = {tuple(r): i for i, r in enumerate(fx["rois"])}
     seg = next(s for s in fx["segments"] if s["name"] == segment)
     clock = _make_clock(fx["profile"])
+    # Fixtures recorded before the clock read the pause button have none of its rows: replay them
+    # as a backend that did not capture those rows (the detector then falls back to seal dimming).
+    button_rows = {
+        (r.x, r.y, r.width, r.height)
+        for scale in (0.9, 1.0)
+        for r in glyph_rows(fx["width"], fx["height"], scale)
+    }
     out: dict[int, object] = {}
     for offset, used in enumerate(seg["frames"]):
         vf = seg["start_vf"] + offset
 
         def sampler(roi: Rect, _used=used, _vf=vf) -> list[tuple[int, int, int]]:
             key = str(roi_ids.get((roi.x, roi.y, roi.width, roi.height), -1))
+            if key not in _used and (roi.x, roi.y, roi.width, roi.height) in button_rows:
+                return []
             if key not in _used:
                 raise AssertionError(f"vf {_vf}: clock sampled unrecorded ROI {roi}")
             raw = rows[_used[key]]

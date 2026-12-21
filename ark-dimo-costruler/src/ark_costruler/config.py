@@ -130,6 +130,9 @@ class ProfileConfig:
     cost_bar_lead_px: float = 0.0
     # Rising/falling look of the seal bar (frame glow, end markers); None = not measured yet.
     direction_cue: DirectionCueConfig | None = None
+    # Read the top-right pause button for is_paused (core/pause_button.py; geometry from the
+    # frame size and ui_scaler). False = not measured for this client: seal dimming / pause ROI.
+    pause_button: bool = False
 
     @property
     def is_1080p(self) -> bool:
@@ -316,6 +319,7 @@ def load_profile(path: str | Path) -> ProfileConfig:
             crop_client_area=bool(cap_raw.get("crop_client_area", True)),
             ui_scaler=float(cap_raw.get("ui_scaler", 1.0)),
         ),
+        pause_button=bool(raw.get("pause_button", False)),
         alt_ui_scale=alt_cfg,
     )
 

@@ -34,7 +34,7 @@ class RulerSnapshot:
 
 
 # Trace records that differ only in time are merged (cnt / t1); any of these differing starts a new one.
-TRACE_MERGE_KEYS = ("raw", "cands", "cb", "oc", "cyc", "F", "dir", "paused", "flaky", "note", "dir_open", "alt_F")
+TRACE_MERGE_KEYS = ("raw", "cands", "cb", "oc", "cyc", "F", "dir", "paused", "flaky", "note", "dir_open", "alt_F", "psrc")
 
 
 class RulerEngine:
@@ -295,6 +295,8 @@ class RulerEngine:
             # Cold lock whose rising/falling branch is unproven: F is the rising reading,
             # alt_F the falling one (both with the timer offset applied).
             "dir_open": reading.direction_open,
+            # What decided "paused": button / button_held (side view) / seal_dim / meta / ...
+            "psrc": getattr(self.clock, "pause_source", None),
             "alt_F": (
                 reading.alt_total_frame + self._timer_offset
                 if reading.alt_total_frame is not None

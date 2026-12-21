@@ -120,7 +120,9 @@ class OrangeClock:
         self.battle_detector = battle_detector or BattleStateDetector(
             battle_indicator_roi=profile.battle_indicator_roi,
             pause_indicator_roi=profile.pause_indicator_roi,
+            pause_button=profile.pause_button,
         )
+        self.pause_source: str = "meta"
         self._configured_hz = sampling_hz or profile.capture.target_hz
 
         self.latest_frame: int | None = None
@@ -150,6 +152,9 @@ class OrangeClock:
         self.costbar.reset()
         self.fuser.reset()
         self.cursor_subpixel.reset()
+        reset_detector = getattr(self.battle_detector, "reset", None)
+        if reset_detector is not None:
+            reset_detector()
         self.latest_frame = None
         self._seen_valid_fill_this_battle = False
         self._was_in_battle = False
@@ -174,6 +179,14 @@ class OrangeClock:
     def active_ui_scaler(self) -> float:
         if self._active_ui_scale_is_alt and self.profile.alt_ui_scale is not None:
             return self.profile.alt_ui_scale.ui_scaler
+        return self.profile.capture.ui_scaler
+
+    @property
+    def active_ui_scaler(self) -> float:
+        """In-game UI scale of the active layout (sizes the pause button)."""
+        alt = self.profile.alt_ui_scale
+        if self._active_ui_scale_is_alt and alt is not None:
+            return alt.ui_scaler
         return self.profile.capture.ui_scaler
 
     def _apply_ui_scale(self, use_alt: bool) -> None:
@@ -381,7 +394,9 @@ class OrangeClock:
             frame,
             has_seal_candidates=bool(candidates),
             seal_row=seal_row,
+            ui_scaler=self.active_ui_scaler,
         )
+        self.pause_source = getattr(state, "pause_source", "meta")
 
         # Automatically reset state when leaving battle.
         # For live pixel-heuristic detection (no explicit metadata["in_battle"]), debounce
