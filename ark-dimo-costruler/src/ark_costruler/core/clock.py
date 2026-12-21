@@ -647,10 +647,10 @@ class OrangeClock:
             costbar_px = cb.white_px if cb.total_px > 0 else None
             if self.latest_frame is not None:
                 if step.frozen:
-                    if cb.step_frames > 0 and (
-                        step.note == "reanchor_pending" or self._paused_occlusion_step_ok(cb, state.is_paused)
-                    ):
-                        # Master occluded or reanchor_pending without strong lock: bridge with white DP bar & mark Flaky
+                    if cb.step_frames > 0 and self._paused_occlusion_step_ok(cb, state.is_paused):
+                        # Master occluded or reanchor_pending without strong lock: bridge with white DP bar & mark Flaky.
+                        # A pending re-anchor says nothing about whether the game runs, so it gets the same
+                        # pause gate: late in a pause a DP change is a deploy/refund or an effect, not a frame.
                         self._bridge_occlusion(cb, state.is_paused)
                         note = "costbar_assist_occlusion"
                     elif state.is_paused and self._retract_paused_wrap(cb):

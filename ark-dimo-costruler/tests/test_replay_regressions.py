@@ -590,3 +590,18 @@ class StretchedSealReanchor(unittest.TestCase):
                 self.assertLessEqual(f, 3856 + int((t - t0) * 30) + 2, f"ahead of time at {t:.3f}")
         self.assertEqual(got[-1], rows[-1][6])  # back on the device's (correct) line afterwards
 
+
+class PausedDeployDuringPendingReanchor(unittest.TestCase):
+    """ArkAutoplay device log 2026-12-21 17:18:09 (pc_1080p): the seal bar was partly hidden and a
+    re-anchor was pending when the game paused at 5801. Deploying spent DP and the bar moved
+    45 -> 16 -> 13 -> 14 -> 5 -> 45; the 13 -> 14 tick was bridged as a frame (5802) although the
+    game stayed paused, because a pending re-anchor skipped the pause gate of the DP-bar bridge."""
+
+    def test_paused_frame_does_not_move(self) -> None:
+        sc = json.loads((DATA / "paused_deploy_pending_reanchor_1080p.json").read_text(encoding="utf-8"))
+        rows = sc["rows"]
+        got = [f for f, _ in feed(rows, sc["height"], sc["start"]["cyc"], sc["start"]["dir"])]
+        paused = [r[3] for r in rows for _ in range(r[2])]
+        last_run = max(i for i, p in enumerate(paused) if not p)
+        self.assertEqual(got[last_run], 5801)
+        self.assertEqual(set(got[last_run:]), {5801}, "frame moved while paused")
