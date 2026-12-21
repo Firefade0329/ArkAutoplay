@@ -9,10 +9,14 @@ from ark_costruler.core.color import extract_row_rgb, is_orange, row_mean_bright
 from ark_costruler.core.pause_button import ButtonState, read_pause_button
 from ark_costruler.types import Frame, PixelRow, Rect
 
-# A button state shown for less than this is a blip: a touch tap that unpauses, selects a unit and
+# "Running" shown for less than this is a blip: a touch tap that unpauses, selects a unit and
 # pauses again within a few ms, or a frame step. The side view that follows keeps the state that
 # was on screen before the blip. Nine recordings 2026-12-21 at 60 fps: 517 running stretches of
 # 1..4 frames (<= 67 ms) inside pauses, none of 5..7, the next shortest 8 frames (133 ms).
+# "Paused" is kept at once (ArkAutoplay, 2026-12-21): ArkAutoplay confirms a pause and selects a unit
+# or picks up a card right away, so a real pause can be on screen for less than this before the side
+# view hides the button; holding "running" from before it would bridge DP changes as frames and make
+# ArkAutoplay press pause again in the side view, which unpauses the game.
 BUTTON_STABLE_S = 0.1
 
 
@@ -33,7 +37,8 @@ class BattleStateDetector:
     2. The top-right pause button (profiles with ``pause_button``): the only element that says
        whether the game runs. Two bars = running, triangle = paused (``core/pause_button.py``).
     3. While the button is hidden (side view: holding a card, a unit or skill selected) or
-       covered, the last state it showed for at least ``BUTTON_STABLE_S``. Side view keeps a
+       covered, the last pause it showed, or "running" it showed for at least ``BUTTON_STABLE_S``
+       (a shorter one is a blip inside a pause). Side view keeps a
        pause paused, and while running it only slows the game (bullet time), which the seal bar
        measures like any other speed.
     4. Before the button has been read this battle, or when its rows were not captured:
@@ -103,7 +108,8 @@ class BattleStateDetector:
                 now = frame.timestamp_s
                 if shown != self._shown_paused:
                     self._shown_paused, self._shown_since_s = shown, now
-                if self._button_paused is None or now - self._shown_since_s >= BUTTON_STABLE_S:
+                # only "running" has to last: a pause the button showed is real even if it was short
+                if self._button_paused is None or shown or now - self._shown_since_s >= BUTTON_STABLE_S:
                     self._button_paused = shown
                 self._last_paused = shown
                 return BattleState(in_battle=in_battle, is_paused=shown, pause_source="button")

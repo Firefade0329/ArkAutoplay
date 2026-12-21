@@ -78,7 +78,7 @@ class ColdLock(unittest.TestCase):
 
     def test_direction_rows_are_dropped_once_the_direction_is_known(self):
         """多截那几行会让一部分截图慢好几毫秒，认准以后整局都不该再截。"""
-        # 暂停键图示框每一行一直截（费用尺 478fb57，UI 90% 和 100% 共 88 行；用户 2026-12-21：准确度优先于截图快慢）
+        # 暂停键图示框每一行一直截（费用尺 478fb57，UI 90% 和 100% 共 88 行；PR #4，2026-12-21：准确度优先于截图快慢）
         full, few = 14 + 88, 6 + 88
         self.assertEqual(self.grabs("paused_falling_601"), [full] + [few] * 5)
         self.assertEqual(self.grabs("paused_falling_601", hide=True), [full] * 6)      # 看不清的时候接着看

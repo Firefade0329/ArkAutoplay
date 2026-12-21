@@ -161,6 +161,26 @@ class DetectorUsesTheButton(unittest.TestCase):
         st = self.detect(det, frame("side_view_paused", DIMMED_SEAL, t=1.25))
         self.assertEqual((st.is_paused, st.pause_source), (False, "button_held"))
 
+    def test_a_short_real_pause_before_the_side_view_is_kept(self) -> None:
+        # ArkAutoplay pauses, confirms the pause and selects a unit (or picks up a card) at once: the
+        # triangle can be on screen for less than BUTTON_STABLE_S before the side view hides it. Only a
+        # "running" can be a blip; the game did pause, so the side view stays paused. Real-machine clock
+        # traces (2026-12-09..18): the first paused stretch before the first step / selection blip was
+        # 0.087..0.2 s in most pauses.
+        for blip in (False, True):
+            det = self.detector()
+            for i in range(60):
+                self.detect(det, frame("running", RUNNING_SEAL, t=i / 60))
+            t = 1.0
+            for i in range(3):  # paused for 50 ms
+                st = self.detect(det, frame("paused", DIMMED_SEAL, t=t + i / 60))
+                self.assertEqual((st.is_paused, st.pause_source), (True, "button"))
+            if blip:  # touch selection: unpause, tap the unit, pause again
+                self.detect(det, frame("running", RUNNING_SEAL, t=t + 3 / 60))
+            for i in range(4, 30):
+                st = self.detect(det, frame("side_view_paused", DIMMED_SEAL, t=t + i / 60))
+                self.assertEqual((st.is_paused, st.pause_source), (True, "button_held"), f"blip {blip}, tick {i}")
+
     def test_falls_back_to_seal_dimming_until_the_button_is_read(self) -> None:
         det = self.detector()
         st = self.detect(det, frame("side_view_paused", DIMMED_SEAL))
