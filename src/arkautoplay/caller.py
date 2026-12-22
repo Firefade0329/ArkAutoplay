@@ -6,6 +6,7 @@
 - 一组一局只报一次（self.called 只往前走）：时钟往回抖一两帧不会再响。读不准的时候过去了的组不补响，日志里说一句。
 - 时间写成“秒:帧”，和费用尺、轴表一样；轴里写了“时间写法”（纯30帧、帧从1）就照那种写。
 - 到点后那一组留在“现在”，过 NOW_FRAMES 帧才走。按游戏帧算：人暂停下来慢慢做的时候它不会跑掉。
+  走了以后留在列表最上面当“做过的”，最多 DONE_ROWS 步，全灰（使用者 2026-12-22 要的）。
 - 提示音（Settings.beep，面板默认开）：提前 1 秒低音一下，到点高音一下；和上一组挨得近时不响低音，免得分不清是哪一组。
 """
 from __future__ import annotations
@@ -22,8 +23,8 @@ from arkautoplay.bar import BarTracker
 from arkautoplay.rounds import FrameTrack
 
 ROWS = 7                            # 一共列几步（有哪一组比这还多，就照那一组的步数列）
-NOW_FRAMES = 45                     # 到点后在“现在”留多久（游戏帧）
-NOW_GROUPS = 2                      # “现在”最多留几组
+NOW_FRAMES = 15                     # 到点后在“现在”留多久（游戏帧），之后算做过的
+DONE_ROWS = 3                       # 列表最上面最多留几步做过的
 WARN_FRAMES = 30                    # 提前多少帧响低音
 WARN_GAP = 40                       # 离上一组不到这么多帧就不响低音
 OPS_CN = {"deploy": "部署", "skill": "开技能", "retreat": "撤退"}
@@ -162,7 +163,7 @@ class Caller:
         if not 0 <= self.first < max(1, self.total):
             raise SystemExit(f"轴只有 {self.total} 组，没有第 {self.first + 1} 组")
         self.groups = self.groups[self.first:]
-        self.rows = max([ROWS] + [len(shown_items(items)) for _, items in self.groups])
+        self.rows = max([ROWS] + [len(shown_items(items)) for _, items in self.groups]) + DONE_ROWS
         self.track = FrameTrack()
         self.shift = 0                                        # 费用尺的计时平移（时差调整）：认新的一局时先扣掉（用户 2026-12-22）
         self.round = 0
@@ -174,20 +175,17 @@ class Caller:
         return time_text(frame, self.axis.tmode)
 
     def view(self, frame):
-        """这一帧该显示什么：rows 每行一步 {kind, at, left, text, up}，kind 是 now（到点了）/ soon（1 秒内）/ next；
+        """这一帧该显示什么：rows 每行一步 {kind, at, left, text, up}，kind 是 done（做过的，最多 DONE_ROWS 步）/
+        now（到点不到 NOW_FRAMES 帧）/ soon（1 秒内）/ next；frame 是 None（等开局、读不准）时后面的是 far。
         up：接下来要做的那一组（还没到点、离得最近、有要显示的步），和正在“现在”的那几步（用户 2026-12-22）；
-        idx 是接下来那一组的序号（从 0 数，全过了等于组数）。frame 是 None（等开局、读不准）时从最后读准的地方列起，不写还有多久。
-        行数不够时先让最近到点的那一组列全，再往前、往后补。"""
+        idx 是接下来那一组的序号（从 0 数，全过了等于组数）。frame 是 None 时从最后读准的地方列起，不写还有多久。"""
         known = frame if frame is not None else (self.track.frame + self.shift if self.round and self.track.frame is not None else None)
         idx = 0 if known is None else sum(1 for t, _ in self.groups if t <= known)
-        rows = []
-        if frame is not None:
-            shown = [(t, shown_items(texts)) for t, texts in self.groups[:idx]]
-            shown = [(t, x) for t, x in shown if x][-NOW_GROUPS:]
-            for t, texts in reversed(shown):
-                if frame - t < NOW_FRAMES and len(rows) + len(texts) <= self.rows:
-                    rows = [dict(x, kind="now", at=self.time(t), up=frame - t < 15,
-                                 left="现在" if frame - t < 15 else left_text(t - frame)) for x in texts] + rows
+        past = [(t, x) for t, texts in self.groups[:idx] for x in shown_items(texts)]
+        now = [(t, x) for t, x in past if frame is not None and frame - t < NOW_FRAMES]
+        done = past[:len(past) - len(now)][-DONE_ROWS:]
+        rows = [dict(x, kind="done", at=self.time(t), left="", up=False) for t, x in done]
+        rows += [dict(x, kind="now", at=self.time(t), left="现在", up=True) for t, x in now]
         first = frame is not None
         for t, texts in self.groups[idx:]:
             if len(rows) >= self.rows:

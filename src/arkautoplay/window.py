@@ -394,8 +394,8 @@ class MiniWindow:
             memo.pack_forget()
             return
         kind = r.get("kind")
-        past = kind == "now" and r.get("left") != "现在"
-        current = kind == "now" and not past
+        past = kind == "done"                                 # 做过的：全灰
+        current = kind == "now"
         bg = NOW_BG if current else BG
         far = kind == "far"
         tcol = PAST if past else (WHITE if current else (PAST if far else DIM))

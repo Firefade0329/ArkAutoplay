@@ -195,11 +195,13 @@ class Calls(unittest.TestCase):
         self.assertEqual((idx, [r["left"] for r in rows]), (0, [""] * 5))
         rows, idx = c.view(310)
         self.assertEqual([(r["kind"], r["at"], r["left"]) for r in rows],
-                         [("now", "9:12", "+0:28"), ("soon", "10:30", "0:20"), ("soon", "10:30", "0:20"), ("next", "21:02", "10:23")])
+                         [("done", "3:00", ""), ("done", "9:12", ""), ("soon", "10:30", "0:20"), ("soon", "10:30", "0:20"),
+                          ("next", "21:02", "10:23")])
         self.assertEqual(idx, 2)
         rows, idx = c.view(331)
-        self.assertEqual([r["left"] for r in rows], ["现在", "现在", "10:02"])
-        self.assertEqual(c.view(9999), ([], 4))
+        self.assertEqual([r["left"] for r in rows], ["", "", "现在", "现在", "10:02"])
+        rows, idx = c.view(9999)                              # 全做完：只留最后三步做过的（使用者 2026-12-22）
+        self.assertEqual((idx, [r["kind"] for r in rows], rows[-1]["at"]), (4, ["done"] * 3, "21:02"))
         self.assertEqual(self.caller(frame_offset=-2).view(None)[0][0]["at"], "2:28")
 
     def feed(self, c, s):
@@ -253,16 +255,17 @@ class Calls(unittest.TestCase):
         c = self.caller()
         self.feed(c, Script().out(4).opening().battle(10, 0))
         rows, idx = c.view(None)
-        self.assertEqual((idx, rows[0]["at"], {r["kind"] for r in rows}, {r["left"] for r in rows}), (2, "10:30", {"far"}, {""}))
+        far = [r for r in rows if r["kind"] != "done"]
+        self.assertEqual((idx, far[0]["at"], {r["kind"] for r in far}, {r["left"] for r in rows}), (2, "10:30", {"far"}, {""}))
 
     def test_every_step_of_a_big_group_is_listed(self):
         """外部审计 2026-12-13 A09：同一帧 8 步以前只列 7 步；六步接着两步时，正该做的那两步被截掉。"""
         steps = "".join(f"60 技能 {i},3\n" for i in range(8))
         c = self.caller_for("卡栏: 伊内丝\n" + steps)
-        self.assertEqual(c.rows, 8)
+        self.assertEqual(c.rows, 8 + C.DONE_ROWS)                          # 加上最上面做过的几步（使用者 2026-12-22）
         self.assertEqual(len(c.view(60)[0]), 8)
         c = self.caller_for("卡栏: 伊内丝\n" + "".join(f"60 技能 {i},3\n" for i in range(6)) + "62 技能 8,3\n62 技能 9,3\n")
-        self.assertEqual([r["text"] for r in c.view(62)[0]], ["开技能 (8,3)", "开技能 (9,3)"])
+        self.assertEqual([r["text"] for r in c.view(62)[0]][-2:], ["开技能 (8,3)", "开技能 (9,3)"])
 
     def caller_for(self, text, **kw):
         p = Path(self.d.name) / "另一条.txt"
@@ -313,10 +316,10 @@ class Calls(unittest.TestCase):
         self.assertEqual(watch.groups[0][1][0]["memo"], "先放")
         self.assertEqual(live.groups[0][1][0]["memo"], "")
         rows, _ = watch.view(80)                          # 60 那组已过（不在“现在”），100 那组报轴不显示
-        self.assertEqual([(r["at"], r["act"], r["up"]) for r in rows if r["kind"] != "now"],
+        self.assertEqual([(r["at"], r["act"], r["up"]) for r in rows if r["kind"] not in ("now", "done")],
                          [(watch.time(105), "部署", True), (watch.time(105), "开技能", True), (watch.time(320), "开技能", False)])
         rows, _ = watch.view(62)
-        self.assertEqual([(r["act"], r["kind"] == "now", r["up"]) for r in rows][:3],
+        self.assertEqual([(r["act"], r["kind"] == "now", r["up"]) for r in rows if r["kind"] != "done"][:3],
                          [("部署", True, True), ("部署", False, True), ("开技能", False, True)])   # 正在“现在”的和接下来那一组
 
     def test_timer_shift_does_not_look_like_a_new_round(self):
