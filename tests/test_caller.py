@@ -303,6 +303,22 @@ class Calls(unittest.TestCase):
         self.assertEqual([g["group"] for g in watch.report], [1, 2, 3, 4, 5, 6, 7])
         self.assertEqual(self.beeps.count("now"), 4)
 
+    def test_upcoming_group_and_its_note(self):
+        """用户 2026-12-22：报轴时部署 / 技能 / 撤退的备注放 memo（快到时写第二行），实战不放；
+        接下来那一组（跳过报轴不显示的组）和正在“现在”的那几步标 up。"""
+        text = ("卡栏: 伊内丝 可露希尔\n60 部署 伊内丝 D5 右  # 先放\n100 拿取 卡位2\n105 部署 可露希尔 E3 上  # 等狗\n"
+                "105 技能 D5\n320 技能 D5\n")
+        watch = self.caller_for(text)
+        live = C.Caller(watch.axis, None, Settings(), self.names, log=self.logs.append, live=True)
+        self.assertEqual(watch.groups[0][1][0]["memo"], "先放")
+        self.assertEqual(live.groups[0][1][0]["memo"], "")
+        rows, _ = watch.view(80)                          # 60 那组已过（不在“现在”），100 那组报轴不显示
+        self.assertEqual([(r["at"], r["act"], r["up"]) for r in rows if r["kind"] != "now"],
+                         [(watch.time(105), "部署", True), (watch.time(105), "开技能", True), (watch.time(320), "开技能", False)])
+        rows, _ = watch.view(62)
+        self.assertEqual([(r["act"], r["kind"] == "now", r["up"]) for r in rows][:3],
+                         [("部署", True, True), ("部署", False, True), ("开技能", False, True)])   # 正在“现在”的和接下来那一组
+
     def test_timer_shift_does_not_look_like_a_new_round(self):
         """时差调整（费用尺的计时平移）：报轴按平移后的帧报，认新的一局按没平移的帧（用户 2026-12-22）。"""
         c = self.caller()

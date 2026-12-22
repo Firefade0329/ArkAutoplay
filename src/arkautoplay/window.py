@@ -29,6 +29,7 @@ RED_TEXT = "#ff6b5e"
 PAUSE_ACT = "#c9d2dc"
 FAMILY = "Microsoft YaHei UI"
 ALPHA = 0.85
+UP_TIME = "#ffd166"                                         # 接下来那一组的剩余时间（用户 2026-12-22 要醒目）
 ACT_COLORS = {"deploy": CYAN, "skill": AMBER, "retreat": RED_TEXT, "pause": PAUSE_ACT, "take": DIM, "": WHITE}
 # 圆点：读数来源 → 颜色（费用尺悬浮窗徽章框的颜色；不稳 flaky 优先标红）
 DOT_COLORS = {"orange_seal": CYAN, "orange_frozen": AMBER, "costbar_fallback": AMBER, "fake": CYAN}
@@ -177,6 +178,7 @@ class MiniWindow:
         self.f_row = tkfont.Font(root, family=FAMILY, size=-round(px * 0.9))
         self.f_act = tkfont.Font(root, family=FAMILY, size=-round(px * 0.95), weight="bold")
         self.f_small = tkfont.Font(root, family=FAMILY, size=-round(px * 0.78))
+        self.f_up = tkfont.Font(root, family=FAMILY, size=-round(px * 0.9), weight="bold")
         self.f_btn = tkfont.Font(root, family=FAMILY, size=-round(px * 0.8), weight="bold")
         self.f_msg = tkfont.Font(root, family=FAMILY, size=-max(11, round(px * 0.75)))
         self.f_icon = tkfont.Font(root, family=self.icons, size=-round(px * 0.95)) if self.icons else self.f_row
@@ -289,7 +291,8 @@ class MiniWindow:
     def set_rows(self, n, samples):
         """列表定几行、多宽（量最宽的一句：跑的时候窗口不会一跳一跳）。"""
         for cells in self.row_widgets:
-            cells[0].destroy()
+            for w in cells:
+                w.destroy()
         self.row_widgets, self.n_rows = [], n
         cap = self.f_act.measure("开技能") + self.f_row.measure(" 凯尔希·思衡托 ") + self.f_small.measure("E3 右 右数第10张")
         width = min(cap, max([self.f_act.measure("开技能") + self.f_row.measure(" 可露希尔 ") + self.f_small.measure("E3 右")]
@@ -304,17 +307,20 @@ class MiniWindow:
             at = tk.Label(self.rows_box, bg=BG, font=self.f_row, anchor="e")
             left = tk.Label(self.rows_box, bg=BG, font=self.f_row, anchor="e")
             txt = tk.Frame(self.rows_box, bg=BG)
-            act = tk.Label(txt, bg=BG, font=self.f_act)
-            who = tk.Label(txt, bg=BG, font=self.f_row)
-            where = tk.Label(txt, bg=BG, font=self.f_small)
+            top = tk.Frame(txt, bg=BG)
+            top.pack(side="top", anchor="w")
+            act = tk.Label(top, bg=BG, font=self.f_act)
+            who = tk.Label(top, bg=BG, font=self.f_row)
+            where = tk.Label(top, bg=BG, font=self.f_small)
             for w in (act, who, where):
                 w.pack(side="left", padx=(0, 4))
+            memo = tk.Label(txt, bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left")   # 快到时的备注（第二行）
             at.grid(row=i, column=0, sticky="e", padx=(12, 4), pady=1)
             left.grid(row=i, column=1, sticky="e", padx=(4, 4), pady=1)
             txt.grid(row=i, column=2, sticky="w", padx=(8, 10), pady=1)
-            for w in (line, at, left, txt, act, who, where):
+            for w in (line, at, left, txt, top, act, who, where, memo):
                 self.draggable(w)
-            self.row_widgets.append((line, at, left, txt, act, who, where))
+            self.row_widgets.append((line, at, left, txt, act, who, where, top, memo))
 
     def show(self, v):
         """v：panel 算好的这一刻该显示什么（键见 Panel._view）。"""
@@ -379,12 +385,13 @@ class MiniWindow:
                 self._row(cells, rows[i] if i < len(rows) else None)
 
     def _row(self, cells, r):
-        line, at, left, txt, act, who, where = cells
+        line, at, left, txt, act, who, where, top, memo = cells
         if r is None:
-            for w in (line, at, left, txt, act, who, where):
+            for w in (line, at, left, txt, top, act, who, where, memo):
                 w.configure(bg=BG)
-            for w in (at, left, act, who, where):
+            for w in (at, left, act, who, where, memo):
                 w.configure(text="")
+            memo.pack_forget()
             return
         kind = r.get("kind")
         past = kind == "now" and r.get("left") != "现在"
@@ -392,10 +399,11 @@ class MiniWindow:
         bg = NOW_BG if current else BG
         far = kind == "far"
         tcol = PAST if past else (WHITE if current else (PAST if far else DIM))
-        for w in (line, at, left, txt, act, who, where):
+        for w in (line, at, left, txt, top, act, who, where, memo):
             w.configure(bg=bg)
+        up = r.get("up") and not past
         at.configure(text=r.get("at", ""), fg=tcol)
-        left.configure(text=r.get("left", ""), fg=tcol)
+        left.configure(text=r.get("left", ""), fg=UP_TIME if up else tcol, font=self.f_up if up else self.f_row)   # 接下来那一组：剩余时间醒目
         a = r.get("act") or r.get("text", "")
         acol = PAST if past else (DIM if r.get("auto") else ACT_COLORS.get(r.get("op", ""), WHITE))
         afont = self.f_small if r.get("auto") else self.f_act
@@ -405,6 +413,13 @@ class MiniWindow:
         rest = self.text_w - afont.measure(a) - (self.f_row.measure(who_t) if who_t else 0) - 12
         where.configure(text=" ".join(x for x in (r.get("where", ""), r.get("note", "")) if x), fg=PAST if past else DIM,
                         wraplength=max(self.f_small.measure("八个字的一段备注"), rest), justify="left")
+        m = r.get("memo", "") if up else ""
+        if m:
+            memo.configure(text=m, wraplength=self.text_w)
+            memo.pack(side="top", anchor="w")
+        else:
+            memo.configure(text="")
+            memo.pack_forget()
 
 
 class Menu:

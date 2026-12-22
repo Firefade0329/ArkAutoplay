@@ -55,6 +55,7 @@ def call_items(axis, names=None, shift=0, live=False):
     其余几样给小窗分层显示（用户 2026-12-22）：act 行为、who 对象、where 位置和方向（还有卡位），note 备注。
     报轴（live=False）不显示没备注的暂停和拿取（hide，不响提示音）；有备注的暂停把备注写在行为那一格。
     实战（live=True）暂停写“暂停 备注”；拿取写“进子弹时间”（auto：程序自己做），有备注就只写备注。
+    报轴时部署、技能、撤退的备注放 memo：小窗只在快到这一步时写在第二行（用户 2026-12-22）。
     技能、撤退没写是谁时，补上那一格现在是谁：用实战那套记账（bar.BarTracker，书刀自己离场、字卡不占格、
     指挥中心撤了还在格上都算进去），记账也说不出来就不写名字。"""
     bar, out = BarTracker(axis.bar, axis.tokens, axis.steps, support=getattr(axis, "support", None)), []
@@ -88,7 +89,7 @@ def call_items(axis, names=None, shift=0, live=False):
                 where.append(f"右数第{st.slot + 1}张")
             where = " ".join(p for p in where if p)
             items.append(dict(text=" ".join(p for p in (OPS_CN[st.op], who, where) if p), op=st.op, act=OPS_CN[st.op],
-                              who=who, where=where, note="", hide=False, auto=False))
+                              who=who, where=where, note="", memo="" if live else note, hide=False, auto=False))
         out.append((f + shift, items))
     return out
 
@@ -173,7 +174,8 @@ class Caller:
         return time_text(frame, self.axis.tmode)
 
     def view(self, frame):
-        """这一帧该显示什么：rows 每行一步 {kind, at, left, text}，kind 是 now（到点了）/ soon（1 秒内）/ next；
+        """这一帧该显示什么：rows 每行一步 {kind, at, left, text, up}，kind 是 now（到点了）/ soon（1 秒内）/ next；
+        up：接下来要做的那一组（还没到点、离得最近、有要显示的步），和正在“现在”的那几步（用户 2026-12-22）；
         idx 是接下来那一组的序号（从 0 数，全过了等于组数）。frame 是 None（等开局、读不准）时从最后读准的地方列起，不写还有多久。
         行数不够时先让最近到点的那一组列全，再往前、往后补。"""
         known = frame if frame is not None else (self.track.frame + self.shift if self.round and self.track.frame is not None else None)
@@ -184,14 +186,17 @@ class Caller:
             shown = [(t, x) for t, x in shown if x][-NOW_GROUPS:]
             for t, texts in reversed(shown):
                 if frame - t < NOW_FRAMES and len(rows) + len(texts) <= self.rows:
-                    rows = [dict(x, kind="now", at=self.time(t), left="现在" if frame - t < 15 else left_text(t - frame))
-                            for x in texts] + rows
+                    rows = [dict(x, kind="now", at=self.time(t), up=frame - t < 15,
+                                 left="现在" if frame - t < 15 else left_text(t - frame)) for x in texts] + rows
+        first = frame is not None
         for t, texts in self.groups[idx:]:
             if len(rows) >= self.rows:
                 break
             n = None if frame is None else t - frame
             kind = ("far" if known is not None else "next") if n is None else "soon" if n <= WARN_FRAMES else "next"
-            rows += [dict(x, kind=kind, at=self.time(t), left="" if n is None else left_text(n)) for x in shown_items(texts)]
+            shown = shown_items(texts)
+            rows += [dict(x, kind=kind, at=self.time(t), left="" if n is None else left_text(n), up=first) for x in shown]
+            first = first and not shown
         return rows[:self.rows], idx
 
     def _say(self, event, frame):
