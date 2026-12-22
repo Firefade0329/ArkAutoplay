@@ -13,7 +13,8 @@ from arkautoplay import winapi
 from arkautoplay.feedback import _plain
 
 ID = re.compile(r"cmd-([A-Za-z0-9_-]{1,40})\.json")
-RUN_FIELDS = {"do", "axis", "from", "resume", "exit_at_pause", "stop_at", "slow_drag", "restart"}
+RUN_FIELDS = {"do", "axis", "from", "resume", "exit_at_pause", "stop_at", "slow_drag", "restart", "smart_speed", "speed_up",
+              "speed_back"}
 
 
 def elevated():
@@ -81,7 +82,7 @@ class Session:
         if _digest(path) != self.known[name]:
             raise ValueError("启动后轴已修改")
         flags = {"resume": "--resume", "exit_at_pause": "--exit-at-pause", "slow_drag": "--slow-drag",
-                 "restart": "--restart-first"}
+                 "restart": "--restart-first", "smart_speed": "--smart-speed"}
         if any(type(cmd.get(k, False)) is not bool for k in flags):
             raise ValueError("开关只能填 true 或 false")
         start = cmd.get("from", 1)
@@ -97,6 +98,11 @@ class Session:
             if type(end) is not int or end <= start:
                 raise ValueError("停止组要晚于起始组")
             args += ["--stop-at", str(end)]
+        for k in ("speed_up", "speed_back"):                  # 智能倍速的两个帧数，范围由 run 自己检查
+            if k in cmd:
+                if type(cmd[k]) is not int or not cmd.get("smart_speed") or not 1 <= cmd[k] <= 9999:
+                    raise ValueError(f"{k} 填整数帧数，只能和 smart_speed: true 一起用")
+                args += ["--" + k.replace("_", "-"), str(cmd[k])]
         return args + [flag for k, flag in flags.items() if cmd.get(k)]
 
     def pending(self):

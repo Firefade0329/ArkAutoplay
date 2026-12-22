@@ -44,6 +44,32 @@ def side_pose_file():
     return work_dir() / "side_pose.json"
 
 
+# 本次程序开着期间绿格自动标定过的侧视位姿（用户 2026-12-22）：同关卡、分辨率、界面缩放的下一局接着用，
+# 不写进 side_pose.json（那份只在“标定侧视”时改）。面板重新标定以后清掉（forget_session_side）
+_SESSION_SIDE = {}
+
+
+def _side_key(level_id, w, h, ui):
+    return (level_id, int(w), int(h), round(float(ui)))
+
+
+def session_side_pose(level_id, w, h, ui, log=print):
+    pose = _SESSION_SIDE.get(_side_key(level_id, w, h, ui))
+    if pose is not None:
+        log(Detail("用本次程序前几局绿格自动标定的侧视位姿（同关卡、分辨率、界面缩放）"))
+    return pose
+
+
+def keep_session_side(ex):
+    """一局结束：这一局自动标定成功过，就把最后用的位姿留给本次程序的下一局。"""
+    if getattr(ex, "side_calibrated", False) and ex.side_pose is not None and ex.size:
+        _SESSION_SIDE[_side_key(ex.axis.level_id, *ex.size, ex.s.ui_percent)] = ex.side_pose
+
+
+def forget_session_side():
+    _SESSION_SIDE.clear()
+
+
 def load_side_pose(w, h, log=print, level_id=None):
     p = side_pose_file()
     if not p.exists():
@@ -608,6 +634,15 @@ def _apply_game_keys(settings, g, log, info):
         for j in range(i + 1, len(used)):
             if used[i][1] == used[j][1]:
                 raise SystemExit(f"游戏里“{used[i][0]}”和“{used[j][0]}”是同一个键 {used[i][1]}：程序分不清，先到游戏设置里改开")
+    if settings.smart_speed:                                  # 智能倍速按游戏自己的倍速键（用户 2026-12-22）
+        sk, cn = k.get("changeSpeed"), gamesettings.FUNC_CN["changeSpeed"]
+        if not sk:
+            raise SystemExit(f"智能倍速要用游戏里的“{cn}”键，" + ("它没有绑定按键" if sk == "" else "它绑的键程序认不出")
+                             + "：到游戏设置里绑一个字母、数字这类普通键，或者不开智能倍速")
+        clash = [n for n, key in used if key == sk] + (["取消暂停（ESC）"] if sk == settings.unpause_key else [])
+        if clash:
+            raise SystemExit(f"游戏里“{cn}”和“{clash[0]}”是同一个键 {sk}：智能倍速会误按，先到游戏设置里改开，或者不开智能倍速")
+        settings.speed_key = sk
     for name, key in used[1:]:
         if key == settings.unpause_key:
             raise SystemExit(f"游戏里“{name}”绑的是 {key}：程序步进、选中时要用 {key} 取消暂停，会误按到{name}。先到游戏设置里换个键")
@@ -739,6 +774,9 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     cleanup = []
     info = {"mode": mode, "clock": clock_kind}
     if mode == "dry":
+        if settings.smart_speed:
+            log("离线演练不切倍速：智能倍速只在实战里用")
+            settings.smart_speed = False
         from arkautoplay.clock import FakeClock
         ck = FakeClock(speed=speed)
         inp = inputs.NullInput(ck, log=log)
@@ -779,14 +817,17 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         if report_path is not None and mode != "restart":
             from arkautoplay.feedback import prune_shots
             cleanup.append(lambda: prune_shots(shots.parent))  # 收尾时做：这时 ex.run 已经结束，停下截图写完了
-        ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event,
-                      side_pose=load_side_pose(w, h, log, ax.level_id) if mode != "restart" else None,
+        pose = None
+        if mode != "restart":
+            pose = session_side_pose(ax.level_id, w, h, settings.ui_percent, log) or load_side_pose(w, h, log, ax.level_id)
+        ex = Executor(ax, stage, ck, inp, grab, settings, names, log, status, stop_event, side_pose=pose,
                       size=(w, h), shots_dir=shots, report_path=report_path,
                       info=info)
         ex.grab_menu = g.grab_fresh
         ex.use_lags(load_lags())
         ex.use_hold(load_hold())
         cleanup.append(lambda: save_learned(ex))
+        cleanup.append(lambda: keep_session_side(ex))
     except BaseException:                                 # 后面出错：已经开了的时钟、截图要关掉（审计 F18）
         _run_all(cleanup)
         raise
@@ -822,6 +863,14 @@ def settings_from(a):
         from arkautoplay.executor import simple_mode
         simple_mode(s)
     s.exit_at_pause = a.exit_at_pause
+    s.smart_speed = bool(getattr(a, "smart_speed", False))
+    s.speed_up_frames, s.speed_back_frames = getattr(a, "speed_up", 60), getattr(a, "speed_back", 45)
+    if s.smart_speed and not a.live:
+        raise SystemExit("--smart-speed 只用于实战（--live）")
+    from arkautoplay.executor import speed_problem
+    problem = speed_problem(s)
+    if problem:
+        raise SystemExit(problem)
     s.stop_at = a.stop_at or 0
     s.again = a.restart_first
     s.resume = a.resume
@@ -1286,6 +1335,10 @@ def main(argv=None, *, session=None):
     p.add_argument("--exit-at-pause", action="store_true", help="做完含暂停的组就退出，不等玩家继续（还有后续组时退出码 3）")
     p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")
     p.add_argument("--restart-first", action="store_true", help="在原局主动重开，确认新局后从第 1 组开始（要加 --live）")
+    p.add_argument("--smart-speed", action="store_true",
+                   help="智能倍速（实战）：等下一组时离得远按游戏的倍速键切 2X，快到了切回 1X；从 1X 开局。停下以后可能还在 2X，看一眼右上角")
+    p.add_argument("--speed-up", type=int, default=60, metavar="帧", help="智能倍速：离下一次暂停多于这么多帧才切 2X（默认 60）")
+    p.add_argument("--speed-back", type=int, default=45, metavar="帧", help="智能倍速：剩这么多帧时切回 1X（默认 45，至少 30）")
     p = sub.add_parser("agent", allow_abbrev=False, help="普通权限本机文件代理，可按轴操作、重开、截图、读时钟（要加 --live）")
     p.add_argument("--live", action="store_true")
     p = sub.add_parser("restart", allow_abbrev=False, help="只重开当前关卡，确认开局后退出（要加 --live）")

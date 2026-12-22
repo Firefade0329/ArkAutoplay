@@ -65,7 +65,7 @@ class WholeRuns(unittest.TestCase):
                             self.assertEqual(set(late), {0})
 
     def test_step_back_right_before_a_group_does_not_wait_for_the_player(self):
-        """时钟改正读数、停住时离下一组已经很近：再让人按继续就会走过头，直接步进过去。离得远的照样等人。"""
+        """时钟改正读数、停住时离下一组已经很近：再按继续就会走过头，直接步进过去。离得远的自动继续，都不等人（用户 2026-12-22）。"""
         wait = S.E.Executor._wait_player
 
         def wait_player(ex, at):
@@ -83,8 +83,9 @@ class WholeRuns(unittest.TestCase):
                             with self.subTest(name=name, left=left, seed=seed), mock.patch.object(ClockStepsBack, "fix", 400 - left):
                                 late, ex, logs = self.play(p, m, seed, [5 if m["speed"] == 2 else 3] * 5)
                                 self.assertLessEqual(max(late), 2)
-                                asked = any("玩家继续了" in str(x) for x in logs)
-                                self.assertEqual(asked, left == 60 and bool(ex.info.get("clock_back_pauses")))
+                                self.assertFalse(any("玩家继续了" in str(x) for x in logs))
+                                went_on = any("自动继续" in str(x) for x in logs)
+                                self.assertEqual(went_on, left == 60 and bool(ex.info.get("clock_back_pauses")))
 
     def test_first_step_right_after_the_opening(self):
         """第一步在第 6 帧的轴（真机 2026-12-09 有一条）：开局动画里时钟读“第 0 帧、暂停”，不能当成停着就去步进。"""

@@ -1232,14 +1232,16 @@ class AuditRuntime(unittest.TestCase):
         self.assertIn("倒退", rep["result"])
 
     def test_small_clock_step_back_pauses_and_goes_on(self):
-        """用户 2026-12-20：费用尺改正读数时帧往回退几帧（真机 3880 → 3876），只暂停游戏等人继续，不停程序。"""
+        """用户 2026-12-20：费用尺改正读数时帧往回退几帧（真机 3880 → 3876），只暂停游戏，不停程序。
+        用户 2026-12-22：暂停核对以后不等人，自动继续。"""
         ck = StepBackClock(speed=6.0)
         rep, inp, _, logs = run("卡栏: 伊内丝\n100 部署 伊内丝 D5 右\n", clock=ck)
         self.assertEqual(rep["result"], "完成", rep["result"])
         backs = rep["info"]["clock_back_pauses"]
         self.assertEqual(len(backs), 1)
         self.assertIn(backs[0]["from"] - backs[0]["to"], (2, 3, 4))      # 快时钟两次读数之间可能已走过一两帧
-        self.assertTrue(any("时钟倒退了（" in str(x) and "没停程序" in str(x) for x in logs))
+        self.assertTrue(any("时钟倒退了（" in str(x) and "自动继续" in str(x) for x in logs))
+        self.assertFalse(any("玩家继续了" in str(x) for x in logs))
 
 
 class Bar(unittest.TestCase):

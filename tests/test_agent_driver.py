@@ -55,6 +55,17 @@ class Agent(unittest.TestCase):
         self.assertIn("--restart-first", self.calls[0])
         self.assertIn("--exit-at-pause", self.calls[0])
 
+    def test_smart_speed(self):
+        self.request(dict(self.run, smart_speed=True, speed_up=90, speed_back=50))
+        argv = self.calls[0]
+        self.assertIn("--smart-speed", argv)
+        self.assertEqual(argv[argv.index("--speed-up") + 1], "90")
+        self.assertEqual(argv[argv.index("--speed-back") + 1], "50")
+        for cmd in (dict(self.run, smart_speed=1), dict(self.run, speed_up=90), dict(self.run, smart_speed=True, speed_back="50"),
+                    dict(self.run, smart_speed=True, speed_up=True), dict(self.run, smart_speed=True, speed_up=0)):
+            with self.subTest(cmd=cmd), self.assertRaises(ValueError):
+                self.session.argv(cmd, "abc")
+
     def test_fixed_commands(self):
         for i, cmd in enumerate([{"do":"shot"}, {"do":"clock","seconds":3}, {"do":"restart"}, self.run]):
             self.put(str(i), cmd)

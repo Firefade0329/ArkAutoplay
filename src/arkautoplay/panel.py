@@ -119,6 +119,10 @@ class Panel:
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
         self.v_auto = tk.StringVar(value="")
+        self.v_smart = tk.BooleanVar(value=cfg.get("smart_speed", False))
+        self.v_speed_up = tk.StringVar(value=str(cfg.get("speed_up", 60)))
+        self.v_speed_back = tk.StringVar(value=str(cfg.get("speed_back", 45)))
+        self.v_speed_note = tk.StringVar(value="")
 
         ttk.Label(f, textvariable=self.v_clock, font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
         ttk.Label(f, textvariable=self.v_next, font=("Microsoft YaHei UI", 11), wraplength=460).grid(row=1, column=0, columnspan=4, sticky="w")
@@ -189,6 +193,13 @@ class Panel:
         ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
         r = ttk.Frame(self.more)
         r.pack(anchor="w", pady=1)
+        ttk.Checkbutton(r, text="智能倍速（实战）：离下一次暂停多于", variable=self.v_smart).pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_speed_up, from_=45, to=900, width=4).pack(side="left", padx=2)
+        ttk.Label(r, text="帧切 2X，剩").pack(side="left")
+        ttk.Spinbox(r, textvariable=self.v_speed_back, from_=30, to=600, width=4).pack(side="left", padx=2)
+        ttk.Label(r, text="帧切回 1X").pack(side="left")
+        r = ttk.Frame(self.more)
+        r.pack(anchor="w", pady=1)
         ttk.Label(r, text="掉耐久重开 · 检查点").pack(side="left")
         ttk.Entry(r, textvariable=self.v_points, width=12).pack(side="left", padx=3)
         ttk.Button(r, text="从轴选", command=self.pick_points).pack(side="left")
@@ -203,6 +214,7 @@ class Panel:
         r.grid(row=8, column=0, columnspan=4, sticky="w")
         self.l_changed = ttk.Label(r, foreground="#a60", wraplength=530)
         ttk.Label(r, textvariable=self.v_hot, foreground="#a33", wraplength=530).pack(anchor="w")
+        ttk.Label(r, textvariable=self.v_speed_note, foreground="#a33", wraplength=530).pack(anchor="w")
         ttk.Label(r, textvariable=self.v_auto, foreground="#06c", wraplength=530).pack(anchor="w")
 
         self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
@@ -212,11 +224,12 @@ class Panel:
 
         # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
         for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
-                  self.v_shots, self.v_slow, self.v_select, self.v_server, self.v_menu_check, self.v_points):
+                  self.v_shots, self.v_slow, self.v_select, self.v_server, self.v_menu_check, self.v_points,
+                  self.v_smart, self.v_speed_up, self.v_speed_back):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
         self.v_axis.trace_add("write", lambda *_a: self.v_points.set(""))
         for v in (self.v_lead, self.v_auto_lead, self.v_stop, self.v_beep, self.v_slow, self.v_auto_side, self.v_shots, self.v_simple,
-                  self.v_select, self.v_menu_check, self.v_points, self.v_mode):
+                  self.v_select, self.v_menu_check, self.v_points, self.v_mode, self.v_smart, self.v_speed_up, self.v_speed_back):
             v.trace_add("write", lambda *_a: self._show_changed())
         self._show_changed()
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -240,6 +253,8 @@ class Panel:
         out = []
         if self.v_mode.get() == "live" and self.v_points.get().strip():
             out.append("掉耐久重开，检查点 " + self.v_points.get().strip())
+        if self.v_smart.get():
+            out.append(f"智能倍速（多于 {self._num(self.v_speed_up, 60)} 帧切 2X，剩 {self._num(self.v_speed_back, 45)} 帧切回）")
         lead = self._num(self.v_lead, 3)
         if lead != 3:
             out.append(f"提前 {lead} 帧")
@@ -256,6 +271,9 @@ class Panel:
         return out
 
     def _show_changed(self):
+        # 智能倍速开着时一直提醒：停下以后游戏可能还在 2X（用户 2026-12-22）
+        self.v_speed_note.set("智能倍速开着（只在实战里切）：急停、出错停下、手动操作、画面被挡住以后，游戏可能还在 2X，"
+                              "接手前看一眼右上角；从 1X 开局，打的时候别自己切倍速" if self.v_smart.get() else "")
         out = self._changed()
         if out:
             self.l_changed.configure(text="更多设置里改过：" + "、".join(out))
@@ -275,7 +293,8 @@ class Panel:
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "menu_check": self._menu_mode(),
-             "beep": bool(self.v_beep.get()), "call_pos": self.call_pos}
+             "beep": bool(self.v_beep.get()), "call_pos": self.call_pos, "smart_speed": bool(self.v_smart.get()),
+             "speed_up": self._num(self.v_speed_up, 60), "speed_back": self._num(self.v_speed_back, 45)}
         if gamesettings.shared_server() is not None:
             self._legacy_server = None
         if self._legacy_server in gamesettings.SERVER_IDS:
@@ -704,7 +723,9 @@ class Panel:
                      save_shots=bool(self.v_shots.get()), fast_drag=not self.v_slow.get(),
                      select_mode=next((k for k, t in SELECT_MODES if t == self.v_select.get()), "touch"),
                      stop_key=self.stop_key, server=self._server(),
-                     menu_check=self._menu_mode(), beep=bool(self.v_beep.get()))
+                     menu_check=self._menu_mode(), beep=bool(self.v_beep.get()),
+                     smart_speed=bool(self.v_smart.get()) and self.v_mode.get() == "live",
+                     speed_up_frames=self._num(self.v_speed_up, 60), speed_back_frames=self._num(self.v_speed_back, 45))
         if self.v_simple.get():                               # 简易模式：提前量不自动调、不截图核对、超帧照做（executor.simple_mode）
             simple_mode(s)
         return s
@@ -742,6 +763,14 @@ class Panel:
             if s.checkpoints:
                 notice = (f"【涤墨自动重开试用】第 {s.checkpoints[-1]} 组前，耐久从 3 掉到 1 或 2 会自动点重新开始。"
                           "到检查点只提醒，照轴继续。开了最后防线、摸轴想保留漏怪局请取消并清空检查点。请留人看护。\n\n")
+            from arkautoplay.executor import speed_problem
+            problem = speed_problem(s)
+            if problem:
+                messagebox.showwarning("ArkAutoplay", problem)
+                return
+            if s.smart_speed:
+                notice += (f"【智能倍速】离下一次暂停多于 {s.speed_up_frames} 帧按游戏的倍速键切 2X，剩 {s.speed_back_frames} 帧切回 1X。"
+                           "请从 1X 开局，打的时候别自己切倍速；停下以后游戏可能还在 2X，接手前看一眼右上角。\n\n")
             if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n" + notice +
                                        f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角；\n"
                                        "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
@@ -1009,6 +1038,8 @@ class Panel:
             self.log(f"侧视标定的结果和默认侧视模型差 {d:.2f} 格，太大，不存。看叠格线图 {out}；多半是截图时没按住卡")
         elif r["ok"]:
             CAM.save_pose(side_pose_file(), stage, w, h, r["pose"], how=f"面板标定 {p.name}", recall=r["recall"])
+            from arkautoplay.cli import forget_session_side
+            forget_session_side()                             # 下一局用刚标定的这份，不用前几局自动标定留下的
             self.log(f"侧视标定成功（按{ {'MELEE': '近战', 'RANGED': '远程'}.get(pos, '近战远程都能放的') }位，绿格覆盖 {r['recall']:.0%}），存好了。叠格线图 {out}")
         else:
             self.log(f"侧视标定没过：{r.get('why')}。叠格线图 {out}")
