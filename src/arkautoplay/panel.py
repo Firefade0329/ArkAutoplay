@@ -273,7 +273,7 @@ class Panel:
     def _show_changed(self):
         # 智能倍速开着时一直提醒：停下以后游戏可能还在 2X（用户 2026-12-22）
         self.v_speed_note.set("智能倍速开着（只在实战里切）：急停、出错停下、手动操作、画面被挡住以后，游戏可能还在 2X，"
-                              "接手前看一眼右上角；从 1X 开局，打的时候别自己切倍速" if self.v_smart.get() else "")
+                              "接手前看一眼右上角；打的时候别自己切倍速" if self.v_smart.get() else "")
         out = self._changed()
         if out:
             self.l_changed.configure(text="更多设置里改过：" + "、".join(out))
@@ -770,7 +770,7 @@ class Panel:
                 return
             if s.smart_speed:
                 notice += (f"【智能倍速】离下一次暂停多于 {s.speed_up_frames} 帧按游戏的倍速键切 2X，剩 {s.speed_back_frames} 帧切回 1X。"
-                           "请从 1X 开局，打的时候别自己切倍速；停下以后游戏可能还在 2X，接手前看一眼右上角。\n\n")
+                           "打的时候别自己切倍速；停下以后游戏可能还在 2X，接手前看一眼右上角。\n\n")
             if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n" + notice +
                                        f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角；\n"
                                        "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"

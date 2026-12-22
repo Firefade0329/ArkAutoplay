@@ -328,6 +328,33 @@ def speed_shown(img, hud):
     return n >= SPEED_MIN_PX * f * f, n
 
 
+# 右上角倍速键是 1X 还是 2X（用户 2026-12-22：智能倍速只能看这个，不能看时钟）。1920×1080、界面缩放 90% 的 473 张真机截图
+# （正视，跑着、停着都有）：下半（箭头）亮像素 1X 251–253、2X 459；左上三分之一（数字）1X 190–192、2X 263–264。
+# 界限取两类中间，两处都要对上；别的分辨率、界面缩放按 hud.k 换算，没有截图验证。
+SPEED_ARROWS = {1: (190, 330), 2: (390, 560)}
+SPEED_DIGIT = {1: (150, 228), 2: (230, 310)}
+
+
+def speed_state(img, hud):
+    """右上角倍速键：返回 (1 / 2 / "hidden" / None, (箭头像素, 数字像素))。"hidden" = 倍速键不显示（侧视：拿着卡、点住单位，
+    这时 1X、2X 都一样慢，也按不到）；None = 显示了但认不出（被特效挡住之类）。取样区和 speed_shown 一样。"""
+    shown, _ = speed_shown(img, hud)
+    if not shown:
+        return "hidden", (0, 0)
+    cx, cy = hud.speed_button
+    f = hud.k / 0.9
+    half = 45.0 * hud.k
+    sub = img[max(0, int(cy - half)):max(0, int(cy + half)), max(0, int(cx - half)):max(0, int(cx + half))].astype(int)
+    b = (sub[..., 0] > SPEED_BRIGHT) & (sub[..., 1] > SPEED_BRIGHT) & (sub[..., 2] > SPEED_BRIGHT)
+    hh, ww = b.shape
+    arrows = int(b[hh // 2:, :].sum()) / (f * f)
+    digit = int(b[:hh // 2, :ww // 3].sum()) / (f * f)
+    for x in (1, 2):
+        if SPEED_ARROWS[x][0] <= arrows <= SPEED_ARROWS[x][1] and SPEED_DIGIT[x][0] <= digit <= SPEED_DIGIT[x][1]:
+            return x, (round(arrows), round(digit))
+    return None, (round(arrows), round(digit))
+
+
 def cost_bar_fill(img, hud):
     """费用条填充像素（读截图用）。"""
     x1, x2, y = hud.cost_bar()

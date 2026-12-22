@@ -1336,7 +1336,7 @@ def main(argv=None, *, session=None):
     p.add_argument("--resume", action="store_true", help="配合 --live --from N 从上次分段存档继续，只能用于原局仍停着时")
     p.add_argument("--restart-first", action="store_true", help="在原局主动重开，确认新局后从第 1 组开始（要加 --live）")
     p.add_argument("--smart-speed", action="store_true",
-                   help="智能倍速（实战）：等下一组时离得远按游戏的倍速键切 2X，快到了切回 1X；从 1X 开局。停下以后可能还在 2X，看一眼右上角")
+                   help="智能倍速（实战）：等下一组时离得远按游戏的倍速键切 2X，快到了切回 1X；几倍速看右上角倍速键。停下以后可能还在 2X，看一眼右上角")
     p.add_argument("--speed-up", type=int, default=60, metavar="帧", help="智能倍速：离下一次暂停多于这么多帧才切 2X（默认 60）")
     p.add_argument("--speed-back", type=int, default=45, metavar="帧", help="智能倍速：剩这么多帧时切回 1X（默认 45，至少 30）")
     p = sub.add_parser("agent", allow_abbrev=False, help="普通权限本机文件代理，可按轴操作、重开、截图、读时钟（要加 --live）")

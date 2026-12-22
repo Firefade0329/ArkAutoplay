@@ -1,4 +1,5 @@
-"""智能倍速和等下一组时时钟跳动自动核对（用户 2026-12-22）。整局模拟（sim_game.py）里加上倍速键：按下以后下一个渲染帧起切 1X / 2X。"""
+"""智能倍速和等下一组时时钟跳动自动核对（用户 2026-12-22）。整局模拟（sim_game.py）里加上倍速键：按下以后下一个渲染帧起切 1X / 2X，
+右上角倍速键（Executor._speed_icon）显示游戏这一刻的倍速。"""
 import math
 import random
 import sys
@@ -19,6 +20,7 @@ from arkautoplay.names import Names  # noqa: E402
 class SpeedGame(S.Game):
     """倍速键切换 1X / 2X。开局是机器给的倍速（二倍速那台从 2X 开局），之后只听倍速键。deaf_speed：游戏不理倍速键。"""
     deaf_speed = False
+    icon_hidden = False                                       # 右上角倍速键一直不显示（像一直在侧视）
 
     def __init__(self, vt, m, rng):
         super().__init__(vt, m, rng)
@@ -27,6 +29,9 @@ class SpeedGame(S.Game):
     def toggle_speed(self, at):
         if not self.deaf_speed:
             self.spd_ev.append(self._render(at))
+
+    def icon(self):
+        return ("hidden" if self.icon_hidden else self.speed_at(self.vt.now)), None
 
     def speed_at(self, t):
         return self.m["speed"] if sum(1 for x in self.spd_ev if x <= t) % 2 == 0 else 3 - self.m["speed"]
@@ -95,6 +100,7 @@ def play(path, m, seed, game=SpeedGame, **kw):
                 wrong.append((target, f, int(real), p))
             return f
         ex._step_to = checked
+        ex._speed_icon = g.icon
         t0 = vt.now
         rep = ex.run()
         rep["wrong"], rep["seconds_sim"] = wrong, vt.now - t0
@@ -144,8 +150,30 @@ class SmartSpeed(unittest.TestCase):
         rep, ex, logs, g, speeds = play(self.axis, m, 1, game=Deaf, smart_speed=True)
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertEqual(len(rep["info"]["speed_switches"]), 1)
-        self.assertIn("没确认切到 2X", ex.speed_off)
+        self.assertIn("没看到切到 2X", ex.speed_off)
         self.assertTrue(any("不再自动切倍速" in str(x) for x in logs))
+
+    def test_speed_comes_from_the_button_not_the_clock(self):
+        """用户 2026-12-22：倍速只看右上角。把按帧速判二倍速的线调到不可能达到：照样切、照样确认，步进按看到的倍速走。"""
+        from unittest import mock
+        for name in ("1-2-4 普通 120 帧", "5 普通 180 帧，前半局二倍速"):
+            m = S.MACHINES[name]
+            with self.subTest(name=name), mock.patch.object(S.E, "FAST_SEGMENT_FPS", 1e9):
+                rep, ex, logs, g, speeds = play(self.axis, m, 1, smart_speed=True)
+                self.assertEqual(rep["result"], "完成", rep["result"])
+                self.assertEqual(rep["wrong"], [])
+                self.assertEqual(set(speeds), {1})
+                self.assertTrue(all("confirmed" in x for x in rep["info"]["speed_switches"]))
+
+    def test_side_view_hides_the_button_so_nothing_is_pressed(self):
+        """倍速键不显示（侧视）：不按、不判，也不算切失败。"""
+        class Side(SpeedGame):
+            icon_hidden = True
+        rep, ex, logs, g, speeds = play(self.axis, S.MACHINES["1-2-4 普通 120 帧"], 1, game=Side, smart_speed=True)
+        self.assertEqual(rep["result"], "完成", rep["result"])
+        self.assertNotIn("speed_switches", rep["info"])
+        self.assertIsNone(ex.speed_off)
+        self.assertEqual(g.spd_ev, [])
 
     def test_off_by_default(self):
         rep, ex, logs, g, speeds = play(self.axis, S.MACHINES["1-2-4 普通 120 帧"], 1)
@@ -278,6 +306,35 @@ class SessionSide(unittest.TestCase):
                 mock.patch.object(sidecal, "pose_shift_tiles", return_value=0.1):
             ex._side("x")
         self.assertTrue(ex.side_calibrated)
+
+
+class SpeedButton(unittest.TestCase):
+    """右上角倍速键认 1X / 2X / 不显示：真机截图（1920×1080、界面缩放 90%）里倍速键那一块，贴回同一位置。"""
+
+    def shot(self, name):
+        import numpy as np
+        from arkautoplay import imgio
+        from arkautoplay.hud import Hud
+        hud = Hud(1920, 1080, 90)
+        crop = imgio.read_png(Path(__file__).parent / "data" / f"speed_{name}_1080p90.png")
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        cx, cy = map(int, hud.speed_button)
+        h = crop.shape[0] // 2
+        img[cy - h:cy + h, cx - h:cx + h] = crop[..., :3]
+        return img, hud
+
+    def test_real_buttons(self):
+        from arkautoplay import vision as V
+        for name, want in (("1x", 1), ("2x", 2), ("side", "hidden")):
+            with self.subTest(name=name):
+                self.assertEqual(V.speed_state(*self.shot(name))[0], want)
+
+    def test_covered_button_is_not_guessed(self):
+        from arkautoplay import vision as V
+        img, hud = self.shot("1x")
+        cx, cy = map(int, hud.speed_button)
+        img[cy:cy + 20, cx - 30:cx + 30] = 255                # 白色特效盖住箭头
+        self.assertIsNone(V.speed_state(img, hud)[0])
 
 
 if __name__ == "__main__":

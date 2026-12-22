@@ -240,9 +240,10 @@ CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：�
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
-SPEED_SETTLE_S = 0.12               # 智能倍速：按了倍速键以后这么久之内的读数不拿来量帧速（按键生效、截图都有延迟）
-SPEED_CONFIRM_S = 1.2               # 按了倍速键这么久还没量到想要的倍速：不再按（再按可能把切成了的又切回去），这一局不再自动切
-SPEED_BACK_MIN = 30                 # 切回 1X 最晚在离暂停这么多帧时：二倍速下按键生效约 3 帧，一倍速量 0.35 秒约 11 帧，再留余量
+SPEED_LOOK_S = 0.1                  # 智能倍速：看右上角倍速键最多这么久截一张（只在要判的时候截）
+SPEED_SETTLE_S = 0.12               # 智能倍速：按了倍速键以后这么久之内不看（按键生效、画面更新有延迟）
+SPEED_CONFIRM_S = 1.2               # 按了倍速键这么久还没看到想要的倍速：不再按（再按可能把切成了的又切回去），这一局不再自动切
+SPEED_BACK_MIN = 30                 # 切回 1X 最晚在离暂停这么多帧时：确认要截图，二倍速下按键到看见要几帧，再留余量
 SPEED_GAP_MIN = 15                  # 切 2X 的门槛至少比切回的多这么多帧，不然刚切上去就要切回来
 CLOCK_RECHECK_MAX = 3               # 等同一组时时钟跳动 / 倒退最多自动核对几次，再多就当读数不可信，停下
 
@@ -334,7 +335,7 @@ class Executor:
         self._jump_t = 0.0                                  # 跳帧那张读数的取样时刻：同一张不再当起点
         self._waiting = False                               # 在 _wait_until 里等下一组（游戏在跑、没拿着东西）：跳帧不直接停
         self._spd = None                                    # 智能倍速这一段的量帧速状态（_smart_speed）
-        self.speed_now = None                               # 智能倍速最近一次量到的倍速：1 / 2；None 是没量过
+        self.speed_now = None                               # 智能倍速最近一次在右上角看到的倍速：1 / 2；None 是没看过
         self.speed_off = None                               # 智能倍速这一局不再切的原因
         self.side_calibrated = False                        # 这一局绿格自动标定成功过（cli 把位姿留给本次程序的下一局）
         self._armed = False
@@ -994,62 +995,64 @@ class Executor:
 
     def _smart_speed(self, r, trigger):
         """智能倍速（用户 2026-12-22）：等下一组、游戏在跑时，离下一次按暂停（trigger）多于 speed_up_frames 帧切 2X，
-        剩 speed_back_frames 帧以内切回 1X。按游戏自己的倍速键（和暂停、技能一样从游戏设置读），不点右上角的图标；
-        现在是几倍速、切成了没有，都看时钟最近 FAST_SEGMENT_S 秒每秒走了多少帧（和 _end_segment 判二倍速是同一条线）。
-        按了以后 SPEED_CONFIRM_S 秒还没量到想要的倍速就不再按：再按可能把切成了的又切回去；这一局不再自动切，写日志让人看一眼。
-        只在读数能放行输入时按（_gate）；读数断了（暂停、被挡住、不新鲜）就从头量。"""
+        剩 speed_back_frames 帧以内切回 1X，中间不动。按游戏自己的倍速键（和暂停、技能一样从游戏设置读）。
+        现在是几倍速、切成了没有，只看右上角倍速键（vision.speed_state），不看时钟走得快慢（用户 2026-12-22：时钟是量出来的，会错）。
+        倍速键不显示是侧视（拿着卡、点住单位）：这时 1X、2X 一样慢，也按不到，不按也不判。
+        截图只在要判的时候截（还不知道现在几倍速、要切、刚按了等确认），最多每 SPEED_LOOK_S 秒一张。
+        按了以后 SPEED_CONFIRM_S 秒还没看到想要的倍速就不再按：再按可能把切成了的又切回去；这一局不再自动切，写日志让人看一眼。"""
         if self.speed_off:
             return
         now = time.perf_counter()
         p = self._spd
         if p is None:
-            p = self._spd = {"samples": [], "pending": None, "last_t": None}
-        if not (r.paused is False and r.in_battle and r.source == "orange_seal" and now - r.t <= self.s.fresh_s):
-            p["samples"].clear()
-            return
-        if p["last_t"] is not None and r.t <= p["last_t"]:
-            return
-        p["last_t"] = r.t
-        pending = p["pending"]
-        if pending is not None and r.t < pending[1] + SPEED_SETTLE_S:
-            return
-        smp = p["samples"]
-        smp.append((r.t, r.frame))
-        while len(smp) > 2 and smp[1][0] <= r.t - FAST_SEGMENT_S:
-            smp.pop(0)
-        t0, f0 = smp[0]
+            p = self._spd = {"pending": None, "next": 0.0, "unknown": 0}
         left = trigger - r.frame
-        if r.t - t0 < FAST_SEGMENT_S:
-            if pending is not None and now - pending[1] > SPEED_CONFIRM_S:
-                self._speed_failed(pending[0], r, left, "时钟读数一直断断续续，量不出倍速")
+        want = 2 if left > self.s.speed_up_frames else 1 if left <= self.s.speed_back_frames else None
+        pending = p["pending"]
+        if pending is None and self.speed_now is not None and want in (None, self.speed_now):
             return
-        fps = (r.frame - f0) / (r.t - t0)
-        speed = 2 if fps >= FAST_SEGMENT_FPS else 1
-        self.speed_now = speed
+        if now < p["next"] or (pending is not None and now - pending[1] < SPEED_SETTLE_S):
+            return
+        if not (r.paused is False and r.in_battle and r.source == "orange_seal" and now - r.t <= self.s.fresh_s):
+            return
+        p["next"] = now + SPEED_LOOK_S
+        st, seen = self._speed_icon()
+        if st == "hidden":
+            return
+        if st is None:
+            p["unknown"] += 1
+            if p["unknown"] == 1:
+                self.log(Detail(f"  智能倍速：第 {r.frame} 帧右上角倍速键认不出是 1X 还是 2X（亮像素 {seen}），先不按"))
+            if pending is not None and now - pending[1] > SPEED_CONFIRM_S:
+                self._speed_failed(pending[0], r, left, "右上角倍速键认不出")
+            return
+        self.speed_now = st
         if pending is not None:
-            want = pending[0]
-            if speed == want:
+            if st == pending[0]:
                 p["pending"] = None
                 self.info["speed_switches"][-1].update(confirmed=r.frame)
-                self.log(Detail(f"  智能倍速：第 {r.frame} 帧确认是 {want}X（每秒 {fps:.0f} 帧），离下一次暂停 {left} 帧"))
-                if want == 1:                                 # 之后这一段才是一倍速：步进间隔按这一段判（_end_segment）
-                    self._end_segment(r, judge=False)
-                    self._seg = (r.frame, r.t, r.source)
+                self.log(Detail(f"  智能倍速：第 {r.frame} 帧右上角是 {st}X 了，离下一次暂停 {left} 帧"))
             elif now - pending[1] > SPEED_CONFIRM_S:
-                self._speed_failed(want, r, left, f"每秒 {fps:.0f} 帧")
+                self._speed_failed(pending[0], r, left, f"右上角一直是 {st}X")
             return
-        want = 2 if left > self.s.speed_up_frames else 1 if left <= self.s.speed_back_frames else speed
-        if want == speed:
+        if want is None or st == want:
             return
         self._gate("切倍速")
         self.inp.key(self.s.speed_key)
         p["pending"] = (want, time.perf_counter())
-        smp.clear()
         self.info.setdefault("speed_switches", []).append({"at": r.frame, "to": want, "left": left})
-        self.log(Detail(f"  智能倍速：第 {r.frame} 帧按 {self.s.speed_key.upper()} 切 {want}X（离下一次暂停 {left} 帧）"))
+        self.log(Detail(f"  智能倍速：第 {r.frame} 帧右上角是 {st}X，按 {self.s.speed_key.upper()} 切 {want}X（离下一次暂停 {left} 帧）"))
+
+    def _speed_icon(self):
+        """右上角倍速键：1 / 2 / "hidden"（侧视）/ None（认不出、没有截图）。"""
+        img = self._shot()
+        if img is None:
+            return None, None
+        h, w = img.shape[:2]
+        return V.speed_state(img, self._hud(w, h))
 
     def _speed_failed(self, want, r, left, seen):
-        self.speed_off = f"按了倍速键 {SPEED_CONFIRM_S:g} 秒没确认切到 {want}X（{seen}）"
+        self.speed_off = f"按了倍速键 {SPEED_CONFIRM_S:g} 秒没看到切到 {want}X（{seen}）"
         self._spd["pending"] = None
         self.info["speed_switches"][-1].update(failed=r.frame)
         self.info["speed_off"] = self.speed_off
@@ -1068,10 +1071,10 @@ class Executor:
             time.sleep(0.004)
         return False
 
-    def _end_segment(self, r, judge=True):
+    def _end_segment(self, r):
         """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。
         只有一处用它影响执行：按这一段的平均速度估计是不是二倍速（_fast），决定下面步进等多久。量的是刚结束的这一段，不是读游戏的倍速开关。
-        judge=False：智能倍速切回 1X 时把前面那截（有 2X）记下来，不拿它判倍速。"""
+        开着智能倍速时不按帧速判：用智能倍速最后在右上角看到的倍速（用户 2026-12-22：倍速只看倍速键）。"""
         if self._seg is None or r.frame is None:
             return
         f0, t0, s0 = self._seg
@@ -1082,7 +1085,10 @@ class Executor:
             self.info.setdefault("run_segments", []).append(
                 {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round(fps, 1),
                  "source": s0 if s0 == r.source else f"{s0}→{r.source}"})
-            if judge and dt >= FAST_SEGMENT_S and "fake" not in (s0, r.source) and self._fast != (fps >= FAST_SEGMENT_FPS):   # 离线演练的假时钟可以加速，不算
+            if self.s.smart_speed:
+                if self.speed_now in (1, 2):
+                    self._fast = self.speed_now == 2
+            elif dt >= FAST_SEGMENT_S and "fake" not in (s0, r.source) and self._fast != (fps >= FAST_SEGMENT_FPS):   # 离线演练的假时钟可以加速，不算
                 self._fast = not self._fast
                 if self._fast:
                     self.log(Detail(f"  第 {f0}–{r.frame} 帧这一段游戏每秒走了 {fps:.0f} 帧（一倍速是 30）：按二倍速算，步进间隔减半。"
@@ -1887,7 +1893,7 @@ class Executor:
                      "换成触摸注入（默认）或键盘+鼠标（--select mouse）")
         if self.s.smart_speed:
             self.log(f"智能倍速开着：等下一组时离下一次暂停多于 {self.s.speed_up_frames} 帧按 {self.s.speed_key.upper()} 切 2X，"
-                     f"剩 {self.s.speed_back_frames} 帧切回 1X。从 1X 开局；急停、出错停下、手动操作以后游戏可能还在 2X，接手前看一眼右上角")
+                     f"剩 {self.s.speed_back_frames} 帧切回 1X，几倍速看右上角倍速键；急停、出错停下、手动操作以后游戏可能还在 2X，接手前看一眼右上角")
         try:
             cur = self._wait_battle()
             start = self._choose_start(cur)
