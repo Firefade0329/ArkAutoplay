@@ -76,6 +76,30 @@ class JumpOnce(SpeedGame):
         return r
 
 
+class JumpStays(SpeedGame):
+    """到第 at 帧起，读数一直多 jump 帧、不再回来（真机 2026-12-13：2111 → 2129、3845 → 3867，跳之前数的是对的）。"""
+    at, jump = 0, 18
+
+    def latest(self):
+        r = super().latest()
+        if r.frame is None or r.frame < self.at or r.t == getattr(self, "seen", None):
+            return r
+        self.seen = r.t
+        self.last = type(r)(r.frame + self.jump, r.paused, r.in_battle, r.source, r.t, r.note)
+        return self.last
+
+
+class Stuck(SpeedGame):
+    """第 at～at+40 帧之间一直读成第 at 帧（印章条被挡住、费用条也没动），之后一下追上来：追上来的是对的。"""
+    at = 0
+
+    def latest(self):
+        r = super().latest()
+        if r.frame is not None and self.at < r.frame < self.at + 40:
+            self.last = r = type(r)(self.at, r.paused, r.in_battle, r.source, r.t, r.note)
+        return r
+
+
 def play(path, m, seed, game=SpeedGame, **kw):
     """sim_game.one 的样子，多了倍速键。返回 (明细, 执行器, 日志, 游戏, 每次停住时游戏的倍速)。"""
     names = Names.default()
@@ -175,6 +199,18 @@ class SmartSpeed(unittest.TestCase):
         self.assertIsNone(ex.speed_off)
         self.assertEqual(g.spd_ev, [])
 
+    def test_unread_button_falls_back_to_the_clock_for_stepping(self):
+        """倍速键一直认不出（或者按了没反应、这一局不再切）而人自己开着 2X：步进照旧按帧速当二倍速，不能当成 1X。"""
+        name = "5 普通 180 帧，前半局二倍速"
+
+        class Unread(SpeedGame):
+            def icon(self):
+                return None, (0, 0)
+        rep, ex, logs, g, speeds = play(self.axis, S.MACHINES[name], 1, game=Unread, smart_speed=True)
+        self.assertNotIn("speed_switches", rep["info"])
+        self.assertEqual(set(speeds), {2})
+        self.assertTrue(any(x.get("fast") for x in rep["groups"]), rep["groups"][-1])
+
     def test_off_by_default(self):
         rep, ex, logs, g, speeds = play(self.axis, S.MACHINES["1-2-4 普通 120 帧"], 1)
         self.assertEqual(rep["result"], "完成", rep["result"])
@@ -210,6 +246,36 @@ class ClockJumpWhileWaiting(unittest.TestCase):
                         self.assertEqual(len(jumps), 1)
                         self.assertTrue(any("时钟跳了" in str(x) and "自动继续" in str(x) for x in logs))
                         self.assertLessEqual(max(x["at"] - x["target"] for x in rep["groups"]), 2)
+
+    def far_axis(self, d):
+        p = Path(d) / "跳帧.txt"
+        p.write_text("卡栏: 伊内丝 望\n200 部署 伊内丝 D5 右\n600 部署 望 E4 上\n700 技能 D5\n", encoding="utf-8")
+        return p
+
+    def test_jump_that_never_comes_back_stops(self):
+        """真机记录里的跳都是跳完一直错：暂停核对还是跳过去的帧就停下，不能照错的时间把后面每一组都早做十几帧。"""
+        with tempfile.TemporaryDirectory() as d:
+            p = self.far_axis(d)
+            for name, m in S.MACHINES.items():
+                if name.startswith("极端"):                    # 这台自己就会超帧停下，走不到跳的那里
+                    continue
+                for jump in (18, 22, 40):
+                    for seed in (1, 2, 3):
+                        with self.subTest(name=name, jump=jump, seed=seed):
+                            game = type("J", (JumpStays,), {"at": 400, "jump": jump})
+                            rep, ex, logs, g, _ = play(p, m, seed, game=game)
+                            self.assertIn("时钟帧跳了", rep["result"], logs[-6:])
+                            self.assertEqual([x.get("at") is None for x in rep["groups"]], [False, True])   # 第 2 组没做
+                            self.assertTrue(g._frame_at(g.vt.now)[1])                                  # 游戏留在暂停
+
+    def test_clock_that_stood_still_and_caught_up_goes_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.far_axis(d)
+            for name in ("1-2-4 普通 120 帧", "5 普通 180 帧，前半局二倍速"):
+                with self.subTest(name=name):
+                    rep, ex, logs, g, _ = play(p, S.MACHINES[name], 1, game=type("J", (Stuck,), {"at": 400}))
+                    self.assertEqual((rep["result"], rep["wrong"]), ("完成", []), logs[-6:])
+                    self.assertEqual(len(rep["info"]["clock_jump_pauses"]), 1)
 
     def test_jump_while_stepping_still_stops(self):
         """不在等下一组的时候（步进、选中、暂停中）跳帧照旧停。"""

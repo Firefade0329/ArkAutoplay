@@ -274,6 +274,21 @@ class PackLogs(unittest.TestCase):
         self.assertIn("logs/run-20261209-101011-watch.json", names)
         self.assertIn("logs/step-test-20261209-101012.json", names)
 
+    def test_always_on_watch_logs_do_not_push_real_runs_out(self):
+        """PR #5 以后小窗开着就在报轴，点一次 Auto、改一次偏移都换一份报轴日志：不占“最近几次”的名额，只带最近一份。"""
+        import os
+        logs = self.root / "logs"
+        base = max(p.stat().st_mtime for p in logs.iterdir())
+        for i in range(6):
+            p = logs / f"run-20261222-10101{i}-watch.txt"
+            p.write_text("报轴", encoding="utf-8")
+            os.utime(p, (base + 60 + i, base + 60 + i))
+        newest = "run-20261222-101015-watch"
+        self.assertEqual(feedback.pack(self.root, count=2, shots=False)["runs"], [newest, self.new, self.old])
+        self.assertEqual(feedback.pack(self.root, shots=False)["runs"], [newest, self.new])
+        res = feedback.pack(self.root, run="20261222-10101", shots=False)      # 点名要的照给
+        self.assertEqual(len(res["runs"]), 6)
+
     def test_log_links_and_linked_settings_are_not_packed(self):
         logs = self.root / "logs"
         js = logs / f"{self.new}.json"

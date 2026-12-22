@@ -106,6 +106,18 @@ def list_runs(work_root):
     return runs
 
 
+def _always_on(r):
+    """小窗一直在报轴写的日志：只有 .txt，没有明细（命令行报轴有 .json，照旧算一次运行）。"""
+    return r["stem"].endswith("-watch") and all(p.suffix == ".txt" for p in r["files"])
+
+
+def _latest(runs, n):
+    """最近 n 次运行。小窗开着就在报轴，点一次 Auto、改一次偏移都会换一份报轴日志：都算一次的话，出问题的那一局很快就被挤出包。
+    所以它们不占名额，只带上最近的一份。"""
+    real, quiet = [r for r in runs if not _always_on(r)][:n], [r for r in runs if _always_on(r)][:1]
+    return sorted(real + quiet, key=lambda r: r["end"], reverse=True)
+
+
 def _scrubber(work_root, axis_dirs=()):
     """返回一个函数：把文本里的本机路径换成占位符。每个路径换四种写法：反斜杠、JSON 里的双反斜杠、
     JSON 里把中文转成 \\uXXXX 的写法、正斜杠。axis_dirs = 放进包的轴文件所在的文件夹。"""
@@ -147,7 +159,7 @@ def _decode(raw):
 
 
 def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
-    """打包。count = 最近几次运行（不给：没给 run 时 1 次）；run = 只要名字里带这段字的那几次（比如 20261209-0853），
+    """打包。count = 最近几次运行（不给：没给 run 时 1 次；小窗的报轴日志不占名额，另带最近一份，_latest）；run = 只要名字里带这段字的那几次（比如 20261209-0853），
     不给 count 时筛出几次打几次，最多 RUN_MATCH_MAX 次（队友真机：按时间段筛出 10 次，却只打了最新 1 次）。
     返回 {"zip": 路径, "runs": [...], "matched": 筛出的次数, "files": [(包里的名字, 字节数)], "missing": [...]}；
     一次运行都没有时抛 FileNotFoundError。"""
@@ -160,7 +172,7 @@ def pack(work_root, count=None, run=None, out=None, shots=True, label=""):
         n = max(1, int(count))
     else:
         n = min(matched, RUN_MATCH_MAX) if run else 1
-    picked = runs[:n]
+    picked = runs[:n] if run else _latest(runs, n)
     if not picked:
         raise FileNotFoundError(f"{work_root / 'logs'} 里没有" + (f"名字带“{run}”的" if run else "") + "运行日志")
     items = {}                                            # 包里的名字 → 源文件

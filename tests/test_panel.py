@@ -819,7 +819,8 @@ class NextRound(unittest.TestCase):
         w = self.p.win
         self.assertEqual((w.sec.cget("text"), w.frm.cget("text"), w.count.cget("text"), w.name.cget("text")), ("06", "20", "2/4", "轴.txt"))
         self.assertEqual(w.dot.itemcget(w._dot, "fill"), W.CYAN)
-        self.assertEqual([c[4].cget("text") for c in w.row_widgets[:4]], ["开技能", "部署", "部署", "开技能"])
+        self.assertEqual([c[4].cget("text") for c in w.row_widgets[:5]], ["部署", "开技能", "部署", "部署", "开技能"])
+        self.assertEqual([c[4].cget("fg") == W.PAST for c in w.row_widgets[:3]], [True, False, False])   # 第一行是做过的，灰
         self.reading = lambda: self.Reading(200, True, True, "orange_seal", time.perf_counter(), flaky=True)
         self.p._poll()
         self.assertEqual(w.dot.itemcget(w._dot, "fill"), W.RED)
@@ -840,6 +841,125 @@ class NextRound(unittest.TestCase):
         self.p.axis, self.p.axis_errs = None, []
         self.p._poll()
         self.assertEqual((w.body_kind, w.name.cget("text")), ("empty", "未载入轴表"))
+
+    def test_nothing_is_redrawn_when_nothing_changed(self):
+        """小窗每 0.05 秒刷一次。没变的也重画的话，实战时多占一成多的核，和执行线程抢。"""
+        import tkinter as tk
+        self.p.check_axis()
+        v = {"auto": "on", "msg": ("info", "怎么停"), "name": "轴.txt", "path": "轴.txt", "body": "rows", "sec": "06", "fr": "20",
+             "rows": self.p.lister.view(200)[0]}
+        self.p.win.show(v)
+        self.root.update()
+        self.p.win.show(v)                                     # 小窗摆好以后折行宽度可能还变一次
+        calls, real = [], tk.Misc.configure
+        with self.mock.patch.object(tk.Misc, "configure", lambda w, *a, **k: calls.append(w) or real(w, *a, **k)):
+            self.p.win.show(v)
+            self.assertLessEqual(len(calls), 1)
+            self.p.win.show(dict(v, fr="21", rows=self.p.lister.view(201)[0]))
+        self.assertEqual(self.p.win.frm.cget("text"), "21")
+        self.assertIn(self.p.win.frm, calls)
+
+    def test_an_axis_with_many_problems_does_not_blow_up_the_window(self):
+        self.axis.write_text("卡栏: 伊内丝\n" + "".join(f"{100 + 40 * i} 部署 没有这个人{i} D5 右\n" for i in range(60)), encoding="utf-8")
+        self.assertIsNone(self.p.check_axis())
+        self.p._poll()
+        self.root.update()
+        self.assertEqual(len(self.p.axis_errs), self.P.ERRS_SHOWN + 1)
+        self.assertIn("看日志", self.p.axis_errs[-1])
+        self.assertGreaterEqual(self.log().count("问题："), 60)                 # 日志里是全的
+        self.assertLess(self.root.winfo_reqheight(), self.root.winfo_screenheight())
+
+    def test_window_from_a_gone_screen_comes_back(self):
+        """上次的位置在屏幕外（拔了副屏、换了分辨率）：夹回来。小窗没有任务栏图标，在屏幕外就再也找不到了。"""
+        r = self.root
+        for pos in ([-5000, 99999], [99999, -5000]):
+            self.p.win.put(pos)
+            r.update()
+            x, y = self.p.win.pos()
+            self.assertTrue(r.winfo_vrootx() <= x < r.winfo_vrootx() + r.winfo_vrootwidth() - 50, (pos, x))
+            self.assertTrue(r.winfo_vrooty() <= y < r.winfo_vrooty() + r.winfo_vrootheight() - 50, (pos, y))
+
+    def test_font_size_follows_the_screen(self):
+        from types import SimpleNamespace
+        from arkautoplay import window as W
+        self.assertEqual([W.screen_px(SimpleNamespace(winfo_screenheight=lambda h=h: h)) for h in (768, 1080, 1440, 2160)],
+                         [14, 15, 20, 30])
+
+    def test_game_opened_later_is_found(self):
+        """默认就在报轴，没有“开始”可点：先开程序后开游戏、游戏重开、游戏关了都自己跟上；窗口没变、只是网页就不动；等下一局时不动。"""
+        from arkautoplay import winapi
+        calls, game = [], [None]
+        with self.mock.patch.object(self.P.Panel, "connect", lambda _s: calls.append(game[0])), \
+                self.mock.patch.object(winapi, "find_game_window", lambda unity=False: game[0]):
+            def look():
+                self.p._next_follow = 0.0
+                self.p._follow_game()
+            self.p.hwnd = None
+            look()
+            self.assertEqual(calls, [])                          # 游戏没开
+            game[0] = 7
+            look()
+            self.assertEqual(calls, [7])
+            self.p.hwnd = 7
+            look()
+            game[0] = None                                       # 找不到 Unity 窗口，可连着的窗口还在（比如网页）：不动
+            look()
+            self.assertEqual(calls, [7])
+            self.pid = None                                      # 窗口没了
+            look()
+            self.assertEqual(calls, [7, None])
+            self.pid, self.p.hwnd = 500, 1
+            self.play()
+            self.assertIsNotNone(self.p.grant)
+            n, game[0] = len(calls), 9
+            look()
+            self.assertEqual(len(calls), n)                      # 等下一局：换了窗口由许可那边的核对管
+
+    def test_stale_clock_is_not_shown_as_reliable(self):
+        """截图停更（游戏最小化了）时时钟还给旧帧：圆点灰，列表不写还有多久，不能标成可靠的青色。"""
+        from arkautoplay import window as W
+        self.p.check_axis()
+        for i in range(20):
+            r = self.Reading(200, True, True, "orange_seal", time.perf_counter())
+            v = self.p._view(r)
+            time.sleep(0.05)
+        self.assertEqual((v["dot"], v["sec"]), (W.CYAN, "06"))
+        time.sleep(1.1)
+        v = self.p._view(r)                                    # 还是上一次那张
+        self.assertEqual((v["dot"], v.get("sec")), (W.GREY, None))
+        self.assertEqual({x["left"] for x in v["rows"]}, {""})
+
+    def test_auto_stops_a_run_that_can_still_be_clicked(self):
+        """离线演练在跑，或者实战时鼠标穿透没设成：点得到 Auto 就该停得下来。"""
+        for mode in ("dry", "live"):
+            self.p.stop_event.clear()
+            self.p.worker, self.p.mode = object(), mode
+            self.p.auto()
+            self.assertTrue(self.p.stop_event.is_set(), mode)
+            self.p.worker = None
+        self.assertFalse(self.started)
+
+    def test_question_closes_the_menu_and_tells_the_timer_shift(self):
+        """确认框锁不住选单（另一块窗口）：先收起，免得框还开着又从选单里开了离线演练。调过时差的，确认框里写出来。"""
+        shown = []
+        self.p.clock.timer_shift = lambda: -90
+        with self.mock.patch.object(self.P.messagebox, "askyesno", lambda *a, **_k: shown.append((self.p.menu.shown, a[1])) or False):
+            self.p.menu.show(True)
+            self.p.auto()
+        self.assertEqual(shown[0][0], False)
+        self.assertIn("时差调过 -90 帧", shown[0][1])
+        self.assertFalse(self.started)
+
+    def test_watch_log_is_made_only_when_there_is_something_to_say(self):
+        for i in range(4):
+            self.p.v_offset.set(str(i))
+        self.p.check_axis()
+        self.assertEqual(list(self.dir.glob("run-*-watch.txt")), [])
+        self.p.watch.log("从 6:20 开始报")
+        f, = self.dir.glob("run-*-watch.txt")
+        text = f.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("ArkAutoplay ") and "轴.txt" in text.splitlines()[0], text)
+        self.assertIn("从 6:20 开始报", text)
 
     def test_live_makes_the_window_click_through_and_back(self):
         from arkautoplay import winapi

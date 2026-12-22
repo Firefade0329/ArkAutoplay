@@ -89,8 +89,9 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wt.DWORD), ("u", _U)]
 
 
-def find_game_window(titles=TITLES):
-    """标题含 TITLES 里任一个（明日方舟 / Arknights / アークナイツ）的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。"""
+def find_game_window(titles=TITLES, unity=False):
+    """标题含 TITLES 里任一个（明日方舟 / Arknights / アークナイツ）的可见窗口（优先 Unity 窗口类）。返回 hwnd 或 None。
+    unity：只要 Unity 窗口（标题里带“明日方舟”的浏览器网页不算）。"""
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -106,7 +107,8 @@ def find_game_window(titles=TITLES):
         return True
 
     user32.EnumWindows(cb, 0)
-    return sorted(found)[0][1] if found else None
+    found = sorted(x for x in found if not (unity and x[0]))
+    return found[0][1] if found else None
 
 
 def client_rect(hwnd):

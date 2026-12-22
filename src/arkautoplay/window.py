@@ -55,6 +55,11 @@ GLYPHS = {"reload": ("\ue72c", "↻"), "folder": ("\ue838", "…"), "zero": ("\u
           "down": ("\ue70d", "v"), "right": ("\ue76c", ">"), "close": ("\ue711", "×")}
 
 
+def screen_px(root):
+    """字号的底数：1080p 的屏幕 15，1440p 20，4K 30（和以前报轴小窗照游戏画面定字号的比例一样）。"""
+    return max(14, round(root.winfo_screenheight() / 72))
+
+
 def glyph(icons, kind):
     """图标字体里的字；没有图标字体时用后备字。"""
     return GLYPHS[kind][0 if icons else 1]
@@ -149,6 +154,16 @@ def draw_badge(cv, kind, size):
         cv.create_line(s * 0.5, s * 0.7, s * 0.5, s * 0.76, fill=c, width=1.4)
 
 
+def put(widget, **kw):
+    """只改变了的那几样：小窗每 0.05 秒刷一次，没变的也照改一遍的话，实战时要多占一成多的核（和执行线程抢）。
+    同一样东西只能都走这里改，不然记着的和实际的对不上。"""
+    old = widget.__dict__.setdefault("_put", {})
+    new = {k: v for k, v in kw.items() if old.get(k) != v}
+    if new:
+        widget.configure(**new)
+        old.update(new)
+
+
 def link(widget, cmd, fg=None, hover=WHITE):
     """把一个 Label 当按钮用：点了执行 cmd，鼠标移上去变色。"""
     base = fg or widget.cget("fg")
@@ -163,7 +178,7 @@ class MiniWindow:
     """小窗本体，画在 root 上（root 就是这块小窗）。cb：panel 给的回调 auto / menu / pick / reload / toggle_list。"""
 
     def __init__(self, root, cb, px=15, rows=7):
-        self.root, self.cb, self.px = root, cb, px
+        self.root, self.cb, self.px = root, cb, px            # px：字号的底数，screen_px 照屏幕高度给
         root.overrideredirect(True)
         root.attributes("-topmost", True)
         try:
@@ -201,6 +216,7 @@ class MiniWindow:
         self.dot = tk.Canvas(tr, width=ds, height=ds, bg=BG, highlightthickness=0)
         self.dot.pack(side="left", padx=(0, 8))
         self._dot = self.dot.create_oval(1, 1, ds - 1, ds - 1, fill=GREY, outline="")
+        self._dot_fill = GREY
         self.sec = tk.Label(tr, text="--", bg=BG, fg=WHITE, font=self.f_time)
         self.unit = tk.Label(tr, text="s", bg=BG, fg=GREY, font=self.f_unit)
         self.frm = tk.Label(tr, text="--", bg=BG, fg=CYAN, font=self.f_time)
@@ -287,6 +303,15 @@ class MiniWindow:
     def pos(self):
         return [self.root.winfo_x(), self.root.winfo_y()]
 
+    def put(self, pos):
+        """放到上次的位置，夹回屏幕里（换过分辨率、拔过副屏）：小窗没有任务栏图标，跑到屏幕外就再也找不到了。"""
+        r = self.root
+        r.update_idletasks()
+        x0, y0 = r.winfo_vrootx(), r.winfo_vrooty()
+        x = min(max(int(pos[0]), x0), max(x0, x0 + r.winfo_vrootwidth() - r.winfo_reqwidth()))
+        y = min(max(int(pos[1]), y0), max(y0, y0 + r.winfo_vrootheight() - r.winfo_reqheight()))
+        r.geometry(f"+{x}+{y}")
+
     # —— 画 ——
     def set_rows(self, n, samples):
         """列表定几行、多宽（量最宽的一句：跑的时候窗口不会一跳一跳）。"""
@@ -325,9 +350,11 @@ class MiniWindow:
     def show(self, v):
         """v：panel 算好的这一刻该显示什么（键见 Panel._view）。"""
         self._message(v.get("msg"))
-        self.dot.itemconfigure(self._dot, fill=v.get("dot", GREY))
-        self.sec.configure(text=v.get("sec", "--"))
-        self.frm.configure(text=v.get("fr", "--"))
+        if v.get("dot", GREY) != self._dot_fill:
+            self._dot_fill = v.get("dot", GREY)
+            self.dot.itemconfigure(self._dot, fill=self._dot_fill)
+        put(self.sec, text=v.get("sec", "--"))
+        put(self.frm, text=v.get("fr", "--"))
         if v.get("icon") != self._state:
             self._state = v.get("icon")
             draw_state(self.state, self._state or "", self.ss)
@@ -336,11 +363,10 @@ class MiniWindow:
             self._auto = look
             text, fg, bg, border = look
             self.auto.configure(text=text, fg=fg, bg=bg, highlightbackground=border, highlightcolor=border)
-        self.name.configure(text=v.get("name") or "未载入轴表")
-        self.count.configure(text=v.get("count", ""))
-        self.chev.configure(text=glyph(self.icons, "right" if v.get("collapsed") else "down"))
-        for b in (self.b_reload,):
-            b.configure(fg=GREY if v.get("path") else PAST)
+        put(self.name, text=v.get("name") or "未载入轴表")
+        put(self.count, text=v.get("count", ""))
+        put(self.chev, text=glyph(self.icons, "right" if v.get("collapsed") else "down"))
+        self.b_reload.configure(fg=GREY if v.get("path") else PAST)      # 鼠标移上去、移开也改它的颜色，不能走 put
         self._body(v)
 
     def _message(self, m):
@@ -351,7 +377,7 @@ class MiniWindow:
                 self.msg_kind = None
             return
         width = max(200, self.trow.winfo_width() - round(self.px * 1.5))     # 长了折行，不撑宽小窗
-        self.msg_text.configure(text=message_text(kind, text), fg=MSG_COLORS[kind], wraplength=width, justify="left")
+        put(self.msg_text, text=message_text(kind, text), fg=MSG_COLORS[kind], wraplength=width, justify="left")
         if kind != self.msg_kind:
             draw_badge(self.msg_icon, kind, round(self.px * 0.85))
             if self.msg_kind is None:
@@ -388,10 +414,10 @@ class MiniWindow:
         line, at, left, txt, act, who, where, top, memo = cells
         if r is None:
             for w in (line, at, left, txt, top, act, who, where, memo):
-                w.configure(bg=BG)
-            for w in (at, left, act, who, where, memo):
-                w.configure(text="")
-            memo.pack_forget()
+                put(w, bg=BG)
+            for w in (at, left, act, who, where):
+                put(w, text="")
+            self._memo(memo, "")
             return
         kind = r.get("kind")
         past = kind == "done"                                 # 做过的：全灰
@@ -400,25 +426,33 @@ class MiniWindow:
         far = kind == "far"
         tcol = PAST if past else (WHITE if current else (PAST if far else DIM))
         for w in (line, at, left, txt, top, act, who, where, memo):
-            w.configure(bg=bg)
+            put(w, bg=bg)
         up = r.get("up") and not past
-        at.configure(text=r.get("at", ""), fg=tcol)
-        left.configure(text=r.get("left", ""), fg=UP_TIME if up else tcol, font=self.f_up if up else self.f_row)   # 接下来那一组：剩余时间醒目
+        put(at, text=r.get("at", ""), fg=tcol)
+        put(left, text=r.get("left", ""), fg=UP_TIME if up else tcol, font=self.f_up if up else self.f_row)   # 接下来那一组：剩余时间醒目
         a = r.get("act") or r.get("text", "")
         acol = PAST if past else (DIM if r.get("auto") else ACT_COLORS.get(r.get("op", ""), WHITE))
         afont = self.f_small if r.get("auto") else self.f_act
         who_t = r.get("who", "")
-        act.configure(text=a, fg=acol, font=afont, wraplength=self.text_w, justify="left")
-        who.configure(text=who_t, fg=PAST if past else WHITE)
-        rest = self.text_w - afont.measure(a) - (self.f_row.measure(who_t) if who_t else 0) - 12
-        where.configure(text=" ".join(x for x in (r.get("where", ""), r.get("note", "")) if x), fg=PAST if past else DIM,
-                        wraplength=max(self.f_small.measure("八个字的一段备注"), rest), justify="left")
-        m = r.get("memo", "") if up else ""
-        if m:
-            memo.configure(text=m, wraplength=self.text_w)
+        put(act, text=a, fg=acol, font=afont, wraplength=self.text_w, justify="left")
+        put(who, text=who_t, fg=PAST if past else WHITE)
+        where_t = " ".join(x for x in (r.get("where", ""), r.get("note", "")) if x)
+        key = (a, afont is self.f_small, who_t, where_t, self.text_w)
+        if where.__dict__.get("_key") != key:                 # 量字宽要问 Tk，字没变就不重量
+            where._key = key
+            rest = self.text_w - afont.measure(a) - (self.f_row.measure(who_t) if who_t else 0) - 12
+            put(where, text=where_t, wraplength=max(self.f_small.measure("八个字的一段备注"), rest), justify="left")
+        put(where, text=where_t, fg=PAST if past else DIM)
+        self._memo(memo, r.get("memo", "") if up else "")
+
+    def _memo(self, memo, text):
+        if memo.__dict__.get("_text", "") == text:
+            return
+        memo._text = text
+        memo.configure(text=text, wraplength=self.text_w)
+        if text:
             memo.pack(side="top", anchor="w")
         else:
-            memo.configure(text="")
             memo.pack_forget()
 
 

@@ -35,7 +35,10 @@ from arkautoplay.rounds import FrameTrack
 # 哪天游戏支持了，命令行的 --select click 还留着。
 SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"))
 WAIT_MAX_S = 600              # 实战结束后最多等这么久的下一局；再久多半是去干别的了
-PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面
+PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面（报轴的不算，feedback._latest）
+FOLLOW_S = 2.0                # 没在实战时，每隔这么久看一眼游戏窗口换了没有（先开程序后开游戏、游戏重开）
+ERRS_SHOWN = 6                # 轴有问题时小窗里最多列几条，多了把小窗撑到屏幕外；全的在日志里
+STALE_S = 1.0                 # 时钟这么久没有新读数（游戏最小化了之类）：当读不到
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
@@ -93,6 +96,7 @@ class Panel:
         self.collapsed = False                                # 列表折叠：每次开程序都是展开的
         self.look = None                                      # 右上角倍速键最近看到的 (状态, 时刻)：报轴时另开线程看
         self._looker = None
+        self._next_follow = 0.0
         self._moved = (None, 0.0)                             # 最近一次帧变了的 (帧, 时刻)：分子弹时间和暂停
         self.v_points = tk.StringVar(value="")  # 主动重开不跨文件或面板会话记住
 
@@ -125,7 +129,6 @@ class Panel:
         self.v_speed_up = tk.StringVar(value=str(cfg.get("speed_up", 60)))
         self.v_speed_back = tk.StringVar(value=str(cfg.get("speed_back", 45)))
         self.v_speed_note = tk.StringVar(value="")
-        self.v_cal = tk.StringVar(value="校准费用条")
 
         # 日志：小窗上不放，选单“除错”里点“看日志”才出来（结果、问题照样写；跑的时候也写日志文件）
         self.logwin = tk.Toplevel(root)
@@ -138,12 +141,11 @@ class Panel:
         W.dark_style(root)
         self.win = W.MiniWindow(root, {"auto": self.auto, "menu": self.toggle_menu, "pick": self.pick_axis,
                                        "reload": self.reload_axis, "toggle_list": self.toggle_list, "close": self.close,
-                                       "auto_tip": self.v_auto.get})
+                                       "auto_tip": self.v_auto.get}, px=W.screen_px(root))
         self.win.on_moved = self._moved_window
-        self.menu = W.Menu(root, f"ArkAutoplay {build_label()}")
+        self.menu = W.Menu(root, f"ArkAutoplay {build_label()}", px=self.win.px)
         self._build_menu()
-        x, y = self.call_pos if isinstance(self.call_pos, list) and len(self.call_pos) == 2 else (40, 180)
-        root.geometry(f"+{int(x)}+{int(y)}")
+        self.win.put(self.call_pos if isinstance(self.call_pos, list) and len(self.call_pos) == 2 else (40, 180))
 
         # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
         for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
@@ -195,10 +197,7 @@ class Panel:
             for w in (r.winfo_children()[-2], r.winfo_children()[-1]):
                 w.configure(font=(self.win.icons, 10))
         r = m.row(b)
-        tk.Label(r, textvariable=self.v_cal, bg=self.W.HEAD_BG, fg=self.W.WHITE, font=m.f, padx=8, pady=2, cursor="hand2",
-                 highlightthickness=1, highlightbackground=self.W.BORDER).pack(side="left")
-        r.winfo_children()[-1].bind("<Button-1>", lambda _e: self.calibrate_ruler())
-        m.label(r, "  只改小窗和费用尺的读数，不改轴", small=True, fg=self.W.DIM)
+        m.label(r, "只改读到的时间，不改轴；实战也照改过的时间打", small=True, fg=self.W.DIM)
 
         b = m.section("实战代理")
         r = m.row(b)
@@ -340,23 +339,6 @@ class Panel:
     def undo_timer(self):
         if self._timer_ok() and not self.clock.undo_reset_timer():
             self.log("没有可以复原的归零")
-
-    def calibrate_ruler(self):
-        """费用尺的 Cal：点一下开始，在战斗里让游戏跑一会儿（印章条涨几圈），再点一下结束、存下来。"""
-        if not self._timer_ok():
-            return
-        try:
-            res = self.clock.toggle_calibration()
-        except Exception as e:  # noqa: BLE001
-            self.log(f"校准出错：{type(e).__name__}: {e}")
-            self.v_cal.set("校准费用条")
-            return
-        if res is None:
-            self.v_cal.set("完成校准")
-            self.log("开始校准：在战斗里让游戏跑着，印章条涨过几圈以后再点“完成校准”")
-            return
-        self.v_cal.set("校准费用条")
-        self.log(("校准好了，存下了" if getattr(res, "ok", False) else "校准没成") + f"：{getattr(res, 'message', '')}")
 
     # —— 杂项 ——
     def _load_cfg(self):
@@ -515,7 +497,21 @@ class Panel:
     def _changed_game(self):
         """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
         self.track = FrameTrack()
+        self._stop_looking()                                  # 看倍速键的线程盯着旧窗口，下次刷新照新窗口重开
         self._revoke("换了游戏窗口或者时钟重新连过")
+
+    def _follow_game(self):
+        """默认就在报轴，没有“开始”可点：先开程序后开游戏、游戏重开过，都要自己连上。窗口没变就什么都不做（时钟坏了也不在这里反复重连）。
+        实战、演练在跑和等下一局时不看：那时换了窗口许可就该作废，由原来的核对管。"""
+        now = time.monotonic()
+        if self.worker is not None or self.grant is not None or self.starting or now < self._next_follow:
+            return
+        self._next_follow = now + FOLLOW_S
+        from arkautoplay import winapi
+        game = winapi.find_game_window(unity=True)            # 只跟游戏窗口：标题带“明日方舟”的网页开开关关不用理
+        gone = self.hwnd is not None and winapi.window_pid(self.hwnd) is None
+        if game != self.hwnd and (game is not None or gone):
+            self.connect()
 
     def poll(self):
         """每 0.05 秒刷新一次。出了没料到的错：许可作废、说一句，接着刷新（停了刷新，面板就不动了；外部审计 2026-12-13 A12）。"""
@@ -560,8 +556,10 @@ class Panel:
             self._revoke("停了")
         self._warn_done(r)
         self.win.show(self._view(r))
-        self._summaries()
-        self._sync_timer_box()
+        if self.menu.shown:                                   # 选单收着时看不见，不用刷
+            self._summaries()
+            self._sync_timer_box()
+        self._follow_game()
         self._looking()
 
     def _view(self, r):
@@ -576,9 +574,9 @@ class Panel:
         v = {"auto": self.auto_state, "msg": msg, "collapsed": self.collapsed, "path": self.v_axis.get().strip(),
              "name": Path(self.v_axis.get().strip()).name if self.v_axis.get().strip() else ""}
         running = self.worker is not None
-        frame = None
-        if r is not None and r.frame is not None and time.perf_counter() - r.t <= 1.0:
-            frame = r.frame
+        if r is not None and r.frame is not None and time.perf_counter() - r.t > STALE_S:
+            r = replace(r, frame=None, source="stale")        # 截图停更时 latest 还给旧帧：当读不到，不能标成可靠的青色
+        frame = r.frame if r is not None else None
         if r is not None and r.frame is not None and frame != self._moved[0]:
             self._moved = (r.frame, time.perf_counter())
         rows, idx = [], None
@@ -641,7 +639,11 @@ class Panel:
         if want and self._looker is None:
             self._looker = stop = threading.Event()
             threading.Thread(target=self._look_loop, args=(self.hwnd, stop), name="speed-look", daemon=True).start()
-        elif not want and self._looker is not None:
+        elif not want:
+            self._stop_looking()
+
+    def _stop_looking(self):
+        if self._looker is not None:
             self._looker.set()
             self._looker = None
             self.look = None
@@ -742,10 +744,9 @@ class Panel:
         return re.sub(r"^(停止|出错停下|中断)(（[^）]*）)?：", "", res)
 
     def auto(self):
-        """Auto：等于以前选“实战”再点“开始”（照旧先跳确认框）。开着（在等下一局）时再点是停止。"""
-        if self.worker is not None:
-            return
-        if self.grant is not None:
+        """Auto：等于以前选“实战”再点“开始”（照旧先跳确认框）。在跑、在等下一局时再点是停止（实战时小窗本来点不到；
+        点得到说明鼠标穿透没设成，或者在离线演练，都该停得下来）。"""
+        if self.worker is not None or self.grant is not None:
             self.stop()
             return
         self.v_mode.set("live")
@@ -960,7 +961,9 @@ class Panel:
                     return None
                 shift = ax.offset + self._num(self.v_offset, 0)
                 self.log("检查点：" + "，".join(f"第 {i} 组 {time_text(groups[i-1][0] + shift, ax.tmode)}" for i in points))
-        self.axis, self.axis_errs = (ax if not errs else None), ["问题：" + e for e in errs]
+        self.axis, self.axis_errs = (ax if not errs else None), ["问题：" + e for e in errs[:ERRS_SHOWN]]
+        if len(errs) > ERRS_SHOWN:
+            self.axis_errs.append(f"……一共 {len(errs)} 条，全的看日志（选单“除错 → 看日志”）")
         self._new_watch()
         return self.axis
 
@@ -985,18 +988,24 @@ class Panel:
             return
         s = self._settings()
         s.start_group = 0
+        from arkautoplay import build_label
+        axis_name, stamp = Path(self.v_axis.get().strip()).name, time.strftime('%Y%m%d-%H%M%S')
         if self.beeper is None:
             try:
                 self.beeper = Beeper()
             except Exception:  # noqa: BLE001
                 self.beeper = None
-        try:
-            self.watch_log = (work_dir("logs") / f"run-{time.strftime('%Y%m%d-%H%M%S')}-watch.txt").open("w", encoding="utf-8")
-        except OSError:
-            self.watch_log = None
+        opened = []                                           # 有话要写才建日志文件：光开着、改偏移不留一堆空的
 
         def wlog(msg):
             self.log(msg)
+            if not opened:
+                opened.append(True)
+                try:
+                    self.watch_log = (work_dir("logs") / f"run-{stamp}-watch.txt").open("w", encoding="utf-8")
+                    self.watch_log.write(f"ArkAutoplay {build_label()}，报轴 {axis_name}，偏移 {s.frame_offset}\n")
+                except OSError:
+                    self.watch_log = None
             if self.watch_log is not None:
                 try:
                     self.watch_log.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
@@ -1045,7 +1054,7 @@ class Panel:
         mode = self.v_mode.get()
         checked = self.check_axis()                           # 这一下读到、检查过的轴就是要跑的那份：下面不再重读文件
         if checked is None:
-            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看小窗的列表")
+            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看小窗的列表；列表里没写问题就看日志（选单“除错 → 看日志”）")
             return
         if mode == "watch":                                   # 报轴不用点开始：载入了轴就一直在报（用户 2026-12-22）
             return
@@ -1075,6 +1084,9 @@ class Panel:
                 return
             if s.smart_speed:
                 notice += "· 智能倍速：停下后游戏可能还在 2X\n"
+            if self._shift():
+                notice += f"· 时差调过 {self._shift():+d} 帧，照调过的时间打\n"
+            self.menu.show(False)                             # 确认框只锁得住小窗，锁不住选单：开着的话框还没关就能点离线演练、改设置
             key = self.stop_key.upper()
             # 用户 2026-12-22 定的精简版；“可以在编队界面点开始”写在使用手册里
             if not messagebox.askyesno("ArkAutoplay 实战", "开始对游戏发键鼠。\n\n"

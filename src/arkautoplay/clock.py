@@ -188,18 +188,6 @@ class SealClock:
     def can_undo_reset(self):
         return bool(self.engine is not None and self.engine.can_undo_reset)
 
-    def calibrating(self):
-        return bool(self.engine is not None and getattr(self.engine, "_calibrator", None) is not None)
-
-    def toggle_calibration(self):
-        """费用尺的 Cal：第一次点开始校准印章条（存在费用尺记的地方），再点一次结束、存下来。返回 None（刚开始）或结果。"""
-        if self.engine is None:
-            return None
-        if not self.calibrating():
-            self.engine.start_calibration()
-            return None
-        return self.engine.finish_calibration(save=True)
-
     def ui_scaler(self):
         """队友时钟认出的界面缩放（0.9 / 1.0）；还没锁定给 None。"""
         try:

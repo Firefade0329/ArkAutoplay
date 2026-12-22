@@ -210,7 +210,7 @@ class Settings:
     menu_diff_limit: float = 0.10   # 截图核对：画面中间变了的块占几成以上算“菜单开着”（推断，分不清菜单和特效；日志记了每次的数）
     fresh_s: float = 0.5            # 发新输入前要求时钟读数是这么多秒以内的
     smart_speed: bool = False       # 智能倍速（用户 2026-12-22）：等下一组时离得远按游戏的倍速键切 2X，快到了切回 1X；
-    #                                 切没切成看时钟每秒走多少帧（_smart_speed），不认右上角的图标
+    #                                 切没切成只看右上角倍速键（_smart_speed），不看时钟
     speed_up_frames: int = 60       # 离下一次按暂停还多于这么多帧才切 2X
     speed_back_frames: int = 45     # 离下一次按暂停剩这么多帧时切回 1X（要留出按键生效、量帧速的时间，见 speed_problem）
     speed_key: str = "f"            # 游戏里的倍速键（开跑前从游戏设置读）
@@ -236,7 +236,7 @@ TAKE_RELEASE_WAIT_MS = 300          # 放下以后等镜头转回普通视角（
 TAP_HOLD_S = 0.04                   # 原地点一下卡按住多久（和 InputBackend.click 的默认一样）
 PLAYER_PAUSE_S = 0.5              # 游戏该在跑时，时钟说暂停、帧停住这么久，算玩家自己暂停（面板顶上标〔主动暂停〕）
 DRY_PLAYER_S = 1.5                 # 离线演练里轴的“暂停”：没有玩家，停这么久（墙上时间）以后装作玩家继续
-CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：当费用尺修正读数，暂停游戏等人看，不停程序（PR #3，2026-12-20）。重开、开菜单、失败退得远得多
+CLOCK_BACK_PAUSE_FRAMES = 30       # 战斗中帧往回退不超过这么多：当费用尺修正读数，暂停游戏核对，不停程序（PR #3，2026-12-20）。重开、开菜单、失败退得远得多
 RESUME_OCCLUDED_WAIT_S = 1.0       # 按了继续、印章条正好被挡住：最多再等这么久看帧动没动（真机上 0.09 秒后就读回来了）
 FAST_SEGMENT_FPS = 36.0             # 一段运行比这个快就当开着二倍速：步进间隔减半（_gap_now）。真机 381 段：一倍速最快 31.4，二倍速最慢 56.7，中间 4 段都是半截切换的
 FAST_SEGMENT_S = 0.35               # 比这还短的段量不准（0.2 秒的算出过 34），不拿来判断，沿用上一次的
@@ -246,6 +246,8 @@ SPEED_CONFIRM_S = 1.2               # 按了倍速键这么久还没看到想要
 SPEED_BACK_MIN = 30                 # 切回 1X 最晚在离暂停这么多帧时：确认要截图，二倍速下按键到看见要几帧，再留余量
 SPEED_GAP_MIN = 15                  # 切 2X 的门槛至少比切回的多这么多帧，不然刚切上去就要切回来
 CLOCK_RECHECK_MAX = 3               # 等同一组时时钟跳动 / 倒退最多自动核对几次，再多就当读数不可信，停下
+JUMP_STOP_S = 0.15                  # 时钟跳了、暂停核对：按下暂停到画面停住最多这么久（第三台电脑 0.11～0.13 秒）
+JUMP_SLACK = 3                      # 核对时停住的帧比“跳之前那一帧 + 经过的时间（按二倍速算）”最多多这么多帧，再多就是没跳回来
 
 
 def speed_problem(s):
@@ -333,6 +335,7 @@ class Executor:
         self._clock_back = None                             # 小幅倒退（旧帧, 新帧），等 _wait_until 暂停游戏
         self._clock_jump = None                             # 等下一组时往前跳（旧帧, 新帧），同样等 _wait_until 暂停核对
         self._jump_t = 0.0                                  # 跳帧那张读数的取样时刻：同一张不再当起点
+        self._frame_t = None                                # 现在这一帧是什么时候第一次读到的（跳帧核对用：时钟停过一阵再追上来的不算错）
         self._waiting = False                               # 在 _wait_until 里等下一组（游戏在跑、没拿着东西）：跳帧不直接停
         self._spd = None                                    # 智能倍速这一段的量帧速状态（_smart_speed）
         self.speed_now = None                               # 智能倍速最近一次在右上角看到的倍速：1 / 2；None 是没看过
@@ -405,10 +408,12 @@ class Executor:
                         raise Abort(f"时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内）：时钟读数不可信，停下")
                     # 等下一组时（游戏在跑）：不直接停，_wait_until 暂停游戏、看停住的帧再说（用户 2026-12-22）
                     self.log(f"注意：时钟帧跳了（{lf} → {r.frame}，{(r.t - lt) * 1000:.0f} 毫秒内），暂停核对")
-                    self._clock_jump = (lf, r.frame)
+                    self._clock_jump = (lf, r.frame, self._frame_t or lt)
                     self._last, self._jump_t = None, r.t      # 跳的那张多半是一闪而过的错读：之后的新读数重新当起点，不拿它比倒退
                     return r
             if (self._last is None or r.t > self._last[1]) and r.t > self._jump_t:
+                if self._last is None or r.frame != self._last[0]:
+                    self._frame_t = r.t
                 self._last = (r.frame, r.t)
             if not self._seal_seen:
                 self._note_seal(r)
@@ -484,7 +489,7 @@ class Executor:
                 if not (r.source == "fake" or self.s.again or r.t - since >= (LOCK_STILL_S if r.paused is True else LOCK_RUN_S)):
                     time.sleep(0.01)
                     continue
-                self._last = (r.frame, r.t)
+                self._last, self._frame_t = (r.frame, r.t), r.t
                 self._armed = True
                 self._src0 = r.source
                 if r.source != "fake":
@@ -514,7 +519,7 @@ class Executor:
         last_none = None
         still_f, still_t, said_t = None, time.perf_counter(), None
         self._clock_back = self._clock_jump = None            # 步进、暂停中出的小幅倒退只记日志
-        self._spd = None
+        self._drop_speed_state()
         rechecks = 0
         while True:
             self._check_stop()
@@ -532,7 +537,7 @@ class Executor:
                 at = self._recheck_clock(frame)
                 if at is not None:
                     return at
-                self._spd = None
+                self._drop_speed_state()
                 still_f, still_t, said_t = None, time.perf_counter(), None
                 continue
             # 程序这时没按着暂停（游戏该在跑）：时钟说暂停、帧停住一会儿，就是玩家自己暂停的。第 0 帧是开局动画，不算；
@@ -974,18 +979,26 @@ class Executor:
     def _recheck_clock(self, frame):
         """等下一组时时钟小幅倒退或往前跳了（_read）：暂停游戏，以停住以后读到的帧为准，不停程序、也不等人（用户 2026-12-22）。
         停住的帧离下一组还远：自动按继续，接着等第 frame 帧；已经很近（和 run 里两组挨得近时同一条规矩）或者过了：
-        返回停在第几帧，由 run 照常步进过去、超帧照常停。暂停那一下照旧要过 _gate、_settle 的核对，读数不可用、停不住都会停。"""
+        返回停在第几帧，由 run 照常步进过去、超帧照常停。暂停那一下照旧要过 _gate、_settle 的核对，读数不可用、停不住都会停。
+        往前跳的，停住以后还读到跳过去的帧（比跳之前那一帧加上经过的时间多出一截）就停下，不接着打：真机时钟记录里有的两次跳
+        （2111 → 2129、3845 → 3867）跳之前数的都是对的，跳完一直多 18、22 帧，照它接着打后面每一组都会早这么多。"""
         back, jump = self._clock_back, self._clock_jump
         self._clock_back = self._clock_jump = None
-        lf, f = back or jump
+        lf, f = (back or jump)[:2]
         what = "倒退了" if back else "跳了"
         prev = self.state
         self.state = "核对时钟"
         self._status(frame=f, warn=f"时钟{what}，暂停核对")    # 小窗 Auto 变琥珀色 Warning，游戏恢复运行再变回来（用户 2026-12-22）
+        t0 = time.perf_counter()
         at = self._pause_now()
         self._seg = None                                      # 这段里时钟改过读数，不拿来估倍速
         self.info.setdefault("clock_back_pauses" if back else "clock_jump_pauses", []).append(
             {"from": lf, "to": f, "at": at, "trigger": frame})
+        if jump:
+            most = lf + int((t0 - jump[2] + JUMP_STOP_S) * 60) + JUMP_SLACK
+            if at > most:
+                raise Abort(f"时钟帧跳了（{lf} → {f}），暂停以后还是读到第 {at} 帧（按经过的时间最多到第 {most} 帧）："
+                            "时钟读数不可信，停下")
         if frame + self.lead - at <= max(self.lead + self.s.lead_margin, self.s.near_frames):
             self.log(f"  时钟{what}（{lf} → {f}），暂停核对停在第 {at} 帧，离下一组很近：直接做下一组")
             self.state = prev
@@ -1045,6 +1058,12 @@ class Executor:
         self.info.setdefault("speed_switches", []).append({"at": r.frame, "to": want, "left": left})
         self.log(Detail(f"  智能倍速：第 {r.frame} 帧右上角是 {st}X，按 {self.s.speed_key.upper()} 切 {want}X（离下一次暂停 {left} 帧）"))
 
+    def _drop_speed_state(self):
+        """换一段重新等（新的一组、暂停核对以后）：刚按的倍速键还没看到结果的话，现在是几倍速就不知道了，重新看。"""
+        if (self._spd or {}).get("pending"):
+            self.speed_now = None
+        self._spd = None
+
     def _speed_icon(self):
         """右上角倍速键：1 / 2 / "hidden"（侧视）/ None（认不出、没有截图）。"""
         img = self._shot()
@@ -1076,7 +1095,8 @@ class Executor:
     def _end_segment(self, r):
         """一段运行（继续 → 下一次暂停前）结束：记下来源、时间、帧增量和帧速，供真机校准（菜单慢动作等）。
         只有一处用它影响执行：按这一段的平均速度估计是不是二倍速（_fast），决定下面步进等多久。量的是刚结束的这一段，不是读游戏的倍速开关。
-        开着智能倍速时不按帧速判：用智能倍速最后在右上角看到的倍速（用户 2026-12-22：倍速只看倍速键）。"""
+        开着智能倍速时不按帧速判：用智能倍速最后在右上角看到的倍速（用户 2026-12-22：倍速只看倍速键）。没看到过、刚按还没确认、
+        这一局已经不再切的时候没有可用的，照旧按帧速判：不然一直 2X 也当 1X 步进，会超帧。"""
         if self._seg is None or r.frame is None:
             return
         f0, t0, s0 = self._seg
@@ -1087,9 +1107,8 @@ class Executor:
             self.info.setdefault("run_segments", []).append(
                 {"from": f0, "to": r.frame, "seconds": round(dt, 3), "fps": round(fps, 1),
                  "source": s0 if s0 == r.source else f"{s0}→{r.source}"})
-            if self.s.smart_speed:
-                if self.speed_now in (1, 2):
-                    self._fast = self.speed_now == 2
+            if self.s.smart_speed and self.speed_now in (1, 2) and not self.speed_off and not (self._spd or {}).get("pending"):
+                self._fast = self.speed_now == 2
             elif dt >= FAST_SEGMENT_S and "fake" not in (s0, r.source) and self._fast != (fps >= FAST_SEGMENT_FPS):   # 离线演练的假时钟可以加速，不算
                 self._fast = not self._fast
                 if self._fast:
