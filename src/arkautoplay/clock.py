@@ -5,7 +5,8 @@
 - HttpClock：如果队友的尺子 exe 已经开着，读它的本地接口 http://127.0.0.1:2606/（totalElapsedFrames 等）。
 - FakeClock：离线演练用，模拟一局在跑的游戏（每秒 30 帧，空格切换暂停），配合 inputs.NullInput 检查执行逻辑。
 
-统一读数 Reading：frame（战斗开始为 0 的逻辑帧；读不到为 None）、paused、in_battle、source、t（取样时刻）。
+统一读数 Reading：frame（战斗开始为 0 的逻辑帧，含费用尺的计时平移；读不到为 None）、paused、in_battle、source、t（取样时刻）、
+flaky（费用尺说这一读不稳，小窗圆点标红）、shift（这一读含的计时平移：认“是不是新的一局”时要先扣掉，用户 2026-12-22）。
 """
 from __future__ import annotations
 
@@ -30,6 +31,13 @@ class Reading:
     t: float
     note: str = ""
     life: int | None = None         # 只在启用实战检查点时取样。未知绝不当掉耐久
+    flaky: bool = False
+    shift: int = 0
+
+
+def raw_frame(r):
+    """扣掉计时平移的帧：认开局（第 0～3 帧）、认重开（退到头一秒）时用，别的都用平移后的 r.frame。"""
+    return None if r.frame is None else r.frame - (getattr(r, "shift", 0) or 0)
 
 
 class SealClock:
@@ -134,8 +142,11 @@ class SealClock:
                     r = snap.reading
                     src = getattr(r.source, "value", str(r.source))
                     frame = snap.adjusted_total_frame if src != "idle" else None
+                    raw = getattr(r, "total_frame", None)
+                    shift = frame - raw if isinstance(frame, int) and isinstance(raw, int) else 0   # 这一读含的计时平移
                     with self._lock:
-                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, life)
+                        self._latest = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, life,
+                                               bool(getattr(r, "is_flaky", False)), shift)
                 dt = time.perf_counter() - t0
                 if dt < period:
                     time.sleep(period - dt)
@@ -158,6 +169,36 @@ class SealClock:
     def latest(self):
         with self._lock:
             return self._latest
+
+    # —— 时差调整（小窗选单）：就是费用尺自己的计时平移，下一张读数起生效，跨局保留（和费用尺一样，用户 2026-12-22）——
+    def timer_shift(self):
+        return int(self.engine.timer_offset) if self.engine is not None else 0
+
+    def adjust_timer(self, frames):
+        if self.engine is not None:
+            self.engine.adjust_timer(int(frames))
+
+    def reset_timer(self):
+        if self.engine is not None:
+            self.engine.reset_timer()
+
+    def undo_reset_timer(self):
+        return bool(self.engine is not None and self.engine.undo_reset_timer())
+
+    def can_undo_reset(self):
+        return bool(self.engine is not None and self.engine.can_undo_reset)
+
+    def calibrating(self):
+        return bool(self.engine is not None and getattr(self.engine, "_calibrator", None) is not None)
+
+    def toggle_calibration(self):
+        """费用尺的 Cal：第一次点开始校准印章条（存在费用尺记的地方），再点一次结束、存下来。返回 None（刚开始）或结果。"""
+        if self.engine is None:
+            return None
+        if not self.calibrating():
+            self.engine.start_calibration()
+            return None
+        return self.engine.finish_calibration(save=True)
 
     def ui_scaler(self):
         """队友时钟认出的界面缩放（0.9 / 1.0）；还没锁定给 None。"""

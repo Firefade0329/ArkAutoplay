@@ -856,6 +856,18 @@ class AutoLead(unittest.TestCase):
         return Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(**kw), Names.default(), logs.append,
                         size=(1920, 1080)), logs
 
+    def test_timer_shift_is_taken_off_only_when_telling_the_opening(self):
+        """时差调整（费用尺的计时平移，用户 2026-12-22）：执行照平移后的帧；认开局（第 0～3 帧）、认重开（退到头一秒）先扣掉。"""
+        from arkautoplay.clock import Reading
+        from arkautoplay.inputs import Abort
+        ex, _ = self.ex()
+        ex._note_seal(Reading(52, True, True, "orange_seal", 0.0, shift=50))
+        self.assertEqual(ex._seal_first, 2)
+        ex._wait_opening()                                                 # 平移后是第 52 帧，扣掉是第 2 帧：是开局
+        ex._seal_first = 52
+        with self.assertRaises(Abort):
+            ex._wait_opening()
+
     def test_starts_from_what_this_computer_needed_last_time(self):
         ex, logs = self.ex()
         ex.use_lags([2, 3, 3, 4, 2])

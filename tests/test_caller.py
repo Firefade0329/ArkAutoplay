@@ -273,8 +273,46 @@ class Calls(unittest.TestCase):
         """外部审计 2026-12-13 A15：书刀挖完自己走、指挥中心撤了还在格上，和实战的记账一样。"""
         c = self.caller_for("卡栏: 伊内丝 可露希尔 书刀\n召唤: 指挥中心=可露希尔:1 书刀=关卡:1 财字=关卡:0\n"
                             "10 部署 伊内丝 D5 右\n20 部署 书刀 D5\n400 技能 D5\n410 部署 指挥中心 G4\n420 撤退 G4\n430 技能 G4\n")
-        said = [x for _, texts in c.groups for x in texts]
+        said = [x["text"] for _, texts in c.groups for x in texts]
         self.assertEqual((said[2], said[-1]), ("开技能 伊内丝 D5", "开技能 指挥中心 G4"))
+
+    def test_pause_and_take_in_watch_and_live(self):
+        """用户 2026-12-22：报轴不列没备注的暂停和拿取（到点也不响），有备注的暂停把备注写在行为那一格；
+        实战列“暂停 备注”，拿取写“进子弹时间”（程序自己做），有备注只写备注。行为、对象、位置分开给小窗上色。"""
+        text = ("卡栏: 伊内丝 可露希尔\n60 部署 伊内丝 D5 右\n100 拿取 卡位2\n105 部署 可露希尔 E3 上\n200 暂停\n"
+                "300 暂停  # 看一眼血量\n310 拿取 D5  # 等蓝门\n320 技能 D5\n")
+        watch = self.caller_for(text)
+        live = C.Caller(watch.axis, None, Settings(), self.names, log=self.logs.append, live=True)
+        acts = lambda c: [(t, [(x["act"], x["hide"]) for x in items]) for t, items in c.groups]   # noqa: E731
+        self.assertEqual(acts(watch), [(60, [("部署", False)]), (100, [("进子弹时间", True)]), (105, [("部署", False)]),
+                                       (200, [("", True)]), (300, [("看一眼血量", False)]), (310, [("等蓝门", True)]),
+                                       (320, [("开技能", False)])])
+        self.assertEqual(acts(live), [(60, [("部署", False)]), (100, [("进子弹时间", False)]), (105, [("部署", False)]),
+                                      (200, [("暂停", False)]), (300, [("暂停", False)]), (310, [("等蓝门", False)]),
+                                      (320, [("开技能", False)])])
+        d = live.groups[0][1][0]
+        self.assertEqual((d["op"], d["who"], d["where"]), ("deploy", "伊内丝", "D5 右"))
+        self.assertEqual(live.groups[4][1][0]["note"], "看一眼血量")
+        self.assertTrue(live.groups[1][1][0]["auto"])
+        self.assertEqual([r["act"] for r in watch.view(None)[0]], ["部署", "部署", "看一眼血量", "开技能"])
+        self.assertEqual(len(live.view(None)[0]), 7)
+        # 日志照旧是整句；报轴不显示的组到点不响
+        self.assertEqual(C.call_lines(watch.axis, self.names)[1], (100, ["拿取 右数第2张"]))
+        watch.beep = self.beeps.append
+        self.feed(watch, Script().out(4).opening().battle(12, 0))
+        self.assertEqual([g["group"] for g in watch.report], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(self.beeps.count("now"), 4)
+
+    def test_timer_shift_does_not_look_like_a_new_round(self):
+        """时差调整（费用尺的计时平移）：报轴按平移后的帧报，认新的一局按没平移的帧（用户 2026-12-22）。"""
+        c = self.caller()
+        s = Script().out(4).opening().battle(3, 0)
+        rows = [r if r.frame is None else Reading(r.frame + 50, r.paused, r.in_battle, r.source, r.t, shift=50) for r in s.rows]
+        for r in rows:
+            frame, _, _ = c.feed(r)
+        self.assertEqual(c.round, 1)
+        self.assertEqual(frame, rows[-1].frame)
+        self.assertEqual([g["group"] for g in c.report], [1])        # 第 1 组 90：平移后 3 秒就到了
 
     def test_from_group_and_count(self):
         """外部审计 2026-12-13 A13：命令行 --from 2 --count 1 报的是第 2 组，报完就结束。"""

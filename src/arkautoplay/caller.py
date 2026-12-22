@@ -50,21 +50,30 @@ def cell_text(st):
     return c.upper() if c[0].isalpha() else f"({c})"
 
 
-def call_lines(axis, names=None, shift=0):
-    """轴 → [(目标帧, [这一组每一步给人看的话])]。技能、撤退没写是谁时，补上那一格现在是谁：用实战那套记账（bar.BarTracker，
-    书刀自己离场、字卡不占格、指挥中心撤了还在格上都算进去），记账也说不出来就不写名字。"""
+def call_items(axis, names=None, shift=0, live=False):
+    """轴 → [(目标帧, [这一组每一步 {text, op, act, who, where, note, hide, auto}])]。text 是写日志的整句（和以前一样）；
+    其余几样给小窗分层显示（用户 2026-12-22）：act 行为、who 对象、where 位置和方向（还有卡位），note 备注。
+    报轴（live=False）不显示没备注的暂停和拿取（hide，不响提示音）；有备注的暂停把备注写在行为那一格。
+    实战（live=True）暂停写“暂停 备注”；拿取写“进子弹时间”（auto：程序自己做），有备注就只写备注。
+    技能、撤退没写是谁时，补上那一格现在是谁：用实战那套记账（bar.BarTracker，书刀自己离场、字卡不占格、
+    指挥中心撤了还在格上都算进去），记账也说不出来就不写名字。"""
     bar, out = BarTracker(axis.bar, axis.tokens, axis.steps, support=getattr(axis, "support", None)), []
     for f, steps in axis.groups():
-        texts = []
+        items = []
         for st in steps:
+            note = (st.note or "").strip()
             if st.op == "pause":                          # 报轴不发输入：提示玩家自己在这一帧暂停
-                texts.append("暂停")
+                if live:
+                    items.append(dict(text="暂停", op="pause", act="暂停", who="", where="", note=note, hide=False, auto=False))
+                else:
+                    items.append(dict(text="暂停", op="pause", act=note, who="", where="", note="", hide=not note, auto=False))
                 continue
             if st.op == "take":                           # 拿取：格子照原文写，卡位写“右数第N张”，名字照写
                 k = st.take_kind()
                 obj = cell_text(st) if k == "tile" else (f"右数第{st.slot + 1}张" if k == "slot"
                                                           else (names.display(st.card) if names else st.card))
-                texts.append(f"拿取 {obj}")
+                items.append(dict(text=f"拿取 {obj}", op="take", act=note or "进子弹时间", who="", where="", note="",
+                                  hide=not live, auto=True))
                 continue
             tile = (st.col, st.row)
             bar.at(f)
@@ -74,12 +83,28 @@ def call_lines(axis, names=None, shift=0):
             elif st.op == "retreat":
                 bar.retreat(tile, frame=f)
             who = (names.display(card) if names and card else card) or ""
-            parts = [OPS_CN[st.op], who, cell_text(st), AX.DIR_CN.get(st.direction, "")]
+            where = [cell_text(st), AX.DIR_CN.get(st.direction, "")]
             if st.slot is not None:
-                parts.append(f"右数第{st.slot + 1}张")
-            texts.append(" ".join(p for p in parts if p))
-        out.append((f + shift, texts))
+                where.append(f"右数第{st.slot + 1}张")
+            where = " ".join(p for p in where if p)
+            items.append(dict(text=" ".join(p for p in (OPS_CN[st.op], who, where) if p), op=st.op, act=OPS_CN[st.op],
+                              who=who, where=where, note="", hide=False, auto=False))
+        out.append((f + shift, items))
     return out
+
+
+def call_lines(axis, names=None, shift=0):
+    """轴 → [(目标帧, [这一组每一步给人看的话])]（日志、选检查点用；所有步都在，暂停写“暂停”，拿取写“拿取 对象”）。"""
+    return [(f, [x["text"] for x in items]) for f, items in call_items(axis, names, shift)]
+
+
+def item(x):
+    """一步：call_items 给的 dict；只有一句话（测试里直接写的）也当成一步。"""
+    return x if isinstance(x, dict) else dict(text=x, op="", act=x, who="", where="", note="", hide=False, auto=False)
+
+
+def shown_items(items):
+    return [item(x) for x in items if not item(x).get("hide")]
 
 
 class Beeper:
@@ -123,20 +148,22 @@ class Caller:
     """和 Executor 一样给面板、命令行用：run() 一直跑到停止，status 回调送显示内容，返回明细。"""
 
     def __init__(self, axis, clock, settings, names, log=print, status=None, stop_event=None, report_path=None, info=None,
-                 beep=None):
+                 beep=None, live=False):
+        """live：给实战时的小窗列步骤用（暂停、拿取照实战的写法，call_items），只用 view，不 run。"""
         self.axis, self.clock, self.s, self.names, self.log = axis, clock, settings, names, log
         self.status_cb = status
         self.stop_event = stop_event or threading.Event()
         self.report_path = report_path
         self.info = dict(info or {})
         self.beep = beep
-        self.groups = call_lines(axis, names, axis.offset + settings.frame_offset)
+        self.groups = call_items(axis, names, axis.offset + settings.frame_offset, live=live)
         self.total, self.first = len(self.groups), settings.start_group       # first：前面几组不报（命令行 --from），组号照原来的
         if not 0 <= self.first < max(1, self.total):
             raise SystemExit(f"轴只有 {self.total} 组，没有第 {self.first + 1} 组")
         self.groups = self.groups[self.first:]
-        self.rows = max([ROWS] + [len(texts) for _, texts in self.groups])
+        self.rows = max([ROWS] + [len(shown_items(items)) for _, items in self.groups])
         self.track = FrameTrack()
+        self.shift = 0                                        # 费用尺的计时平移（时差调整）：认新的一局时先扣掉（用户 2026-12-22）
         self.round = 0
         self.called = self.warned = -1                        # 这一局报到第几组、预告到第几组（只往前走，新的一局才清）
         self.report = []
@@ -149,20 +176,22 @@ class Caller:
         """这一帧该显示什么：rows 每行一步 {kind, at, left, text}，kind 是 now（到点了）/ soon（1 秒内）/ next；
         idx 是接下来那一组的序号（从 0 数，全过了等于组数）。frame 是 None（等开局、读不准）时从最后读准的地方列起，不写还有多久。
         行数不够时先让最近到点的那一组列全，再往前、往后补。"""
-        known = frame if frame is not None else (self.track.frame if self.round else None)
+        known = frame if frame is not None else (self.track.frame + self.shift if self.round and self.track.frame is not None else None)
         idx = 0 if known is None else sum(1 for t, _ in self.groups if t <= known)
         rows = []
         if frame is not None:
-            for t, texts in reversed(self.groups[max(0, idx - NOW_GROUPS):idx]):
+            shown = [(t, shown_items(texts)) for t, texts in self.groups[:idx]]
+            shown = [(t, x) for t, x in shown if x][-NOW_GROUPS:]
+            for t, texts in reversed(shown):
                 if frame - t < NOW_FRAMES and len(rows) + len(texts) <= self.rows:
-                    rows = [dict(kind="now", at=self.time(t), left="现在" if frame - t < 15 else left_text(t - frame), text=x)
+                    rows = [dict(x, kind="now", at=self.time(t), left="现在" if frame - t < 15 else left_text(t - frame))
                             for x in texts] + rows
         for t, texts in self.groups[idx:]:
             if len(rows) >= self.rows:
                 break
             n = None if frame is None else t - frame
             kind = ("far" if known is not None else "next") if n is None else "soon" if n <= WARN_FRAMES else "next"
-            rows += [dict(kind=kind, at=self.time(t), left="" if n is None else left_text(n), text=x) for x in texts]
+            rows += [dict(x, kind=kind, at=self.time(t), left="" if n is None else left_text(n)) for x in shown_items(texts)]
         return rows[:self.rows], idx
 
     def _say(self, event, frame):
@@ -178,7 +207,12 @@ class Caller:
 
     def feed(self, r):
         """处理一个读数，返回 (帧, 显示的行, 序号)。"""
+        self.shift = getattr(r, "shift", 0) or 0
+        if r.frame is not None and self.shift:                # 认新的一局看的是没平移的帧，报轴用平移后的帧
+            r = replace(r, frame=r.frame - self.shift)
         frame, event = self.track.feed(r)
+        if frame is not None:
+            frame += self.shift
         if event:
             self._say(event, frame)
         if event in ("new", "guess"):
@@ -193,16 +227,19 @@ class Caller:
             for i, (t, texts) in enumerate(self.groups):
                 if i <= self.called:
                     continue
+                quiet = not shown_items(texts)                # 小窗上不显示的组（没备注的暂停、拿取）：不响（用户 2026-12-22）
                 if t <= frame:
-                    self.log(f"[报轴] [组 {self.first + i + 1}/{self.total}] {self.time(t)}（时钟读到 {self.time(frame)}）：{'；'.join(texts)}")
+                    words = "；".join(item(x)["text"] for x in texts)
+                    self.log(f"[报轴] [组 {self.first + i + 1}/{self.total}] {self.time(t)}（时钟读到 {self.time(frame)}）：{words}")
                     self.report.append({"round": self.round, "group": self.first + i + 1, "target": t, "seen_at": frame})
                     self.called = i
-                    self._beep("now")
+                    if not quiet:
+                        self._beep("now")
                 elif t - WARN_FRAMES > frame:
                     break
                 elif i > self.warned:
                     self.warned = i
-                    if i == 0 or t - self.groups[i - 1][0] >= WARN_GAP:
+                    if not quiet and (i == 0 or t - self.groups[i - 1][0] >= WARN_GAP):
                         self._beep("soon")
         return (frame, *self.view(frame))
 
@@ -251,7 +288,7 @@ class Caller:
                             sure=self.track.sure, started=self.round > 0, stale=r.source == "stale",
                             rows=rows, idx=self.first + min(idx, n - 1), total=self.total, done=frame is not None and idx >= n,
                             target=self.groups[idx][0] if idx < n else None,
-                            next="；".join(self.groups[idx][1]) if idx < n else "最后一组也到点了"))
+                            next="；".join(item(x)["text"] for x in self.groups[idx][1]) if idx < n else "最后一组也到点了"))
 
     def _report(self, result):
         from arkautoplay import build_label

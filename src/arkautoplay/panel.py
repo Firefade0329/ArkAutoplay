@@ -1,13 +1,14 @@
-"""小面板（tkinter，置顶）：时钟读数、下一步、进度、载入轴、开始 / 停止、急停键（默认 P，可改）。
+"""小窗（tkinter，置顶，无边框；画法在 window.py）：程序一开就只有这一块（用户 2026-12-22 改版）。
 
-三种模式：
-- 报轴（默认）：人自己打，程序读游戏时钟，在游戏上面开一个小窗，提前列出后面几步做什么、还有多久（caller.py、callwin.py）。
-  不发任何输入，所以急停键和鼠标甩角这时不管用，点“停止”就行。重开、开关暂停菜单都自己接上。
-- 实战：会发键鼠。开始后面板变成鼠标穿透（免得拖卡划过面板被面板截走），这时只能用急停键或鼠标甩到左上角停。
+- 报轴（默认，不用点开始）：载入了轴就一直报。人自己打，程序读游戏时钟，列出后面几步做什么、还有多久（caller.py）。
+  不发任何输入，所以急停键和鼠标甩角这时不管用。重开、开关暂停菜单都自己接上。
+- 实战（点 Auto）：会发键鼠。开始后小窗变成鼠标穿透（免得拖卡划过时被小窗截走），选单收起，这时只能用急停键或鼠标甩到左上角停。
   一局结束（打完、失败、重开、超帧）以后自动等下一局，开局就从第 1 组打（用户 2026-12-13 要的）。
-  这时没有人点确认，所以许可管得严（Grant）：只有人点“开始”并确认才有；绑着那扇游戏窗口、那个时钟、那份轴、那套设置和
-  键位，哪样变了都作废；急停、点“停止”、出错停下、进打包或选轴、等太久也作废。作废以后要打就再点“开始”。
-- 离线演练：不连游戏，用模拟时钟把整条轴走一遍，看流程和每步的坐标。
+  这时没有人点确认，所以许可管得严（Grant）：只有人点 Auto 并确认才有；绑着那扇游戏窗口、那个时钟、那份轴、那套设置和
+  键位，哪样变了都作废；急停、出错停下、进打包或选轴、等太久也作废。作废以后要打就再点 Auto。
+  Auto 的颜色：青色在打或在等下一局；琥珀色是程序先暂停了游戏在核对（游戏恢复运行就变回来）；红底是停下了，
+  状态行写原因（会等下一局的，下一局开始变回青色；不打了的，亮到再点 Auto）；灰色是没开或人自己停的。
+- 离线演练（选单“除错”）：不连游戏，用模拟时钟把整条轴走一遍，看流程和每步的坐标。
 """
 from __future__ import annotations
 
@@ -30,7 +31,6 @@ from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
 from arkautoplay.rounds import FrameTrack
 
-MODES = (("watch", "报轴（只提示，不发输入）"), ("live", "实战（发键鼠）"), ("dry", "离线演练（不连游戏）"))
 # “暂停中直接点”（click）不再列：游戏目前不支持，暂停时点不中单位（用户 2026-12-09）。以前选过它的配置会回到默认的触摸注入；
 # 哪天游戏支持了，命令行的 --select click 还留着。
 SELECT_MODES = (("touch", "触摸注入（默认）"), ("mouse", "键盘+鼠标"))
@@ -38,9 +38,6 @@ WAIT_MAX_S = 600              # 实战结束后最多等这么久的下一局；
 PACK_RUNS = 3                 # “打包日志”按钮打最近几次运行：出问题后又试过一两次也还在里面
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
-# 时钟那一行后面的话：读印章条是正常的，不写；别的来源帧可能不准，说一声（来源的代号只记在日志里）
-ABORT_MARK = "〔意外终止〕 "               # 意外终止以后时钟行前面的标记（用户 2026-12-16）
-CLOCK_HINTS = {"costbar_fallback": "（按费用条估的）", "orange_frozen": "（印章条被挡住）"}
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
 
 
@@ -63,9 +60,9 @@ class Panel:
     def __init__(self, root):
         self.root = root
         from arkautoplay import build_label
+        from arkautoplay import window as W
+        self.W = W
         root.title(f"ArkAutoplay {build_label()}")
-        root.attributes("-topmost", True)
-        root.resizable(True, True)
         self.cfg_path = work_dir() / "panel.json"
         cfg = self._load_cfg()
         self.q = queue.Queue()
@@ -74,26 +71,31 @@ class Panel:
         self.clock = None
         self.ex = None
         self.worker = None
-        self.aborted = False                                  # 上一次实战 / 演练没打完就停了：时钟行标〔意外终止〕，到下一次开跑为止
+        self.aborted = False                                  # 上一次实战 / 演练没打完就停了：提醒把日志发回来
         self.status = {}
         self.hotkey = None
         self.axis = None
+        self.axis_errs = []                                   # 载入失败时列表里列的问题
         self.panel_hwnd = None
         self.mode = ""                                        # 正在跑（或上一次跑）的是哪种模式
         self.grant = None                                     # 自动接下一局的许可（Grant）；None 是没有
         self.starting = False                                 # 正在启动实战：这一会儿急停也要管用
         self.track = FrameTrack()                             # 一直看着时钟，认新的一局
         self._poll_said = ""
-        self.callwin = None
         self.call_pos = cfg.get("call_pos")
         self.notice_timer = None
+        self.watch = None                                     # 报轴（caller.Caller）：没在实战、演练时一直报（用户 2026-12-22：默认就是报轴）
+        self.watch_log = None
+        self.lister = None                                    # 实战、演练时列步骤用的（Caller live=True，只用 view）
+        self.beeper = None
+        self.auto_state = "off"                               # Auto 按钮：off / on / warn / red / error（用户 2026-12-22）
+        self.msg = None                                       # 状态行 (种类, 原因)；None 不显示
+        self.collapsed = False                                # 列表折叠：每次开程序都是展开的
+        self.look = None                                      # 右上角倍速键最近看到的 (状态, 时刻)：报轴时另开线程看
+        self._looker = None
+        self._moved = (None, 0.0)                             # 最近一次帧变了的 (帧, 时刻)：分子弹时间和暂停
         self.v_points = tk.StringVar(value="")  # 主动重开不跨文件或面板会话记住
 
-        f = ttk.Frame(root, padding=6)
-        f.pack(fill="both", expand=True)
-        self.v_clock = tk.StringVar(value="时钟：未连接")
-        self.v_next = tk.StringVar(value="下一步：—")
-        self.v_prog = tk.StringVar(value="")
         self.v_axis = tk.StringVar(value=cfg.get("axis", ""))
         self.v_mode = tk.StringVar(value="watch")
         self.v_ui = tk.StringVar(value=str(cfg.get("ui", 90)))
@@ -118,109 +120,30 @@ class Panel:
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
         self.v_hot = tk.StringVar(value="")
-        self.v_auto = tk.StringVar(value="")
+        self.v_auto = tk.StringVar(value="")                  # 重开自动接上的说明：鼠标停在 Auto 上显示
         self.v_smart = tk.BooleanVar(value=cfg.get("smart_speed", False))
         self.v_speed_up = tk.StringVar(value=str(cfg.get("speed_up", 60)))
         self.v_speed_back = tk.StringVar(value=str(cfg.get("speed_back", 45)))
         self.v_speed_note = tk.StringVar(value="")
+        self.v_cal = tk.StringVar(value="校准费用条")
 
-        ttk.Label(f, textvariable=self.v_clock, font=("Microsoft YaHei UI", 15, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(f, textvariable=self.v_next, font=("Microsoft YaHei UI", 11), wraplength=460).grid(row=1, column=0, columnspan=4, sticky="w")
-        ttk.Label(f, textvariable=self.v_prog).grid(row=2, column=0, columnspan=4, sticky="w")
+        # 日志：小窗上不放，选单“除错”里点“看日志”才出来（结果、问题照样写；跑的时候也写日志文件）
+        self.logwin = tk.Toplevel(root)
+        self.logwin.withdraw()
+        self.logwin.title("ArkAutoplay 日志")
+        self.logwin.protocol("WM_DELETE_WINDOW", self.logwin.withdraw)
+        self.logbox = ScrolledText(self.logwin, height=24, width=96, font=("Consolas", 9))
+        self.logbox.pack(fill="both", expand=True)
 
-        r = ttk.Frame(f)
-        r.grid(row=3, column=0, columnspan=4, sticky="we", pady=(6, 2))
-        ttk.Button(r, text="载入轴", command=self.pick_axis).pack(side="left")
-        ttk.Entry(r, textvariable=self.v_axis, width=36).pack(side="left", padx=4, fill="x", expand=True)
-        ttk.Button(r, text="检查", command=self.check_axis).pack(side="left")
-
-        r = ttk.Frame(f)
-        r.grid(row=4, column=0, columnspan=4, sticky="w", pady=2)
-        for key, label in MODES:
-            ttk.Radiobutton(r, text=label, value=key, variable=self.v_mode).pack(side="left", padx=(0, 6))
-
-        # 主界面只放每台电脑、每条轴要填的几样：真机日志 52 次实战里常按自己情况填的是界面缩放、区服、偏移；“从第几组”是接着打用的。
-        # 别的收在“更多设置”里，默认不展开（用户 2026-12-13 要面板干净些）；不删，比如有一位队友选中单位只用“键盘+鼠标”
-        r = ttk.Frame(f)
-        r.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
-        ttk.Label(r, text="界面缩放").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_ui, values=("90", "100"), width=4).pack(side="left", padx=(2, 10))
-        ttk.Label(r, text="区服").pack(side="left")
-        cb = ttk.Combobox(r, textvariable=self.v_server, values=[t for _, t in SERVER_CHOICES], width=8, state="readonly")
-        cb.pack(side="left", padx=(2, 10))
-        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_server())
-        ttk.Label(r, text="偏移(帧)").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_offset, from_=-30, to=30, width=4).pack(side="left", padx=(2, 10))
-        ttk.Label(r, text="从第几组").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_from, from_=1, to=9999, width=5).pack(side="left", padx=(2, 0))
-
-        r = ttk.Frame(f)
-        r.grid(row=6, column=0, columnspan=4, sticky="we", pady=(4, 4))
-        self.b_start = ttk.Button(r, text="开始", command=self.start)
-        self.b_start.pack(side="left")
-        ttk.Button(r, text="停止", command=self.stop).pack(side="left", padx=4)
-        ttk.Button(r, text="打包日志", command=self.pack_logs).pack(side="left", padx=4)
-        self.b_more = ttk.Button(r, text="更多设置 ▾", command=self.toggle_more)
-        self.b_more.pack(side="right")
-
-        self.more = ttk.LabelFrame(f, text="更多设置（平时不用动）", padding=4)
-        self.more.grid(row=7, column=0, columnspan=4, sticky="we", pady=(0, 4))
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Label(r, text="提前(帧)").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_lead, from_=2, to=60, width=4).pack(side="left", padx=(2, 2))
-        ttk.Checkbutton(r, text="自动调", variable=self.v_auto_lead).pack(side="left", padx=(0, 10))
-        ttk.Label(r, text="急停键").pack(side="left")
-        cb = ttk.Combobox(r, textvariable=self.v_stop, values=STOP_KEY_SUGGEST, width=5)
-        cb.pack(side="left", padx=(2, 10))
-        cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
-        cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
-        cb.bind("<Return>", lambda _e: self.apply_stop_key())
-        ttk.Checkbutton(r, text="报轴提示音", variable=self.v_beep).pack(side="left")
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Checkbutton(r, text="慢速拖卡", variable=self.v_slow).pack(side="left", padx=(0, 8))
-        ttk.Checkbutton(r, text="拖卡时自动标定侧视", variable=self.v_auto_side).pack(side="left", padx=(0, 8))
-        ttk.Checkbutton(r, text="存排查截图", variable=self.v_shots).pack(side="left")
-        ttk.Checkbutton(self.more, text="简易模式（照轴执行，每步要写卡位）", variable=self.v_simple).pack(anchor="w", pady=1)
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Label(r, text="技能 / 撤退前选中单位").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_select, values=[t for _, t in SELECT_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Label(r, text="单位菜单截图核对").pack(side="left")
-        ttk.Combobox(r, textvariable=self.v_menu_check, values=[t for _, t in MENU_MODES], width=15, state="readonly").pack(side="left", padx=(2, 0))
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Checkbutton(r, text="智能倍速（实战）：离下一次暂停多于", variable=self.v_smart).pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_speed_up, from_=45, to=900, width=4).pack(side="left", padx=2)
-        ttk.Label(r, text="帧切 2X，剩").pack(side="left")
-        ttk.Spinbox(r, textvariable=self.v_speed_back, from_=30, to=600, width=4).pack(side="left", padx=2)
-        ttk.Label(r, text="帧切回 1X").pack(side="left")
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=1)
-        ttk.Label(r, text="掉耐久重开 · 检查点").pack(side="left")
-        ttk.Entry(r, textvariable=self.v_points, width=12).pack(side="left", padx=3)
-        ttk.Button(r, text="从轴选", command=self.pick_points).pack(side="left")
-        ttk.Label(r, text="（组号，留空关闭）").pack(side="left")
-        r = ttk.Frame(self.more)
-        r.pack(anchor="w", pady=(3, 1))
-        for text, cmd in (("连接游戏", self.connect), ("截图", self.shot), ("标定侧视", self.calib), ("格子图", self.grid_map)):
-            ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
-        self.more.grid_remove()
-
-        r = ttk.Frame(f)
-        r.grid(row=8, column=0, columnspan=4, sticky="w")
-        self.l_changed = ttk.Label(r, foreground="#a60", wraplength=530)
-        ttk.Label(r, textvariable=self.v_hot, foreground="#a33", wraplength=530).pack(anchor="w")
-        ttk.Label(r, textvariable=self.v_speed_note, foreground="#a33", wraplength=530).pack(anchor="w")
-        ttk.Label(r, textvariable=self.v_auto, foreground="#06c", wraplength=530).pack(anchor="w")
-
-        self.logbox = ScrolledText(f, height=12, width=64, font=("Consolas", 9))
-        self.logbox.grid(row=9, column=0, columnspan=4, sticky="nsew")
-        f.rowconfigure(9, weight=1)
-        f.columnconfigure(0, weight=1)
+        W.dark_style(root)
+        self.win = W.MiniWindow(root, {"auto": self.auto, "menu": self.toggle_menu, "pick": self.pick_axis,
+                                       "reload": self.reload_axis, "toggle_list": self.toggle_list,
+                                       "auto_tip": self.v_auto.get})
+        self.win.on_moved = self._moved_window
+        self.menu = W.Menu(root, f"ArkAutoplay {build_label()}")
+        self._build_menu()
+        x, y = self.call_pos if isinstance(self.call_pos, list) and len(self.call_pos) == 2 else (40, 180)
+        root.geometry(f"+{int(x)}+{int(y)}")
 
         # 改了会影响怎么打的设置，许可就作废（急停键在 apply_stop_key 里管；“从第几组”不影响下一局，总是从第 1 组）
         for v in (self.v_mode, self.v_axis, self.v_ui, self.v_offset, self.v_lead, self.v_auto_lead, self.v_simple, self.v_auto_side,
@@ -228,58 +151,212 @@ class Panel:
                   self.v_smart, self.v_speed_up, self.v_speed_back):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
         self.v_axis.trace_add("write", lambda *_a: self.v_points.set(""))
-        for v in (self.v_lead, self.v_auto_lead, self.v_stop, self.v_beep, self.v_slow, self.v_auto_side, self.v_shots, self.v_simple,
-                  self.v_select, self.v_menu_check, self.v_points, self.v_mode, self.v_smart, self.v_speed_up, self.v_speed_back):
-            v.trace_add("write", lambda *_a: self._show_changed())
-        self._show_changed()
+        for v in (self.v_offset, self.v_beep):                # 报轴的偏移、提示音改了：报轴重新照新的来
+            v.trace_add("write", lambda *_a: self._new_watch())
+        self.v_smart.trace_add("write", lambda *_a: self._show_speed_note())
+        self._show_speed_note()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._start_hotkey()
-        self.log(f"界面缩放填游戏“设置→界面缩放”里的数（PC 默认 90）。先用“报轴”对时，再用“实战”。说明见 README（一页）和 docs 文件夹。")
         self._show_auto()
+        if self.v_axis.get().strip() and Path(self.v_axis.get().strip()).is_file():   # 记住上次用的轴，开程序就载入（用户 2026-12-22）
+            self.check_axis()
         self._after = [root.after(300, self.connect), root.after(50, self.poll)]
 
-    # —— 更多设置 ——
-    def toggle_more(self):
-        """展开 / 收起“更多设置”。每次打开面板都是收着的。"""
-        opened = bool(self.more.grid_info())
-        if opened:
-            self.more.grid_remove()
-        else:
-            self.more.grid()
-        self.b_more.configure(text="更多设置 ▾" if opened else "收起 ▴")
+    # —— 选单 ——
+    def _build_menu(self):
+        """选单六区（用户 2026-12-22 定）：执行、游戏、时差调整、实战代理、安全、除错。默认只展开执行、时差调整。"""
+        m = self.menu
+        b = m.section("执行", opened=True)
+        r = m.row(b)
+        m.label(r, "从第几组")
+        m.spin(r, self.v_from, 1, 9999, width=5)
 
-    def _changed(self):
-        """“更多设置”里哪几样和默认不一样。收着的时候也要看得见，不然忘了改过什么。"""
-        out = []
-        if self.v_mode.get() == "live" and self.v_points.get().strip():
-            out.append("掉耐久重开，检查点 " + self.v_points.get().strip())
+        b = m.section("游戏")
+        r = m.row(b)
+        m.label(r, "区服")
+        cb = m.combo(r, self.v_server, [t for _, t in SERVER_CHOICES], width=8)
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_server())
+        m.label(r, "  界面缩放")
+        m.combo(r, self.v_ui, ("90", "100"), width=4, readonly=False)
+        r = m.row(b)
+        m.check(r, "报轴提示音", self.v_beep)
+
+        b = m.section("时差调整", opened=True)
+        r = m.row(b)
+        self.m_sec = m.label(r, "--", fg=self.W.WHITE)
+        self._arrows(r, 30)
+        m.label(r, " s ")
+        self.m_fr = m.label(r, "--", fg=self.W.CYAN)
+        self._arrows(r, 1)
+        m.label(r, "   ")
+        m.button(r, self.W.GLYPHS["zero"][0 if self.win.icons else 1], self.reset_timer, tip="归零：现在这一刻算第 0 帧")
+        self.b_undo = m.button(r, self.W.GLYPHS["undo"][0 if self.win.icons else 1], self.undo_timer, tip="复原：回到归零以前")
+        if self.win.icons:
+            for w in (r.winfo_children()[-2], r.winfo_children()[-1]):
+                w.configure(font=(self.win.icons, 10))
+        r = m.row(b)
+        tk.Label(r, textvariable=self.v_cal, bg=self.W.HEAD_BG, fg=self.W.WHITE, font=m.f, padx=8, pady=2, cursor="hand2",
+                 highlightthickness=1, highlightbackground=self.W.BORDER).pack(side="left")
+        r.winfo_children()[-1].bind("<Button-1>", lambda _e: self.calibrate_ruler())
+        m.label(r, "  只改小窗和费用尺的读数，不改轴", small=True, fg=self.W.DIM)
+
+        b = m.section("实战代理")
+        r = m.row(b)
+        m.label(r, "偏移")
+        m.spin(r, self.v_offset, -30, 30)
+        m.label(r, "帧    提前")
+        m.spin(r, self.v_lead, 2, 60)
+        m.label(r, "帧")
+        m.check(r, "自动适应", self.v_auto_lead)
+        r = m.row(b)
+        m.check(r, "智能倍速：离下一次暂停多于", self.v_smart)
+        m.spin(r, self.v_speed_up, 45, 900)
+        m.label(r, "帧切 2X，剩")
+        m.spin(r, self.v_speed_back, 30, 600)
+        m.label(r, "帧切回")
+        r = m.row(b, pady=0)
+        tk.Label(r, textvariable=self.v_speed_note, bg=self.W.BG, fg=self.W.RED_TEXT, font=m.f_small, wraplength=420,
+                 justify="left").pack(side="left")
+        r = m.row(b)
+        m.check(r, "慢速拖卡", self.v_slow)
+        m.check(r, "自动标定侧视", self.v_auto_side)
+        m.check(r, "简易模式（每步要写卡位）", self.v_simple)
+        r = m.row(b)
+        m.label(r, "技能 / 撤退前选中单位")
+        m.combo(r, self.v_select, [t for _, t in SELECT_MODES], width=15)
+        r = m.row(b)
+        m.label(r, "掉耐久重开 · 检查点")
+        m.entry(r, self.v_points, width=10)
+        m.button(r, "从轴选", self.pick_points)
+        m.button(r, "清空", lambda: self.v_points.set(""))
+
+        b = m.section("安全")
+        r = m.row(b)
+        m.label(r, "急停键")
+        cb = m.combo(r, self.v_stop, STOP_KEY_SUGGEST, width=5, readonly=False)
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.apply_stop_key())
+        cb.bind("<FocusOut>", lambda _e: self.apply_stop_key())
+        cb.bind("<Return>", lambda _e: self.apply_stop_key())
+        m.label(r, "或鼠标甩到左上角")
+        r = m.row(b, pady=0)
+        tk.Label(r, textvariable=self.v_hot, bg=self.W.BG, fg=self.W.DIM, font=m.f_small, wraplength=420,
+                 justify="left").pack(side="left")
+
+        b = m.section("除错")
+        r = m.row(b)
+        for text, cmd in (("连接游戏", self.connect), ("截图", self.shot), ("格子图", self.grid_map)):
+            m.button(r, text, cmd)
+        r = m.row(b)
+        for text, cmd in (("标定侧视", self.calib), ("离线演练", self.dry_run), ("打包日志", self.pack_logs)):
+            m.button(r, text, cmd)
+        r = m.row(b)
+        m.check(r, "存排查截图", self.v_shots)
+        m.label(r, "选单核对")
+        m.combo(r, self.v_menu_check, [t for _, t in MENU_MODES], width=13)
+        r = m.row(b)
+        m.button(r, "看日志", self.show_log)
+        m.button(r, "关闭程序", self.close)
+
+    def _arrows(self, parent, frames):
+        """时差调整的上下键：秒的一下是 30 帧，帧的一下是 1 帧。"""
+        box = tk.Frame(parent, bg=self.W.BG)
+        box.pack(side="left", padx=(2, 0))
+        for text, d in (("▲", frames), ("▼", -frames)):
+            b = tk.Label(box, text=text, bg=self.W.BG, fg=self.W.GREY, font=(self.W.FAMILY, 7), cursor="hand2", pady=0)
+            b.pack()
+            b.bind("<Button-1>", lambda _e, d=d: self.shift_timer(d))
+
+    def _summaries(self):
+        """收起时标题右边写这一区现在的设置。"""
+        m, sm = self.menu, []
+        m.summary("执行", f"从第 {self.v_from.get()} 组")
+        m.summary("游戏", f"{self.v_server.get()} · {self.v_ui.get()}% · 提示音{'开' if self.v_beep.get() else '关'}")
+        shift = self._shift()
+        m.summary("时差调整", "没调" if not shift else f"{'+' if shift > 0 else ''}{shift} 帧")
+        sm.append(f"偏移 {self.v_offset.get()}")
+        sm.append(f"提前 {self.v_lead.get()}" + ("自动" if self.v_auto_lead.get() else ""))
         if self.v_smart.get():
-            out.append(f"智能倍速（多于 {self._num(self.v_speed_up, 60)} 帧切 2X，剩 {self._num(self.v_speed_back, 45)} 帧切回）")
-        lead = self._num(self.v_lead, 3)
-        if lead != 3:
-            out.append(f"提前 {lead} 帧")
-        for v, default, text in ((self.v_auto_lead, True, "提前量不自动调"), (self.v_beep, True, "报轴不响"), (self.v_slow, False, "慢速拖卡"),
-                                 (self.v_auto_side, True, "不自动标定侧视"), (self.v_shots, False, "存排查截图"), (self.v_simple, False, "简易模式")):
-            if bool(v.get()) != default:
-                out.append(text)
-        if self.v_stop.get().strip().lower() != "p":
-            out.append(f"急停键 {self.v_stop.get().strip().upper()}")
-        if self.v_select.get() != SELECT_MODES[0][1]:
-            out.append(f"选中单位用{self.v_select.get()}")
+            sm.append("智能倍速")
+        if self.v_points.get().strip():
+            sm.append("掉耐久重开")
+        for v, text in ((self.v_slow, "慢拖"), (self.v_simple, "简易")):
+            if v.get():
+                sm.append(text)
+        m.summary("实战代理", " · ".join(sm))
+        m.summary("安全", f"急停 {self.stop_key.upper()}")
+        dbg = [t for v, t in ((self.v_shots, "存截图"),) if v.get()]
         if self._menu_mode() != MENU_MODES[0][0]:
-            out.append(f"菜单截图{self.v_menu_check.get()}")
-        return out
+            dbg.append(self.v_menu_check.get())
+        m.summary("除错", " · ".join(dbg))
 
-    def _show_changed(self):
+    def toggle_menu(self):
+        if self.worker is not None and self.mode == "live":
+            return
+        self.menu.show(not self.menu.shown)
+
+    def toggle_list(self):
+        self.collapsed = not self.collapsed
+
+    def _moved_window(self):
+        self.call_pos = self.win.pos()
+        self.menu.place()
+
+    def show_log(self):
+        self.logwin.deiconify()
+        self.logwin.lift()
+        self.logbox.see("end")
+
+    def _show_speed_note(self):
         # 智能倍速开着时一直提醒：停下以后游戏可能还在 2X（用户 2026-12-22）
-        self.v_speed_note.set("智能倍速开着（只在实战里切）：急停、出错停下、手动操作、画面被挡住以后，游戏可能还在 2X，"
+        self.v_speed_note.set("智能倍速只在实战里切。急停、出错停下、手动操作、画面被挡住以后，游戏可能还在 2X，"
                               "接手前看一眼右上角；打的时候别自己切倍速" if self.v_smart.get() else "")
-        out = self._changed()
-        if out:
-            self.l_changed.configure(text="更多设置里改过：" + "、".join(out))
-            self.l_changed.pack(anchor="w", before=self.l_changed.master.winfo_children()[1])
-        else:
-            self.l_changed.pack_forget()
+
+    # —— 时差调整：费用尺自己的计时平移（clock.SealClock）——
+    def _shift(self):
+        get = getattr(self.clock, "timer_shift", None)
+        try:
+            return int(get()) if get else 0
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _timer_ok(self):
+        if self.worker is not None and self.mode != "watch":
+            self.log("正在跑，时差先不改")
+            return False
+        if getattr(self.clock, "adjust_timer", None) is None:
+            self.log("还没连上游戏的时钟，调不了时差")
+            return False
+        return True
+
+    def shift_timer(self, frames):
+        if self._timer_ok():
+            self.clock.adjust_timer(frames)
+
+    def reset_timer(self):
+        if self._timer_ok():
+            self.clock.reset_timer()
+            self.log("时差：现在这一刻算第 0 帧（点“复原”回到以前）")
+
+    def undo_timer(self):
+        if self._timer_ok() and not self.clock.undo_reset_timer():
+            self.log("没有可以复原的归零")
+
+    def calibrate_ruler(self):
+        """费用尺的 Cal：点一下开始，在战斗里让游戏跑一会儿（印章条涨几圈），再点一下结束、存下来。"""
+        if not self._timer_ok():
+            return
+        try:
+            res = self.clock.toggle_calibration()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"校准出错：{type(e).__name__}: {e}")
+            self.v_cal.set("校准费用条")
+            return
+        if res is None:
+            self.v_cal.set("完成校准")
+            self.log("开始校准：在战斗里让游戏跑着，印章条涨过几圈以后再点“完成校准”")
+            return
+        self.v_cal.set("校准费用条")
+        self.log(("校准好了，存下了" if getattr(res, "ok", False) else "校准没成") + f"：{getattr(res, 'message', '')}")
 
     # —— 杂项 ——
     def _load_cfg(self):
@@ -407,7 +484,6 @@ class Panel:
             return
         hwnd = winapi.find_game_window()
         if not hwnd:
-            self.v_clock.set("时钟：没找到游戏窗口")
             if self.worker is None and self.hwnd is not None:   # 游戏关了：旧窗口和时钟作废（审计 F10）
                 if self.clock is not None:
                     self.clock.stop()
@@ -474,25 +550,138 @@ class Panel:
         g = self.grant
         if g is not None and g.waiting_since is not None and time.monotonic() - g.waiting_since >= WAIT_MAX_S:
             self._revoke(f"等了 {WAIT_MAX_S // 60} 分钟没等到下一局")
+        r = None
         ck = self.ex.clock if (self.ex is not None and self.worker is not None) else self.clock
         if ck is not None:
             r = ck.latest()
             if self.clock is not None:
                 self._watch_rounds(self.clock.latest())
-            if self.worker is not None and self.mode == "watch" and self.status.get("stale"):
-                self.v_clock.set("时钟：读不到，截图没有更新")
-            elif r.frame is not None:
-                st = "暂停" if r.paused else ("运行" if r.paused is False else "")
-                if self.worker is not None and self.status.get("player_pause"):   # 玩家自己暂停的、轴里的“暂停”（用户 2026-12-16）
-                    st = "〔主动暂停〕"
-                self.v_clock.set(f"第 {r.frame} 帧  {AX.fmt_time(r.frame)}  {st}  {CLOCK_HINTS.get(r.source, '')}".rstrip())
-            else:
-                self.v_clock.set("时钟：不在战斗" if not r.in_battle and r.source != "error" else f"时钟：读不到  {r.note[:40]}")
-            self._show_next(r.frame)
-        if self.aborted and self.worker is None and not self.v_clock.get().startswith(ABORT_MARK):
-            self.v_clock.set(ABORT_MARK + self.v_clock.get())   # 意外终止：顶上标出来，到下一次开跑为止（用户 2026-12-16）
         if self.stop_event.is_set():                          # 急停信号只在人再点“开始”时才清（start）：许可跟着作废，不会停一下又接着打
             self._revoke("停了")
+        self._warn_done(r)
+        self.win.show(self._view(r))
+        self._summaries()
+        self._sync_timer_box()
+        self._looking()
+
+    def _view(self, r):
+        """这一刻小窗该显示什么（window.MiniWindow.show）。报轴时喂 self.watch（认重开、到点响），实战、演练时只照帧列步骤。"""
+        W = self.W
+        msg = self.msg
+        if msg is None and self.auto_state == "on":           # Auto 开着：状态行一直写怎么停（用户 2026-12-22）
+            msg = ("info", f"停止代理：按 {self.stop_key.upper()}，或把鼠标甩到左上角")
+        v = {"auto": self.auto_state, "msg": msg, "collapsed": self.collapsed, "path": self.v_axis.get().strip(),
+             "name": Path(self.v_axis.get().strip()).name if self.v_axis.get().strip() else ""}
+        running = self.worker is not None
+        frame = None
+        if r is not None and r.frame is not None and time.perf_counter() - r.t <= 1.0:
+            frame = r.frame
+        if r is not None and r.frame is not None and frame != self._moved[0]:
+            self._moved = (r.frame, time.perf_counter())
+        rows, idx = [], None
+        if self.watch is not None and not running and self.grant is None and r is not None:
+            if self.beeper is not None or not self.v_beep.get():
+                self.watch.beep = self.beeper if self.v_beep.get() else None
+            f, rows, idx = self.watch.feed(r)
+            frame = f if f is not None else frame
+            idx = self.watch.first + idx
+        elif self.lister is not None:
+            if running and self.status.get("frame") is not None and self.mode == "dry":
+                frame = self.status.get("frame")
+            rows, idx = self.lister.view(frame)
+            if running and self.status.get("idx") is not None:
+                idx = self.status["idx"]
+        # 圆点：读数可信度（费用尺徽章的颜色）
+        if r is None or r.frame is None or frame is None:
+            v["dot"] = W.GREY
+        elif getattr(r, "flaky", False):
+            v["dot"] = W.RED
+        else:
+            v["dot"] = W.DOT_COLORS.get(r.source, W.GREY)
+        if frame is not None:
+            sec, fr = time_text(frame, self.axis.tmode if self.axis else ()).split(":")
+            v["sec"], v["fr"] = f"{int(sec):02d}", fr
+        v["icon"] = self._state_icon(r, frame)
+        if self.axis is not None:
+            total = len(self.axis.groups())
+            v["count"] = f"{min((idx or 0), total - 1) + 1}/{total}" if total else ""
+            v["body"], v["rows"] = "rows", rows
+        elif self.axis_errs:
+            v["body"], v["errors"] = "errors", self.axis_errs
+        else:
+            v["body"] = "empty"
+        return v
+
+    def _state_icon(self, r, frame):
+        """运行状态图标（用户 2026-12-22）：暂停 / 1X / 2X / 认不出倍速 / 子弹时间（侧视、时钟在走）。
+        倍速、侧视只看右上角倍速键：实战时用执行器看到的（它自己截图），报轴时另开线程看（_looking）。"""
+        if r is None or frame is None or not r.in_battle:
+            return ""
+        moving = time.perf_counter() - self._moved[1] < 0.35
+        ex = self.ex if (self.worker is not None and self.mode == "live") else None
+        if ex is not None:
+            if getattr(ex, "_slow", False) and moving:
+                return "bullet"
+            if r.paused:
+                return "pause"
+            return {1: "x1", 2: "x2"}.get(getattr(ex, "speed_now", None), "run")
+        look = self.look[0] if self.look and time.monotonic() - self.look[1] < 1.0 else None
+        if look == "hidden" and moving:
+            return "bullet"
+        if r.paused:
+            return "pause"
+        return {1: "x1", 2: "x2"}.get(look, "run")
+
+    def _looking(self):
+        """报轴时看右上角倍速键（另开线程，每 0.25 秒截一张）；实战、演练、等下一局时不看（实战的截图归执行器，免得抢时序）。"""
+        want = self.hwnd is not None and self.worker is None and self.grant is None and self.axis is not None
+        if want and self._looker is None:
+            self._looker = stop = threading.Event()
+            threading.Thread(target=self._look_loop, args=(self.hwnd, stop), name="speed-look", daemon=True).start()
+        elif not want and self._looker is not None:
+            self._looker.set()
+            self._looker = None
+            self.look = None
+
+    def _look_loop(self, hwnd, stop):
+        try:
+            from arkautoplay import vision as V
+            from arkautoplay import winapi
+            from arkautoplay.capture import Grabber
+            from arkautoplay.hud import Hud
+            g = Grabber(hwnd).start()
+        except Exception as e:  # noqa: BLE001                  # 看不了就只显示暂停 / 在跑，不影响报轴
+            self.log(Detail(f"倍速键看不了：{type(e).__name__}: {e}"))
+            return
+        try:
+            while not stop.is_set():
+                img = g.grab()
+                if img is not None:
+                    h, w = img.shape[:2]
+                    try:
+                        st, _ = V.speed_state(img, Hud(w, h, self._num(self.v_ui, 90)))
+                        self.look = (st, time.monotonic())
+                    except Exception:  # noqa: BLE001
+                        pass
+                stop.wait(0.25)
+        finally:
+            try:
+                g.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _sync_timer_box(self):
+        """选单“时差调整”那一行跟着现在的时间走。"""
+        if not self.menu.shown:
+            return
+        r = self.clock.latest() if self.clock is not None else None
+        if r is not None and r.frame is not None:
+            sec, fr = time_text(r.frame, self.axis.tmode if self.axis else ()).split(":")
+            self.m_sec.configure(text=f"{int(sec):02d}")
+            self.m_fr.configure(text=fr)
+        else:
+            self.m_sec.configure(text="--")
+            self.m_fr.configure(text="--")
 
     def _notice(self, text):
         from arkautoplay import winapi
@@ -516,53 +705,95 @@ class Panel:
                 except OSError:
                     pass
 
-    def _show_next(self, frame):
-        s = self.status
-        if self.worker is not None and s:
-            if self.callwin is not None and "rows" in s:
-                self.callwin.show(s)
-                frame = s.get("frame")                        # 报轴自己会把关菜单后少算的圈数补回来
-            nxt = s.get("next") or s.get("doing") or ""
-            tgt = s.get("target")
-            left = f"，还有 {left_text(tgt - frame)}" if (tgt is not None and frame is not None and tgt >= frame) else ""
-            at = f"{time_text(tgt, self.axis.tmode if self.axis else ())}（第 {tgt} 帧） " if tgt is not None else ""
-            self.v_next.set(f"[{s.get('state', '')}] 下一步：" + at + nxt + left)
-            self.v_prog.set(f"进度 {s.get('idx', 0) + 1}/{s.get('total', 0)} 组")
+    # —— Auto 按钮、状态行（用户 2026-12-22）——
+    def _set_auto(self, state, msg=None):
+        """state：off 熄灭 / on 青色 / warn 琥珀 / red 红底（这一局停了、会等下一局）/ error 红底（不打了，亮到再点 Auto）。"""
+        self.auto_state = state
+        self.msg = (state, msg) if msg and state in ("warn", "red", "error") else None
 
-    # —— 实战：一局结束后等下一局 ——
+    def _warn_done(self, r):
+        """Warning：游戏一恢复运行（程序自己继续或玩家继续）就变回 Auto。"""
+        if self.auto_state == "warn" and self.worker is not None and self.mode == "live":
+            if self.status.get("state") != "核对时钟" and r is not None and r.paused is False:
+                self._set_auto("on")
+
+    @staticmethod
+    def _why(rep, ex=None):
+        """停下的原因 → 状态行的几个字。"""
+        import re
+        end, res = rep.get("end"), str(rep.get("result") or "")
+        n = (getattr(ex, "idx", None) or 0) + 1
+        if end == "late":
+            m = re.search(r"超了 (\d+) 帧", res)
+            return f"第 {n} 组超 {m.group(1) if m else '?'} 帧，等下一局"
+        if end == "missed":
+            return "开始晚了，等下一局"
+        if end == "focus":
+            return "游戏不在前台，已停止"
+        if end == "input":
+            return "输入被系统拒绝"
+        if "卡栏上找不到" in res:
+            return f"第 {n} 组找不到卡"
+        if end in ("", None) and "时钟" in res:
+            return "时钟读数不可信"
+        return re.sub(r"^(停止|出错停下|中断)(（[^）]*）)?：", "", res)
+
+    def auto(self):
+        """Auto：等于以前选“实战”再点“开始”（照旧先跳确认框）。开着（在等下一局）时再点是停止。"""
+        if self.worker is not None:
+            return
+        if self.grant is not None:
+            self.stop()
+            return
+        self.v_mode.set("live")
+        self.start()
+
+    def dry_run(self):
+        """除错 → 离线演练：不连游戏，用模拟时钟把整条轴走一遍。"""
+        if self.worker is not None:
+            self.log("已经在跑了")
+            return
+        self.v_mode.set("dry")
+        self.start()
+
     def _show_auto(self, why=""):
-        """“重开自动接上”那一行：现在会不会自动打、照什么打、怎么停。一直显示着，不会被别的提示盖掉。"""
+        """重开自动接上现在会不会自动打、照什么打、怎么停（鼠标停在 Auto 上显示）。"""
         g, key = self.grant, self.stop_key.upper()
         if g is None:
-            self.v_auto.set("实战重开自动接上：没开" + (f"（{why}）。要打就点“开始”" if why else ""))
+            self.v_auto.set("实战重开自动接上：没开" + (f"（{why}）。要打就点 Auto" if why else "。点 Auto 开始实战"))
             return
         doing = "在等下一局，开局就从第 1 组打" if g.waiting_since is not None else "开着，这一局结束后等下一局"
         self.v_auto.set(f"实战重开自动接上：{doing}。轴 {Path(g.axis_path).name}，偏移 {g.settings.frame_offset}。"
-                        f"不打了：游戏或面板在前台时按 {key}，或点“停止”；去打别的关之前一定要停")
+                        f"不打了：游戏或小窗在前台时按 {key}，或把鼠标甩到左上角；去打别的关之前一定要停")
 
-    def _revoke(self, why):
-        """许可作废：不再自动开始。要打就人再点“开始”。"""
+    def _revoke(self, why, error=False):
+        """许可作废：不再自动开始。要打就人再点 Auto。error：不是人自己改的、停的（窗口变了、轴读不了之类），Auto 标红。"""
         if self.grant is None:
             return
-        waiting = self.grant.waiting_since is not None
         self.grant = None
         self._show_auto(why)
-        if waiting:
-            self.v_next.set("下一步：—")
-        self.log(f"{why}：不再自动接下一局。要打就再点“开始”")
+        if error:
+            self._set_auto("error", why)
+        elif self.auto_state != "error":
+            self._set_auto("off")
+        self.log(f"{why}：不再自动接下一局。要打就再点 Auto")
 
     def _watch_rounds(self, r):
-        """每次刷新都喂时钟读数；在等下一局时认到新的一局就自动开始（认法和依据见 rounds.py）。"""
+        """每次刷新都喂时钟读数；在等下一局时认到新的一局就自动开始（认法和依据见 rounds.py）。
+        认新的一局看的是没平移的帧（时差调整不算，用户 2026-12-22）。"""
+        from arkautoplay.clock import raw_frame
+        if r.frame is not None and getattr(r, "shift", 0):
+            r = replace(r, frame=raw_frame(r))
         _, event = self.track.feed(r)
         g = self.grant
         if event != "new" or g is None or g.waiting_since is None or self.worker is not None:
             return
         if not self.track.sure:
-            self._revoke("像是新的一局，可上一局停在 40 秒的整数倍附近，分不清是不是关了暂停菜单")
+            self._revoke("像是新的一局，可上一局停在 40 秒的整数倍附近，分不清是不是关了暂停菜单", error=True)
             return
         why = self._not_same(g)
         if why:
-            self._revoke(why)
+            self._revoke(why, error=why != "停了")
             return
         self.log("新的一局开始了，自动从第 1 组打")
         self._next_round(g)
@@ -586,29 +817,46 @@ class Panel:
         try:
             ax = AX.load(g.axis_path)
         except (AX.AxisError, OSError) as e:
-            self._revoke(f"轴读不了（{e}）")
+            self._revoke(f"轴读不了（{e}）", error=True)
             return
         if ax.sha256 != g.sha:
-            self._revoke("轴文件改过了，点“开始”用新的")
+            self._revoke("轴文件改过了，点 Auto 用新的", error=True)
             return
         self.v_from.set("1")
         why = self._launch("live", replace(g.settings, start_group=0, again=True), ax, g.axis_path, keys=g.keys)
         if why:
-            self._revoke("没能自动接上：" + why)
+            self._revoke("没能自动接上：" + why, error=True)
         elif self.grant is not None:
             self.grant.waiting_since = None
+            self._set_auto("on")                              # 新的一局开始：红底、Warning 都变回青色 Auto
             self._show_auto()
 
     def _after_round(self, rep):
         """实战这一局结束了：只有“打完了、这一局没了、超帧、晚了”（executor.GO_ON）才接着等下一局，别的都要人看一眼再开始。"""
         from arkautoplay.executor import GO_ON
-        if self.grant is None:
+        if self.mode != "live":
             return
-        if self.stop_event.is_set():
+        end = rep.get("end")
+        user = self.stop_event.is_set() or end == "user"
+        restarting = end == "battle_over" and ((rep.get("info") or {}).get("checkpoints") or {}).get("restart_clicked")
+        if self.grant is None:                                # 没给许可（没读到键位之类）：这一局停了就是停了
+            quiet = user or end in ("done", "battle_over")
+            self._set_auto("off" if quiet else "error", None if quiet else self._why(rep, self.ex))
+            return
+        if user:
             self._revoke("停了")
-        elif rep.get("end") not in GO_ON or (rep.get("info") or {}).get("stuck_inputs"):
+            self._set_auto("off")
+        elif end not in GO_ON or (rep.get("info") or {}).get("stuck_inputs"):
+            why = "按键可能没松开" if end in GO_ON else self._why(rep, self.ex)
             self._revoke("这一局是出错停下的")
+            self._set_auto("error", why)
         else:
+            if end in ("late", "missed"):
+                self._set_auto("red", self._why(rep, self.ex))
+            elif restarting:
+                self._set_auto("warn", "掉耐久，重开中")
+            else:
+                self._set_auto("on")
             if self.grant.settings.checkpoints:
                 detail = (rep.get("info") or {}).get("checkpoints") or {}
                 if detail.get("restart_clicked"):
@@ -616,8 +864,7 @@ class Panel:
                 self.log(f"本次已开始 {self.grant.attempts} 局，因掉耐久点过 {self.grant.retries} 次重开")
             self.grant.waiting_since = time.monotonic()
             self._show_auto()
-            self.v_next.set("在等下一局")
-            self.log(f"在等下一局：开局就自动从第 1 组打。不想打了按 {self.stop_key.upper()} 或点“停止”")
+            self.log(f"在等下一局：开局就自动从第 1 组打。不想打了按 {self.stop_key.upper()}，或把鼠标甩到左上角")
 
     # —— 轴 ——
     def pick_axis(self):
@@ -688,6 +935,8 @@ class Panel:
             stage = load_stage(ax.level_id)
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
+            self.axis, self.axis_errs = None, [f"轴读不了：{e}"]
+            self._new_watch()
             return None
         errs, _ = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
         # 提示（warns）不进视窗（用户 2026-12-16：一条轴能刷出二三十条，队友看不过来）；开跑时写进日志文件，命令行 check 能看全。
@@ -708,10 +957,65 @@ class Panel:
                     return None
                 shift = ax.offset + self._num(self.v_offset, 0)
                 self.log("检查点：" + "，".join(f"第 {i} 组 {time_text(groups[i-1][0] + shift, ax.tmode)}" for i in points))
-            f, steps = ax.groups()[0]
-            self.v_next.set(f"下一步：第 {f} 帧 " + "；".join(s.text(names) for s in steps))
-        self.axis = ax if not errs else None
+        self.axis, self.axis_errs = (ax if not errs else None), ["问题：" + e for e in errs]
+        self._new_watch()
         return self.axis
+
+    def reload_axis(self):
+        """列表表头“更新轴表”：重新读同一份文件。"""
+        if self.worker is not None and self.mode != "watch":
+            self.log("正在跑，打完再更新轴表")
+            return
+        if self.v_axis.get().strip():
+            self._revoke("更新了轴表")
+            self.check_axis()
+
+    def _new_watch(self):
+        """照现在的轴、偏移、提示音重开报轴（默认就是报轴，用户 2026-12-22）；轴没载入或有问题就不报。
+        实战、演练时列步骤用的 lister（暂停、拿取照实战的写法）一起换。"""
+        from arkautoplay.caller import Beeper, Caller
+        from arkautoplay.names import Names
+        if self.watch is not None:
+            self._close_watch()
+        if self.axis is None:
+            self.watch = self.lister = None
+            return
+        s = self._settings()
+        s.start_group = 0
+        if self.beeper is None:
+            try:
+                self.beeper = Beeper()
+            except Exception:  # noqa: BLE001
+                self.beeper = None
+        try:
+            self.watch_log = (work_dir("logs") / f"run-{time.strftime('%Y%m%d-%H%M%S')}-watch.txt").open("w", encoding="utf-8")
+        except OSError:
+            self.watch_log = None
+
+        def wlog(msg):
+            self.log(msg)
+            if self.watch_log is not None:
+                try:
+                    self.watch_log.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+                    self.watch_log.flush()
+                except (OSError, ValueError):
+                    pass
+        names = Names.default()
+        self.watch = Caller(self.axis, None, s, names, log=wlog, beep=self.beeper if s.beep else None)
+        self.lister = Caller(self.axis, None, s, names, log=lambda _m: None, live=True)
+        n = max(self.watch.rows, self.lister.rows)
+        samples = [(x["act"], x["who"], " ".join(y for y in (x["where"], x["note"]) if y))
+                   for c in (self.watch, self.lister) for _, items in c.groups for x in items if isinstance(x, dict)]
+        self.win.set_rows(n, samples)
+
+    def _close_watch(self):
+        if self.watch_log is not None:
+            try:
+                self.watch_log.close()
+            except OSError:
+                pass
+            self.watch_log = None
+        self.watch = None
 
     # —— 运行 ——
     def _settings(self):
@@ -734,49 +1038,47 @@ class Panel:
         if self.worker is not None:
             self.log("已经在跑了")
             return
-        self._revoke("重新点了“开始”")
+        self._revoke("重新点了开始")
+        mode = self.v_mode.get()
         checked = self.check_axis()                           # 这一下读到、检查过的轴就是要跑的那份：下面不再重读文件
         if checked is None:
-            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看日志")
+            messagebox.showwarning("ArkAutoplay", "轴没载入或有问题，看小窗的列表")
+            return
+        if mode == "watch":                                   # 报轴不用点开始：载入了轴就一直在报（用户 2026-12-22）
             return
         if not self.apply_stop_key():
             messagebox.showwarning("ArkAutoplay", "急停键不能用，看日志")
             return
-        mode = self.v_mode.get()
         if mode != "dry":
             self.connect()                               # 每次都核对：游戏重开、时钟坏了会重新连（审计 F10）
             if self.hwnd is None or self.clock is None:
                 messagebox.showwarning("ArkAutoplay", "没找到游戏窗口")
                 return
         if mode == "live" and (self.hotkey is None or not self.hotkey.thread.is_alive()):
-            messagebox.showwarning("ArkAutoplay", "急停看门没在运行（看面板上的红字），不能用实战：实战开始后面板点不动，"
-                                   "没有急停就停不下来。重开面板再试")
+            messagebox.showwarning("ArkAutoplay", "急停看门没在运行（选单“安全”里有红字），不能用实战：实战开始后小窗点不动，"
+                                   "没有急停就停不下来。重开程序再试")
             return
         s = self._settings()
-        if mode == "watch" and s.start_group:
-            self.log("报轴每一局都从头报，不看“从第几组”")
-            s.start_group = 0
         path = self.v_axis.get().strip()
         if mode == "live":
             s.checkpoints = parse_groups(self.v_points.get(), len(checked.groups()))
             notice = ""
             if s.checkpoints:
-                notice = (f"【涤墨自动重开试用】第 {s.checkpoints[-1]} 组前，耐久从 3 掉到 1 或 2 会自动点重新开始。"
-                          "到检查点只提醒，照轴继续。开了最后防线、摸轴想保留漏怪局请取消并清空检查点。请留人看护。\n\n")
+                notice += f"· 掉耐久重开：第 {s.checkpoints[-1]} 组前耐久掉到 1～2 会自动重开，请留人看护\n"
             from arkautoplay.executor import speed_problem
             problem = speed_problem(s)
             if problem:
                 messagebox.showwarning("ArkAutoplay", problem)
                 return
             if s.smart_speed:
-                notice += (f"【智能倍速】离下一次暂停多于 {s.speed_up_frames} 帧按游戏的倍速键切 2X，剩 {s.speed_back_frames} 帧切回 1X。"
-                           "打的时候别自己切倍速；停下以后游戏可能还在 2X，接手前看一眼右上角。\n\n")
-            if not messagebox.askyesno("ArkAutoplay 实战", "要开始对游戏发键鼠了。\n\n" + notice +
-                                       f"· 开始后面板鼠标穿透（点不动），停止只能按 {self.stop_key.upper()}，或把鼠标甩到主屏幕左上角；\n"
-                                       "· 游戏会被切到前台，别再点别的窗口（游戏不在前台就会自动停）；\n"
-                                       "· 可以在编队界面或战斗开始前点开始，它会等战斗开始；\n"
-                                       f"· 这一局打完、失败、重开或者超帧停下以后，它会等下一局，认出开局就从第 1 组打。程序认不出你进的是哪一关，"
-                                       f"去打别的关之前一定要停：按 {self.stop_key.upper()}（游戏或面板在前台时）或点“停止”。\n\n继续？"):
+                notice += "· 智能倍速：停下后游戏可能还在 2X\n"
+            key = self.stop_key.upper()
+            # 用户 2026-12-22 定的精简版；“可以在编队界面点开始”写在使用手册里
+            if not messagebox.askyesno("ArkAutoplay 实战", "开始对游戏发键鼠。\n\n"
+                                       "· 先把小窗放到不挡画面的地方，开始后就不能移动、调整\n"
+                                       f"· 停止：按 {key}，或把鼠标甩到左上角\n"
+                                       "· 别点别的窗口，游戏不在前台会自动停\n"
+                                       "· 打完会自动接下一局，换关前先停\n" + notice + "\n继续？"):
                 return
         self.stop_event.clear()                               # 急停信号只在这里清：人刚刚点了“开始”
         self.starting = mode == "live"
@@ -784,8 +1086,11 @@ class Panel:
             why = self._launch(mode, replace(s), checked, path)
             if why:
                 self.log("没开始：" + why)
+                if mode == "live":
+                    self._set_auto("error", why)
                 return
             if mode == "live":
+                self._set_auto("on")
                 self._give_grant(path, checked, s)
         finally:
             self.starting = False
@@ -868,43 +1173,23 @@ class Panel:
         runlog({"dry": "离线演练开始（模拟时钟）", "watch": "报轴开始：不发任何输入，重开会自己接上，点“停止”结束",
                 "live": "实战开始" + ("（重开自动接上）" if s.again else "")}[mode])
         self.mode, self.status = mode, {}
-        if mode == "watch":
-            self._open_callwin()
         if mode == "live":
             from arkautoplay import winapi
+            self.menu.show(False)                             # 实战中选单收起、小窗鼠标穿透（用户 2026-12-22）
             ph = self._panel_hwnd()
-            if ph and not winapi.set_click_through(ph, True):
-                self.log("注意：面板没能变成鼠标穿透，别让它挡在战场或卡栏上面")
+            if ph and not winapi.set_click_through(ph, True, alpha=self.W.ALPHA, alpha_off=self.W.ALPHA):
+                self.log("注意：小窗没能变成鼠标穿透，别让它挡在战场或卡栏上面")
             if not s.again:
                 winapi.bring_to_front(self.hwnd)
-        self.b_start.state(["disabled"])
         self.worker = threading.Thread(target=self._work, name="executor", daemon=True)
         self.aborted = False
         self.worker.start()
         return ""
 
-    def _open_callwin(self):
-        from arkautoplay import winapi
-        from arkautoplay.callwin import CallWindow
-        try:
-            rect = winapi.client_rect(self.hwnd)
-        except OSError:
-            rect = (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight())
-        try:
-            self.callwin = CallWindow(self.root, [x for _, texts in self.ex.groups for x in texts], rect, self.call_pos, rows=self.ex.rows)
-        except Exception as e:  # noqa: BLE001                 # 小窗开不了也照样报（面板上和日志里都有）
-            self.log(f"报轴小窗开不了（{type(e).__name__}: {e}），看面板上的“下一步”")
-            return
-        self.log("报轴小窗开了：第一局开始以前可以用鼠标拖到顺眼的地方（会记住），之后鼠标能穿过去")
-
-    def _close_callwin(self):
-        if self.callwin is not None:
-            self.call_pos = self.callwin.pos()
-            self.callwin.close()
-            self.callwin = None
-
     def _on_status(self, d):
         self.status = d
+        if d.get("warn") and self.mode == "live":             # 执行器自己先暂停了游戏（时钟倒退、跳了）：Auto 变琥珀色
+            self._set_auto("warn", d["warn"])
 
     def _work(self):
         try:
@@ -916,7 +1201,6 @@ class Panel:
     def _finished(self, rep, closing=False):
         """后台线程跑完（或关面板时）收尾。closing=True：面板要关了，线程可能还没真正退出，急停信号保持着不清。"""
         from arkautoplay.executor import save_report
-        self._close_callwin()
         try:
             self.cleanup()
         except Exception:  # noqa: BLE001
@@ -925,7 +1209,7 @@ class Panel:
         if ph:
             try:
                 from arkautoplay import winapi
-                winapi.set_click_through(ph, False)
+                winapi.set_click_through(ph, False, alpha=self.W.ALPHA, alpha_off=self.W.ALPHA)
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -942,9 +1226,8 @@ class Panel:
         restarting = rep.get("end") == "battle_over" and (rep.get("info") or {}).get("checkpoints", {}).get("restart_clicked")
         self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing and not restarting
         if self.aborted:
-            self.log("要把这次的日志发回来：点上面的“打包日志”，把生成的 zip 发过来就行")
+            self.log("要把这次的日志发回来：点选单“除错”里的“打包日志”，把生成的 zip 发过来就行")
         self.worker = None
-        self.b_start.state(["!disabled"])
         if not closing:
             self._after_round(rep)
 
@@ -952,6 +1235,8 @@ class Panel:
         self.stop_event.set()
         self.log("停止")
         self._revoke("停了")
+        if self.worker is None:
+            self._set_auto("off")
 
     # —— 工具按钮 ——
     def pack_logs(self):
@@ -1077,6 +1362,14 @@ class Panel:
                 pass
             if self.worker is not None:                           # 5 秒还没停：急停信号一直留着，线程再发输入也会被拦住
                 self._finished({"result": "面板关闭时还没停下", "groups": getattr(self.ex, "report", [])}, closing=True)
+        self.call_pos = self.win.pos()
+        if self._looker is not None:
+            self._looker.set()
+        if self.watch is not None:
+            self.watch._save("停止报轴")
+            self._close_watch()
+        if self.beeper is not None:
+            self.beeper.stop()
         if self.clock is not None:
             self.clock.stop()
         if self.hotkey is not None:

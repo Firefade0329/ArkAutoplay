@@ -43,7 +43,7 @@ from arkautoplay import camera as CAM
 from arkautoplay import sidecal
 from arkautoplay import vision as V
 from arkautoplay.bar import BarTracker
-from arkautoplay.clock import Reading
+from arkautoplay.clock import Reading, raw_frame
 from arkautoplay.hud import Hud
 from arkautoplay.inputs import Abort
 from arkautoplay.logtext import Detail
@@ -392,8 +392,8 @@ class Executor:
         if self._armed and r.frame is not None:
             if self._last is not None and r.t > self._last[1]:
                 lf, lt = self._last
-                if (r.frame < lf - 1 and lf - r.frame <= CLOCK_BACK_PAUSE_FRAMES and r.frame > CLOCK_BACK_PAUSE_FRAMES
-                        and r.in_battle):   # 退到头一秒里的是重开了，照旧停
+                if (r.frame < lf - 1 and lf - r.frame <= CLOCK_BACK_PAUSE_FRAMES and raw_frame(r) > CLOCK_BACK_PAUSE_FRAMES
+                        and r.in_battle):   # 退到头一秒里的是重开了，照旧停（头一秒按没平移的帧算：时差调整不算，用户 2026-12-22）
                     # 费用尺改正了读数（真机 2026-12-20：3880 → 3876）：不停程序，在等下一组时暂停游戏（_wait_until）
                     self.log(f"注意：时钟帧倒退了 {lf - r.frame} 帧（{lf} → {r.frame}），当成时钟修正读数，按新的读数接着算")
                     self._clock_back = (lf, r.frame)
@@ -420,7 +420,7 @@ class Executor:
         其中一次界面缩放填错了，一直没被纠正（第二次全量审计 C01）。"""
         if r.source.startswith("orange"):
             self._seal_seen = True
-            self._seal_first = r.frame
+            self._seal_first = raw_frame(r)                   # 认开局用：扣掉时差调整的平移
             self._src0 = r.source
             self.info["clock_source"] = r.source
             get = getattr(self.clock, "ui_scaler", None)
@@ -471,7 +471,7 @@ class Executor:
                 raise Abort("续跑时没有锁定原局暂停画面，请手动核对")
             if self.s.again and "restart" in self.info and not (
                     r.in_battle and r.source == "orange_seal" and r.frame is not None
-                    and 0 <= r.frame <= OPENING_FRAMES and time.perf_counter() - r.t <= self.s.fresh_s):
+                    and 0 <= raw_frame(r) <= OPENING_FRAMES and time.perf_counter() - r.t <= self.s.fresh_s):
                 raise Abort("重开后已失去刚确认的开局读数，不继续等下一局")
             if r.in_battle and r.frame is not None:
                 # 刚关掉暂停菜单就点开始：时钟先闪一下第 0 帧（真机最长 0.18 秒），再从少几帧的地方爬回来（455 → 462，约 0.3 秒）。
@@ -571,7 +571,7 @@ class Executor:
         while not self._seal_seen:
             self._check_stop()
             r = self._read()
-            if r.frame is not None and r.frame > OPENING_FRAMES or time.perf_counter() - t0 > 5:
+            if r.frame is not None and raw_frame(r) > OPENING_FRAMES or time.perf_counter() - t0 > 5:
                 raise Abort("自动接上以后没看到印章条从头涨起来，拿不准是不是新的一局：不打。是的话手动点“开始”")
             time.sleep(0.004)
         if self._seal_first is None or self._seal_first > OPENING_FRAMES:
@@ -980,6 +980,7 @@ class Executor:
         what = "倒退了" if back else "跳了"
         prev = self.state
         self.state = "核对时钟"
+        self._status(frame=f, warn=f"时钟{what}，暂停核对")    # 小窗 Auto 变琥珀色 Warning，游戏恢复运行再变回来（用户 2026-12-22）
         at = self._pause_now()
         self._seg = None                                      # 这段里时钟改过读数，不拿来估倍速
         self.info.setdefault("clock_back_pauses" if back else "clock_jump_pauses", []).append(
