@@ -933,12 +933,13 @@ class Executor:
         self.log(Detail(f"  {what}放下" + ("（没截图，没核对）" if sv is None else "") + f"，停在第 {r.frame} 帧"))
         return r.frame
 
-    def _wait_player(self, at):
+    def _wait_player(self, at, note=""):
         """轴里的“暂停”：游戏停在第 at 帧，程序不按继续，等玩家自己在游戏里继续（看到帧往前走）。
         和玩家中途自己按暂停一样：等多久都行，急停照样管用；不发任何输入。读不到时钟不算数（窗口最小化、被挡住），
-        只有时钟说不在战斗了连着 5 秒才停（这一局没了）；帧倒退（重开、退出）照旧由 _read 停下。返回明细里记的那一笔。"""
+        只有时钟说不在战斗了连着 5 秒才停（这一局没了）；帧倒退（重开、退出）照旧由 _read 停下。返回明细里记的那一笔。
+        note：轴里这个暂停写的备注，送给小窗的状态行（用户 2026-12-22）。"""
         self.state = "暂停中"
-        self._status(frame=at, player_pause=True)
+        self._status(frame=at, player_pause=True, pause_note=note)
         self.log(f"  已暂停在第 {at} 帧：在游戏里按{self._pk()}继续，程序接着往下打")
         t0 = time.perf_counter()
         idle_since, faked = None, False
@@ -949,7 +950,7 @@ class Executor:
             moved = (r.frame is not None and r.frame > at and r.paused is False and r.in_battle
                      and time.perf_counter() - r.t <= self.s.fresh_s and r.source != "orange_frozen"
                      and not ((self._src0 or "").startswith("orange") and r.source == "costbar_fallback"))
-            self._status(frame=r.frame, source=r.source, player_pause=not moved)
+            self._status(frame=r.frame, source=r.source, player_pause=not moved, pause_note=note if not moved else "")
             if moved:
                 break
             if r.source == "fake" and not faked and time.perf_counter() - t0 > DRY_PLAYER_S:   # 离线演练没有玩家：装作玩家停一会儿再继续
@@ -2003,7 +2004,8 @@ class Executor:
                         result = self._stop_point(gi + 2, cur, f"第 {gi + 1} 组有暂停，这一组已做完")
                         break
                     if gi + 1 < end:                          # 最后一组就不等了：游戏留在暂停，轴到这里结束
-                        rec["player_pause"] = self._wait_player(cur)
+                        note = "；".join(s.note.strip() for s in steps if s.op == "pause" and (s.note or "").strip())
+                        rec["player_pause"] = self._wait_player(cur, note)
                     paused = False
                     continue
                 near = max(self.lead + self.s.lead_margin, self.s.near_frames)

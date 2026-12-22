@@ -137,7 +137,7 @@ class Panel:
 
         W.dark_style(root)
         self.win = W.MiniWindow(root, {"auto": self.auto, "menu": self.toggle_menu, "pick": self.pick_axis,
-                                       "reload": self.reload_axis, "toggle_list": self.toggle_list,
+                                       "reload": self.reload_axis, "toggle_list": self.toggle_list, "close": self.close,
                                        "auto_tip": self.v_auto.get})
         self.win.on_moved = self._moved_window
         self.menu = W.Menu(root, f"ArkAutoplay {build_label()}")
@@ -568,6 +568,9 @@ class Panel:
         """这一刻小窗该显示什么（window.MiniWindow.show）。报轴时喂 self.watch（认重开、到点响），实战、演练时只照帧列步骤。"""
         W = self.W
         msg = self.msg
+        note = self.status.get("pause_note") if self.worker is not None and self.status.get("player_pause") else ""
+        if msg is None and note:                              # 停在轴里写了备注的暂停：状态行写备注，第二行写可以主动继续（用户 2026-12-22）
+            msg = ("pause", note)
         if msg is None and self.auto_state == "on":           # Auto 开着：状态行一直写怎么停（用户 2026-12-22）
             msg = ("info", f"停止代理：按 {self.stop_key.upper()}，或把鼠标甩到左上角")
         v = {"auto": self.auto_state, "msg": msg, "collapsed": self.collapsed, "path": self.v_axis.get().strip(),

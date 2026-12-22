@@ -36,7 +36,7 @@ DOT_COLORS = {"orange_seal": CYAN, "orange_frozen": AMBER, "costbar_fallback": A
 # red 会等下一局，error 不打了
 AUTO_LOOK = {"off": ("Auto", GREY, BG, "#4a5563"), "on": ("Auto", BG, CYAN, CYAN), "warn": ("Auto", BG, AMBER, AMBER),
              "red": ("Auto", "#ffffff", RED, RED), "error": ("Auto", "#ffffff", RED, RED)}
-MSG_COLORS = {"warn": AMBER, "red": RED_TEXT, "error": RED_TEXT, "info": GREY}
+MSG_COLORS = {"warn": AMBER, "red": RED_TEXT, "error": RED_TEXT, "info": GREY, "pause": PAUSE_ACT}
 MSG_MAX = 16                    # 状态行原因最多几个字，多了截掉加“…”（Warning 固定的开头不算）
 WARN_HEAD = "（可以主动继续游戏，将继续代理）"     # 用户 2026-12-22
 
@@ -50,7 +50,13 @@ def icon_font(root):
     return next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in have), None)
 
 
-GLYPHS = {"reload": ("\ue72c", "↻"), "folder": ("\ue838", "…"), "zero": ("\ue917", "0"), "undo": ("\ue7a7", "↶")}
+GLYPHS = {"reload": ("\ue72c", "↻"), "folder": ("\ue838", "…"), "zero": ("\ue917", "0"), "undo": ("\ue7a7", "↶"),
+          "down": ("\ue70d", "v"), "right": ("\ue76c", ">"), "close": ("\ue711", "×")}
+
+
+def glyph(icons, kind):
+    """图标字体里的字；没有图标字体时用后备字。"""
+    return GLYPHS[kind][0 if icons else 1]
 
 
 def cut(text, n=MSG_MAX):
@@ -62,6 +68,8 @@ def message_text(kind, text):
     """状态行的字：Warning 第二行固定一句“可以主动继续游戏”，原因截到 MSG_MAX 个字；info（Auto 开着时怎么停）不截。"""
     if kind == "info":
         return text
+    if kind == "pause":                                       # 轴里暂停写的备注：不截，长了折行；第二行同 Warning
+        return " ".join(str(text).split()) + "\n" + WARN_HEAD
     return cut(text) + ("\n" + WARN_HEAD if kind == "warn" else "")      # 固定放第二行（用户 2026-12-22）
 
 
@@ -123,6 +131,10 @@ def draw_badge(cv, kind, size):
     if kind == "info":
         return
     s, c = size, MSG_COLORS.get(kind, GREY)
+    if kind == "pause":                                       # 两条竖杠
+        cv.create_rectangle(s * 0.26, s * 0.2, s * 0.42, s * 0.8, fill=c, outline="")
+        cv.create_rectangle(s * 0.58, s * 0.2, s * 0.74, s * 0.8, fill=c, outline="")
+        return
     if kind == "warn":
         cv.create_polygon(s * 0.5, s * 0.08, s * 0.95, s * 0.9, s * 0.05, s * 0.9, fill="", outline=c, width=1.2)
     else:
@@ -159,6 +171,7 @@ class MiniWindow:
             pass
         root.configure(bg=BORDER)
         self.icons = icon_font(root)
+        self.text_w = px * 12                                 # 列表文字那一格多宽，set_rows 量
         self.f_time = tkfont.Font(root, family=FAMILY, size=-round(px * 1.5), weight="bold")
         self.f_unit = tkfont.Font(root, family=FAMILY, size=-round(px * 0.85))
         self.f_row = tkfont.Font(root, family=FAMILY, size=-round(px * 0.9))
@@ -192,6 +205,11 @@ class MiniWindow:
         self.sec.pack(side="left")
         self.unit.pack(side="left", padx=4, pady=(round(px * 0.5), 0))
         self.frm.pack(side="left")
+        f_x = tkfont.Font(root, family=self.icons, size=-round(px * 0.62)) if self.icons else self.f_small
+        self.b_close = link(tk.Label(tr, text=glyph(self.icons, "close"), bg=BG, fg=DIM, font=f_x, padx=2),
+                          lambda: cb["close"](), hover=RED_TEXT)
+        self.b_close.pack(side="right", padx=(8, 0))
+        Tip(self.b_close, "关闭程序")
         self.more = link(tk.Label(tr, text="⋯", bg=BG, fg=GREY, font=self.f_row, padx=2), lambda: cb["menu"]())
         self.more.pack(side="right")
         self.auto = tk.Label(tr, text="Auto", font=self.f_btn, padx=9, pady=0, cursor="hand2", highlightthickness=1, bd=0)
@@ -207,7 +225,9 @@ class MiniWindow:
         # 列表表头
         self.head = hd = tk.Frame(box, bg=HEAD_BG)
         hd.pack(fill="x")
-        self.chev = link(tk.Label(hd, text="▾", bg=HEAD_BG, fg=GREY, font=self.f_small, padx=10), lambda: cb["toggle_list"]())
+        self.f_chev = tkfont.Font(root, family=self.icons, size=-round(px * 0.68)) if self.icons else self.f_small
+        self.chev = link(tk.Label(hd, text=glyph(self.icons, "down"), bg=HEAD_BG, fg=GREY, font=self.f_chev, padx=10),
+                         lambda: cb["toggle_list"]())
         self.chev.pack(side="left")
         self.name = tk.Label(hd, text="未载入轴表", bg=HEAD_BG, fg=WHITE, font=self.f_small, anchor="w")
         self.name.pack(side="left", fill="x", expand=True, pady=4)
@@ -221,6 +241,8 @@ class MiniWindow:
         # 列表
         self.body = tk.Frame(box, bg=BG)
         self.body.pack(fill="both", expand=True, pady=(4, 8))
+        self.head = hd
+        self.keep = tk.Frame(box, bg=BG, height=1)           # 收起时撑住宽度，免得小窗一下变窄
         self.load_btn = tk.Label(self.body, text="载入轴表", bg=HEAD_BG, fg=CYAN, font=self.f_row, padx=14, pady=4, cursor="hand2",
                                  highlightthickness=1, highlightbackground=BORDER)
         self.load_btn.bind("<Button-1>", lambda _e: cb["pick"]())
@@ -239,8 +261,7 @@ class MiniWindow:
 
     # —— 小零件 ——
     def _icon_button(self, parent, kind, tip, cmd):
-        glyph = GLYPHS[kind][0 if self.icons else 1]
-        b = link(tk.Label(parent, text=glyph, bg=parent.cget("bg"), fg=GREY, font=self.f_icon, padx=3), cmd)
+        b = link(tk.Label(parent, text=glyph(self.icons, kind), bg=parent.cget("bg"), fg=GREY, font=self.f_icon, padx=3), cmd)
         Tip(b, tip)
         return b
 
@@ -270,8 +291,10 @@ class MiniWindow:
         for cells in self.row_widgets:
             cells[0].destroy()
         self.row_widgets, self.n_rows = [], n
-        width = max([self.f_act.measure("开技能") + self.f_row.measure(" 可露希尔 ") + self.f_small.measure("E3 右")]
-                    + [self.f_act.measure(a) + self.f_row.measure(f" {b} ") + self.f_small.measure(c) for a, b, c in samples])
+        cap = self.f_act.measure("开技能") + self.f_row.measure(" 凯尔希·思衡托 ") + self.f_small.measure("E3 右 右数第10张")
+        width = min(cap, max([self.f_act.measure("开技能") + self.f_row.measure(" 可露希尔 ") + self.f_small.measure("E3 右")]
+                             + [self.f_act.measure(a) + self.f_row.measure(f" {b} ") + self.f_small.measure(c) for a, b, c in samples]))
+        self.text_w = width                                   # 备注长了在这一格里折行，不把小窗撑宽（用户 2026-12-22）
         self.rows_box.columnconfigure(0, minsize=self.f_row.measure("888:88") + 18)
         self.rows_box.columnconfigure(1, minsize=self.f_row.measure("+88:88") + 12)
         self.rows_box.columnconfigure(2, minsize=width + 14)
@@ -309,7 +332,7 @@ class MiniWindow:
             self.auto.configure(text=text, fg=fg, bg=bg, highlightbackground=border, highlightcolor=border)
         self.name.configure(text=v.get("name") or "未载入轴表")
         self.count.configure(text=v.get("count", ""))
-        self.chev.configure(text="▸" if v.get("collapsed") else "▾")
+        self.chev.configure(text=glyph(self.icons, "right" if v.get("collapsed") else "down"))
         for b in (self.b_reload,):
             b.configure(fg=GREY if v.get("path") else PAST)
         self._body(v)
@@ -334,13 +357,19 @@ class MiniWindow:
         if kind != self.body_kind:
             for w in (self.load_btn, self.problems, self.rows_box):
                 w.pack_forget()
+            if kind == "hidden":                              # 列表收起：整块拿掉，小窗跟着变短（框里没东西时 Tk 不会自己缩）
+                self.keep.configure(width=self.root.winfo_width())
+                self.body.pack_forget()
+                self.keep.pack(fill="x", after=self.head)
+            elif self.body_kind == "hidden" or not self.body.winfo_manager():
+                self.keep.pack_forget()
+                self.body.pack(fill="both", expand=True, pady=(4, 8), after=self.head)
             if kind == "empty":
                 self.load_btn.pack(pady=10)
             elif kind == "errors":
                 self.problems.pack(fill="x", padx=10, pady=4)
             elif kind == "rows":
                 self.rows_box.pack(fill="x")
-            self.body.configure(pady=0)
             self.body_kind = kind
         if kind == "errors":
             self.problems.configure(text="\n".join(v.get("errors") or ["轴读不了"]), wraplength=max(260, self.root.winfo_width() - 24))
@@ -369,9 +398,13 @@ class MiniWindow:
         left.configure(text=r.get("left", ""), fg=tcol)
         a = r.get("act") or r.get("text", "")
         acol = PAST if past else (DIM if r.get("auto") else ACT_COLORS.get(r.get("op", ""), WHITE))
-        act.configure(text=a, fg=acol, font=self.f_small if r.get("auto") else self.f_act)
-        who.configure(text=r.get("who", ""), fg=PAST if past else WHITE)
-        where.configure(text=" ".join(x for x in (r.get("where", ""), r.get("note", "")) if x), fg=PAST if past else DIM)
+        afont = self.f_small if r.get("auto") else self.f_act
+        who_t = r.get("who", "")
+        act.configure(text=a, fg=acol, font=afont, wraplength=self.text_w, justify="left")
+        who.configure(text=who_t, fg=PAST if past else WHITE)
+        rest = self.text_w - afont.measure(a) - (self.f_row.measure(who_t) if who_t else 0) - 12
+        where.configure(text=" ".join(x for x in (r.get("where", ""), r.get("note", "")) if x), fg=PAST if past else DIM,
+                        wraplength=max(self.f_small.measure("八个字的一段备注"), rest), justify="left")
 
 
 class Menu:
@@ -390,15 +423,23 @@ class Menu:
         self.f_small = tkfont.Font(w, family=FAMILY, size=-round(px * 0.72))
         self.box = tk.Frame(w, bg=BG)
         self.box.pack(fill="both", expand=True, padx=1, pady=1)
-        tk.Label(self.box, text=title, bg=HEAD_BG, fg=GREY, font=self.f_small, anchor="w", padx=10, pady=4,
-                 wraplength=round(px * 26), justify="left").pack(fill="x")
+        self.icons = icon_font(w)
+        top = tk.Frame(self.box, bg=HEAD_BG)
+        top.pack(fill="x")
+        tk.Label(top, text=title, bg=HEAD_BG, fg=GREY, font=self.f_small, anchor="w", padx=10, pady=4,
+                 wraplength=round(px * 24), justify="left").pack(side="left", fill="x", expand=True)
+        f_x = tkfont.Font(w, family=self.icons, size=-round(px * 0.55)) if self.icons else self.f_small
+        x = link(tk.Label(top, text=glyph(self.icons, "close"), bg=HEAD_BG, fg=DIM, font=f_x, padx=8), lambda: self.show(False))
+        x.pack(side="right")
+        Tip(x, "收起选单")
+        self.f_chev = tkfont.Font(w, family=self.icons, size=-round(px * 0.6)) if self.icons else self.f
         self.sections = {}
         self.shown = False
 
     def section(self, name, opened=False):
         head = tk.Frame(self.box, bg=BG, cursor="hand2")
         head.pack(fill="x", pady=(4, 0))
-        arrow = tk.Label(head, text="▾" if opened else "▸", bg=BG, fg=GREY, font=self.f, padx=8)
+        arrow = tk.Label(head, text=glyph(self.icons, "down" if opened else "right"), bg=BG, fg=GREY, font=self.f_chev, padx=8)
         arrow.pack(side="left")
         title = tk.Label(head, text=name, bg=BG, fg=WHITE, font=self.f_head)
         title.pack(side="left")
@@ -416,7 +457,7 @@ class Menu:
     def toggle(self, name):
         sec = self.sections[name]
         sec["open"] = not sec["open"]
-        sec["arrow"].configure(text="▾" if sec["open"] else "▸")
+        sec["arrow"].configure(text=glyph(self.icons, "down" if sec["open"] else "right"))
         if sec["open"]:
             sec["body"].pack(fill="x", padx=(26, 10), pady=(2, 4), after=sec["head"])
             sec["summary"].pack_forget()

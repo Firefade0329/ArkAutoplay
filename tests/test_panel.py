@@ -775,6 +775,15 @@ class NextRound(unittest.TestCase):
         self.p._poll()
         self.assertEqual(self.p.win.msg_kind, "info")                         # Auto 开着：一直写怎么停（用户 2026-12-22）
         self.assertEqual(self.p.win.msg_text.cget("text"), "停止代理：按 P，或把鼠标甩到左上角")
+        self.p.worker = object()                                                 # 停在轴里写了备注的暂停：状态行写备注（用户 2026-12-22）
+        self.p.status = {"player_pause": True, "pause_note": "等狗进圈再放"}
+        self.p._poll()
+        self.assertEqual(self.p.win.msg_kind, "pause")
+        self.assertEqual(self.p.win.msg_text.cget("text"), "等狗进圈再放\n（可以主动继续游戏，将继续代理）")
+        self.p.status = {"player_pause": True, "pause_note": ""}
+        self.p._poll()
+        self.assertEqual(self.p.win.msg_kind, "info")
+        self.p.worker = None
         self.p._set_auto("off")
         self.p._poll()
         self.assertIsNone(self.p.win.msg_kind)
@@ -814,9 +823,13 @@ class NextRound(unittest.TestCase):
         self.reading = lambda: self.Reading(200, True, True, "orange_seal", time.perf_counter(), flaky=True)
         self.p._poll()
         self.assertEqual(w.dot.itemcget(w._dot, "fill"), W.RED)
+        self.p.root.update()
+        tall = self.p.root.winfo_reqheight()
         self.p.toggle_list()
         self.p._poll()
+        self.p.root.update()
         self.assertEqual(w.body_kind, "hidden")
+        self.assertLess(self.p.root.winfo_reqheight(), tall - 40)                 # 列表收起，小窗跟着变短（用户 2026-12-22）
         self.assertFalse(self.started)
         self.p.v_axis.set(str(self.dir / "没有.txt"))
         self.p.check_axis()
