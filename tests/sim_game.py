@@ -196,6 +196,237 @@ class SimInput(I.NullInput):
         self.g.vt.sleep(ms / 1000)
 
 
+MAX_CATCH_UP_S = 1 / 3              # 游戏卡住多久都好，卡完一口气最多补这么多游戏时间（客户端的 maximumAllowedTimestep）
+MENU_RATE = 0.2                     # 单位菜单开着、拿着卡：游戏按 0.2 倍走（真机 2026-12-18）
+LIVE = dict(pics=True)              # 加在哪台电脑上都行：时钟像新的 SealClock 那样给画面时刻（img_t）和倍速键（speed）
+
+
+class LiveGame(Game):
+    """加上三样：游戏会卡（stalls）、时钟知道画面是什么时候画的、看得到右上角倍速键；还有单位菜单、选朝向这些状态。
+
+    卡住（stalls = 每隔几秒卡一次（平均）、卡多久（范围，秒））：这段时间里不画新画面、不看输入；卡完先把欠的游戏时间一口气补上
+    （最多 MAX_CATCH_UP_S），再看这段时间里收到的输入（客户端机器码：FixedUpdate 在 Update 前面）。所以卡住时按下又松开的键就漏了，
+    继续跑着的时候卡一下会多走几帧，这几帧收不回来。
+    not_ready = {第几次按技能: 差几帧才好}：那一次技力不够，菜单不关，走够帧数再按才放得出来。
+    stamp：画面上屏的时刻比游戏画它晚几毫秒（不写就是 show 里小的那个）；show 比它大的部分是截图晚到。
+    still_pause：停着时不画新画面；button_covered：菜单开着时暂停键被盖住，费用尺一直说停着。"""
+
+    def __init__(self, vt, m, rng):
+        super().__init__(vt, m, rng)
+        r2 = random.Random(rng.random())
+        self.stalls, t = [], self.t0 + 3.0
+        gap, span = m.get("stalls") or (None, None)
+        while gap and t < self.t0 + 400:
+            t += r2.uniform(0.3, 1.7) * gap
+            self.stalls.append((t, t + r2.uniform(*span)))
+            t = self.stalls[-1][1]
+        self.hist = [(vt.now, 0.0, False, 1.0)]
+        self.views = [(vt.now, "plain")]
+        self.speeds = [(vt.now, m["speed"])]
+        self.not_ready = dict(m.get("not_ready") or {})
+        self.skills = self.fired = 0
+        self.fired_at = []
+        self.ready_at = None
+        self.lost_what = []
+        try:
+            from arkautoplay.clock import Pictures
+        except ImportError:                                   # 拿旧代码来比
+            return
+        game = self
+
+        class Live(Pictures):                                 # 真机上时钟在另一条线程里跑，按着键时照样进新画面
+            def last(self):
+                game.latest()
+                return super().last()
+        self.pictures = Live()
+
+    def _stall(self, t):
+        return next(((a, b) for a, b in self.stalls if a < t < b), None)
+
+    def _render(self, t):
+        te = super()._render(t)
+        st = self._stall(te) or self._stall(t)
+        return max(te, st[1]) if st else te
+
+    def _drawn(self, t):
+        """t 以前最近画的那一帧是什么时候。"""
+        T = 1 / self.m["hz"]
+        te = self.t0 + self.phase + math.floor((t - self.t0 - self.phase) / T) * T
+        st = self._stall(te)
+        return st[0] if st else te
+
+    def _game_s(self, a, b):
+        """a 到 b 游戏走了多少秒：卡住的时候不走，卡完补上，最多补 MAX_CATCH_UP_S。"""
+        s = b - a
+        for x, y in self.stalls:
+            lo, hi = max(a, x), min(b, y)
+            if hi > lo:
+                s -= (hi - lo) if b < y else max(0.0, (hi - lo) - MAX_CATCH_UP_S)
+        return max(0.0, s)
+
+    def _now(self, seq, t):
+        i = len(seq) - 1
+        while i > 0 and seq[i][0] > t:
+            i -= 1
+        return seq[i]
+
+    def _frame_at(self, t):
+        t1, f, p, rate = self._now(self.hist, t)
+        if p:
+            return f, True
+        a = max(t1, self.t0 + 2.5)
+        return f + (self._game_s(a, t) * 30.0 * rate if t > a else 0.0), False
+
+    def view_at(self, t):
+        return self._now(self.views, t)[1]
+
+    def speed_at(self, t):
+        return self._now(self.speeds, t)[1]
+
+    def _rate(self, t):
+        return MENU_RATE if self.view_at(t) != "plain" else float(self.speed_at(t))
+
+    def _mark(self, te):
+        """te 时刻快慢变了（菜单开关、倍速）：之后按新的走。"""
+        f, p = self._frame_at(te)
+        self.hist.append((te, f, p, self._rate(te)))
+
+    def toggle(self, at):
+        te = max(self._render(at), self.hist[-1][0] + 1e-9)
+        if self.deaf and te < self.t0 + 2.5:
+            return None
+        f, p = self._frame_at(te)
+        self.hist.append((te, f, not p, self._rate(te)))
+        return te
+
+    def see(self, at, view):
+        te = max(self._render(at), self.hist[-1][0] + 1e-9)
+        self.views.append((te, view))
+        self._mark(te)
+        return te
+
+    def key_seen(self, name, at):
+        """技能、撤退、倍速键：at 收到，下一次看输入时生效。"""
+        te = max(self._render(at), self.hist[-1][0] + 1e-9)
+        view = self.view_at(te)
+        if name == "f" and view == "plain":
+            self.speeds.append((te, 3 - self.speed_at(te)))
+            self._mark(te)
+        elif name in ("e", "q") and view == "menu":
+            if name == "e":
+                if self.ready_at is None:
+                    self.skills += 1
+                    self.ready_at = self._frame_at(te)[0] + self.not_ready.get(self.skills, 0)
+                if self._frame_at(te)[0] < self.ready_at:
+                    return
+                self.fired += 1
+                self.fired_at.append(int(self._frame_at(te)[0]))
+            self.ready_at = None
+            self.see(at, "plain")
+
+    def latest(self):
+        now = self.vt.now
+        while self.cap_next <= now:
+            t = self.cap_next
+            self.cap_next += self.rng.uniform(*self.m["sample"]) / 1000
+            self.cap.append((t + self.rng.uniform(7, 12) / 1000, t))
+        while self.cap and self.cap[0][0] <= now:
+            t = self.cap.pop(0)[1]
+            show = self.rng.uniform(*self.m["show"]) / 1000
+            at = self._drawn(t - show)
+            if self.m.get("still_pause") and self._frame_at(at)[1]:
+                at = max(self._now(self.hist, at)[0], self._now(self.views, at)[0])
+            if at < self.t0 + 1.0:
+                self.last = Reading(None, False, False, "idle", t, "out_of_battle")
+                continue
+            f, p = self._frame_at(at)
+            opening = at < self.t0 + 2.5 + 1 / 30
+            shift = self.m.get("shift", 0)                    # 时差调整（费用尺的计时平移）
+            self.last = Reading(int(f) + shift, p or (opening and f < 1), True, "costbar_fallback" if opening else "orange_seal", t,
+                                "seal_not_seen_yet" if opening else "synced_advance", shift=shift)
+            if self.m.get("button_covered") and self.view_at(at) == "menu":
+                self.last.paused = True
+            if hasattr(self, "pictures"):
+                self.last.speed = "hidden" if opening or self.view_at(at) != "plain" else self.speed_at(at)
+                self.last.img_t = at + self.m.get("stamp", self.m["show"][0]) / 1000
+                self.pictures.note(self.last)
+        return self.last
+
+    def wait_new(self, t, timeout):
+        """像 SealClock.wait_new：读数一出来就醒。"""
+        end = self.vt.now + timeout
+        while self.latest().t == t and self.vt.now < end:
+            nxt = min([c[0] for c in self.cap] + [self.cap_next, end])
+            self.vt.now = max(self.vt.now + 1e-5, min(end, nxt))
+
+
+class LiveInput(SimInput):
+    """按下到松开之间游戏一次输入都没看（一个渲染帧以内，或者整个落在卡住那一段里），这一下就漏了。"""
+
+    def key(self, name, hold_ms=30, force=False):
+        self.key_down(name)
+        self.g.vt.sleep(hold_ms / 1000)
+        self.key_up(name)
+
+    def key_down(self, name, tap=False, force=False):
+        if name in self.held:
+            return
+        self.held.add(name)
+        self.g.latest()
+        if name in self.pause_keys:
+            at = self.g.press("esc" if name == "esc" else "space")
+            n = len(self.g.hist)
+            self.down_at[name] = at, at - self.g.vt.now, self.g.toggle(at), n
+        else:
+            self.down_at[name] = self.g.vt.now, 0.0, None, None
+
+    def key_up(self, name):
+        I.NullInput.key_up(self, name)
+        if name not in self.down_at:
+            return
+        at, delay, te, n = self.down_at.pop(name)
+        lost = self.g.vt.now + delay < (te or self.g._render(at))        # 松开了游戏还没再看过输入
+        if lost:
+            self.g.lost += 1
+            self.g.lost_what.append(name)
+        if te is None:
+            if not lost and name not in self.pause_keys:
+                self.g.key_seen(name, at)
+        elif lost:
+            del self.g.hist[n:]                               # 这一下不算；还按着的另一个键重新算
+            for k, (at2, d2, _, n2) in list(self.down_at.items()):
+                if n2 is not None and n2 > n:
+                    m = len(self.g.hist)
+                    self.down_at[k] = at2, d2, self.g.toggle(at2), m
+
+    def touch_tap(self, x, y, toggles_pause=False, force=False):
+        if toggles_pause:
+            self.g.toggle(self.g.vt.now)
+        elif self.g.rng.random() < (0.5 if self.g._stall(self.g.vt.now) else self.g.m.get("lose", 0)):   # 卡住时三下落在一起，点单位那一下认不认说不准
+            self.g.lost_what.append("点单位")
+        else:
+            self.g.see(self.g.vt.now, "menu")
+
+    def down(self, x, y, force=False):
+        self.g.see(self.g.vt.now, "drag")
+
+    def up(self, x, y):
+        self.g.see(self.g.vt.now, "dir")
+
+    def click(self, x, y, hold_ms=40):
+        self.g.ready_at = None
+        self.g.see(self.g.vt.now, "plain")
+
+    def drag(self, a, b, ms=300, steps=20):
+        t = self.g.vt.now
+        self.g.vt.sleep(ms / 1000)
+        st = self.g._stall(t)
+        if st and st[1] >= self.g.vt.now or self.g.rng.random() < self.g.m.get("lose", 0):   # 整下都落在卡住那一段里
+            self.g.lost_what.append("划朝向")
+        elif self.g.view_at(self.g._render(t)) == "dir":
+            self.g.see(self.g.vt.now, "plain")
+
+
 def one(path, m, seed, lags=None, hold=None):
     names = Names.default()
     ax = AX.load(path, names)
@@ -207,9 +438,10 @@ def one(path, m, seed, lags=None, hold=None):
     E.time = I.time = vt
     logs = []
     try:
-        g = Game(vt, m, random.Random(seed))
-        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, math.ceil(1000 / min(m.get("think", m["hz"]), 120))), save_shots=False)
-        ex = E.Executor(ax, stage, g, SimInput(g), None, s, names, logs.append, size=(1920, 1080),
+        g = (LiveGame if m.get("pics") else Game)(vt, m, random.Random(seed))
+        s = E.Settings(fast_drag=True, min_gap_ms=max(9.0, math.ceil(1000 / min(m.get("think", m["hz"]), 120))), save_shots=False,
+                       **m.get("settings", {}))
+        ex = E.Executor(ax, stage, g, (LiveInput if m.get("pics") else SimInput)(g), None, s, names, logs.append, size=(1920, 1080),
                         info={"game_settings": {"server": "模拟", "fps": m.get("think", m["hz"]), "vsync": False}})
         if lags and hasattr(ex, "use_lags"):
             ex.use_lags(lags)

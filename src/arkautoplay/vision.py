@@ -315,16 +315,27 @@ SPEED_BRIGHT = 220
 SPEED_MIN_PX = 150                  # 1920×1080、界面缩放 90%：正视 771、侧视 0（用户 2026-12-17 的三张截图）
 
 
-def speed_shown(img, hud):
-    """右上角倍速键（1X / 2X）在不在：侧视（拿着卡、点住单位）时它不显示（用户 2026-12-17 截图）。
-    数倍速键周围（半边约 40 像素）三个通道都过 SPEED_BRIGHT 的像素，按界面比例换算后过 SPEED_MIN_PX 就算在。返回 (在不在, 像素数)。"""
+def speed_box(hud):
+    """倍速键取样区 (x0, y0, x1, y1)：中心往四边各约 40 像素。时钟截图时顺手取这一块（clock.SealClock）。"""
     cx, cy = hud.speed_button
-    f = hud.k / 0.9                 # k 已经包含分辨率和界面缩放
     half = 45.0 * hud.k
-    sub = img[max(0, int(cy - half)):max(0, int(cy + half)), max(0, int(cx - half)):max(0, int(cx + half))].astype(int)
-    if sub.size == 0:
+    return max(0, int(cx - half)), max(0, int(cy - half)), max(0, int(cx + half)), max(0, int(cy + half))
+
+
+def _speed_lit(img, hud):
+    x0, y0, x1, y1 = speed_box(hud)
+    return img[y0:y1, x0:x1, :3].min(axis=2) > SPEED_BRIGHT if x1 > x0 and y1 > y0 else None
+
+
+def speed_shown(img, hud):
+    """右上角倍速键（1X / 2X）在不在。客户端里这个键只在平常的战斗画面显示：单位菜单开着、拖着卡、选朝向、点开卡、
+    开局动画、系统菜单时都不显示（机器码，国服 2.7.81；真机截图：菜单开着 2 张都不在，没选中单位 8 张都在）。
+    数取样区里三个通道都过 SPEED_BRIGHT 的像素，按界面比例换算后过 SPEED_MIN_PX 就算在。返回 (在不在, 像素数)。"""
+    lit = _speed_lit(img, hud)
+    if lit is None or lit.size == 0:
         return False, 0
-    n = int(((sub[..., 0] > SPEED_BRIGHT) & (sub[..., 1] > SPEED_BRIGHT) & (sub[..., 2] > SPEED_BRIGHT)).sum())
+    f = hud.k / 0.9                 # k 已经包含分辨率和界面缩放
+    n = int(lit.sum())
     return n >= SPEED_MIN_PX * f * f, n
 
 
@@ -338,14 +349,17 @@ SPEED_DIGIT = {1: (150, 228), 2: (230, 310)}
 def speed_state(img, hud):
     """右上角倍速键：返回 (1 / 2 / "hidden" / None, (箭头像素, 数字像素))。"hidden" = 倍速键不显示（侧视：拿着卡、点住单位，
     这时 1X、2X 都一样慢，也按不到）；None = 显示了但认不出（被特效挡住之类）。取样区和 speed_shown 一样。"""
-    shown, _ = speed_shown(img, hud)
-    if not shown:
+    b = _speed_lit(img, hud)
+    if b is None:
         return "hidden", (0, 0)
-    cx, cy = hud.speed_button
+    return speed_of(b, hud)
+
+
+def speed_of(b, hud):
+    """speed_state 的后半：b 是取样区里哪些像素够亮。"""
     f = hud.k / 0.9
-    half = 45.0 * hud.k
-    sub = img[max(0, int(cy - half)):max(0, int(cy + half)), max(0, int(cx - half)):max(0, int(cx + half))].astype(int)
-    b = (sub[..., 0] > SPEED_BRIGHT) & (sub[..., 1] > SPEED_BRIGHT) & (sub[..., 2] > SPEED_BRIGHT)
+    if int(b.sum()) < SPEED_MIN_PX * f * f:
+        return "hidden", (0, 0)
     hh, ww = b.shape
     arrows = int(b[hh // 2:, :].sum()) / (f * f)
     digit = int(b[:hh // 2, :ww // 3].sum()) / (f * f)

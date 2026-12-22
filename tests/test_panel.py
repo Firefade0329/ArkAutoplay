@@ -982,5 +982,69 @@ class NextRound(unittest.TestCase):
         self.settle()
         self.assertEqual(len(self.started), 2)
 
+    def test_touching_the_timer_while_waiting_needs_a_new_start(self):
+        """等下一局时调了时差：下一局会照调过的时间打，和改别的设置一样，要人再点一次 Auto。"""
+        done = []
+        for name, press in (("shift", lambda: self.p.shift_timer(5)), ("reset", self.p.reset_timer), ("undo", self.p.undo_timer)):
+            with self.subTest(name):
+                ck = self.p.clock
+                ck.adjust_timer = lambda n: done.append(n)
+                ck.reset_timer, ck.undo_reset_timer = lambda: done.append("reset"), lambda: done.append("undo") or True
+                self.started.clear()
+                self.play()
+                self.assertIsNotNone(self.p.grant)
+                press()
+                self.assertIsNone(self.p.grant)
+                self.restart()
+                self.assertEqual(len(self.started), 1)
+        self.assertEqual(done, [5, "reset", "undo"])
+
+    def test_state_icon_comes_from_the_clock(self):
+        """右上角几倍速、是不是侧视，时钟的截图里都有：不再另开线程截整幅图。"""
+        p = self.p
+        for speed, paused, moving, want in ((1, False, True, "x1"), (2, False, True, "x2"), ("hidden", True, True, "bullet"),
+                                            ("hidden", True, False, "pause"), (1, True, False, "pause"),
+                                            ("unknown", False, True, "run"), (None, False, True, "run")):
+            with self.subTest(speed=speed, paused=paused, moving=moving):
+                p._moved = (100, time.perf_counter() if moving else 0.0)
+                r = self.Reading(100, paused, True, "orange_seal", self.now, speed=speed)
+                self.assertEqual(p._state_icon(r, 100), want)
+        import threading
+        self.assertFalse([t.name for t in threading.enumerate() if t.name == "speed-look"])
+
+    def test_menu_opens_on_the_side_that_has_room(self):
+        self.root.deiconify()
+        try:
+            root, menu = self.root, self.p.menu
+            right = root.winfo_vrootx() + root.winfo_vrootwidth()
+            for x, side in ((root.winfo_vrootx() + 40, "right"), (right - root.winfo_reqwidth() - 6, "left")):
+                with self.subTest(side):
+                    root.geometry(f"+{x}+60")
+                    root.update()
+                    menu.show(True)
+                    root.update()
+                    mx, w = menu.win.winfo_rootx(), menu.win.winfo_width()
+                    self.assertEqual("right" if mx > root.winfo_rootx() else "left", side)
+                    self.assertGreaterEqual(mx, root.winfo_vrootx())
+                    self.assertLessEqual(mx + w, right)
+                    menu.show(False)
+        finally:
+            self.root.withdraw()
+
+    def test_a_still_picture_is_not_drawn_again(self):
+        """游戏停着时每次刷新的内容都一样：一个控件都不动。换了一点就要画。"""
+        self.p.check_axis()
+        r = self.Reading(100, True, True, "orange_seal", time.perf_counter(), speed=1)
+        self.p._moved = (100, 0.0)
+        win = self.p.win
+        win.show(self.p._view(r))
+        with self.mock.patch.object(type(win), "_body") as body:
+            for _ in range(5):
+                win.show(self.p._view(r))
+            self.assertEqual(body.call_count, 0)
+            win.show(self.p._view(self.P.replace(r, frame=101)))
+            self.assertEqual(body.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

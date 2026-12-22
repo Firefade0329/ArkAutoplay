@@ -268,6 +268,7 @@ class MiniWindow:
         self.rows_box = tk.Frame(self.body, bg=BG)
         self.row_widgets = []
         self.n_rows = 0
+        self._shown = None                                    # 上一次画的是什么（show）
         self.set_rows(rows, [])
         self.body_kind = None
         self.collapsed = False
@@ -318,7 +319,7 @@ class MiniWindow:
         for cells in self.row_widgets:
             for w in cells:
                 w.destroy()
-        self.row_widgets, self.n_rows = [], n
+        self.row_widgets, self.n_rows, self._shown = [], n, None
         cap = self.f_act.measure("开技能") + self.f_row.measure(" 凯尔希·思衡托 ") + self.f_small.measure("E3 右 右数第10张")
         width = min(cap, max([self.f_act.measure("开技能") + self.f_row.measure(" 可露希尔 ") + self.f_small.measure("E3 右")]
                              + [self.f_act.measure(a) + self.f_row.measure(f" {b} ") + self.f_small.measure(c) for a, b, c in samples]))
@@ -348,7 +349,11 @@ class MiniWindow:
             self.row_widgets.append((line, at, left, txt, act, who, where, top, memo))
 
     def show(self, v):
-        """v：panel 算好的这一刻该显示什么（键见 Panel._view）。"""
+        """v：panel 算好的这一刻该显示什么（键见 Panel._view）。和上一次一模一样（游戏停着、没在打）就不画。"""
+        now = (v, self.trow.winfo_width(), self.root.winfo_width())      # 宽度也算：刚摆好的时候折行的位置会变
+        if now == self._shown:
+            return
+        self._shown = now
         self._message(v.get("msg"))
         if v.get("dot", GREY) != self._dot_fill:
             self._dot_fill = v.get("dot", GREY)
@@ -521,9 +526,14 @@ class Menu:
     def place(self):
         if not self.shown:
             return
-        r = self.root
-        self.win.update_idletasks()
-        self.win.geometry(f"+{r.winfo_rootx() + r.winfo_width() + 4}+{r.winfo_rooty()}")
+        r, w = self.root, self.win
+        w.update_idletasks()
+        x0, y0 = r.winfo_vrootx(), r.winfo_vrooty()
+        x = r.winfo_rootx() + r.winfo_width() + 4
+        if x + w.winfo_reqwidth() > x0 + r.winfo_vrootwidth():               # 小窗靠着屏幕右边：选单放到左边，不然点不到
+            x = max(x0, r.winfo_rootx() - w.winfo_reqwidth() - 4)
+        y = min(r.winfo_rooty(), max(y0, y0 + r.winfo_vrootheight() - w.winfo_reqheight()))
+        w.geometry(f"+{x}+{y}")
 
     def show(self, on):
         self.shown = on

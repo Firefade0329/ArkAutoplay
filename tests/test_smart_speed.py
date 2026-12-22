@@ -165,8 +165,8 @@ class SmartSpeed(unittest.TestCase):
                     if base is not None:
                         self.assertLess(rep["seconds_sim"], base["seconds_sim"] - 10)
 
-    def test_game_ignores_the_key_presses_once_then_gives_up(self):
-        """按了倍速键量不到变化：只按一次，这一局不再按（再按可能把切成了的又切回去），照样打完。"""
+    def test_game_ignores_the_key_presses_a_few_times_then_gives_up(self):
+        """按了倍速键，右上角一直清清楚楚是 1X：最多按 3 下（那一下可能没认到），还不行这一局不再切，照样打完。"""
         m = S.MACHINES["1-2-4 普通 120 帧"]
 
         class Deaf(SpeedGame):
@@ -174,6 +174,8 @@ class SmartSpeed(unittest.TestCase):
         rep, ex, logs, g, speeds = play(self.axis, m, 1, game=Deaf, smart_speed=True)
         self.assertEqual(rep["result"], "完成", rep["result"])
         self.assertEqual(len(rep["info"]["speed_switches"]), 1)
+        self.assertEqual(rep["info"]["speed_switches"][0]["presses"], 3)
+        self.assertEqual(ex.inp.records.count(("key", "f")), 3)
         self.assertIn("没看到切到 2X", ex.speed_off)
         self.assertTrue(any("不再自动切倍速" in str(x) for x in logs))
 

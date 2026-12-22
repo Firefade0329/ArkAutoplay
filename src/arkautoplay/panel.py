@@ -94,8 +94,6 @@ class Panel:
         self.auto_state = "off"                               # Auto 按钮：off / on / warn / red / error（用户 2026-12-22）
         self.msg = None                                       # 状态行 (种类, 原因)；None 不显示
         self.collapsed = False                                # 列表折叠：每次开程序都是展开的
-        self.look = None                                      # 右上角倍速键最近看到的 (状态, 时刻)：报轴时另开线程看
-        self._looker = None
         self._next_follow = 0.0
         self._moved = (None, 0.0)                             # 最近一次帧变了的 (帧, 时刻)：分子弹时间和暂停
         self.v_points = tk.StringVar(value="")  # 主动重开不跨文件或面板会话记住
@@ -329,16 +327,20 @@ class Panel:
 
     def shift_timer(self, frames):
         if self._timer_ok():
+            self._revoke("调了时差")                          # 和别的设置一样：下一局会照调过的时间打，要人再确认一次
             self.clock.adjust_timer(frames)
 
     def reset_timer(self):
         if self._timer_ok():
+            self._revoke("调了时差")
             self.clock.reset_timer()
             self.log("时差：现在这一刻算第 0 帧（点“复原”回到以前）")
 
     def undo_timer(self):
-        if self._timer_ok() and not self.clock.undo_reset_timer():
-            self.log("没有可以复原的归零")
+        if self._timer_ok():
+            self._revoke("调了时差")
+            if not self.clock.undo_reset_timer():
+                self.log("没有可以复原的归零")
 
     # —— 杂项 ——
     def _load_cfg(self):
@@ -497,7 +499,6 @@ class Panel:
     def _changed_game(self):
         """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
         self.track = FrameTrack()
-        self._stop_looking()                                  # 看倍速键的线程盯着旧窗口，下次刷新照新窗口重开
         self._revoke("换了游戏窗口或者时钟重新连过")
 
     def _follow_game(self):
@@ -514,7 +515,7 @@ class Panel:
             self.connect()
 
     def poll(self):
-        """每 0.05 秒刷新一次。出了没料到的错：许可作废、说一句，接着刷新（停了刷新，面板就不动了；外部审计 2026-12-13 A12）。"""
+        """每 0.05 秒刷新一次，实战时 0.1 秒（小窗只是给人看一眼，别和执行线程抢）。出了没料到的错：许可作废、说一句，接着刷新（停了刷新，面板就不动了；外部审计 2026-12-13 A12）。"""
         try:
             self._poll()
         except Exception as e:  # noqa: BLE001
@@ -524,7 +525,7 @@ class Panel:
                 self._poll_said = said
                 self.log(f"面板刷新出错：{said}")
         finally:
-            self._after[1] = self.root.after(50, self.poll)
+            self._after[1] = self.root.after(100 if self.worker is not None and self.mode == "live" else 50, self.poll)
 
     def _poll(self):
         if self.panel_hwnd is None:                    # 在主线程里取面板窗口句柄，给急停看门线程用
@@ -560,7 +561,6 @@ class Panel:
             self._summaries()
             self._sync_timer_box()
         self._follow_game()
-        self._looking()
 
     def _view(self, r):
         """这一刻小窗该显示什么（window.MiniWindow.show）。报轴时喂 self.watch（认重开、到点响），实战、演练时只照帧列步骤。"""
@@ -615,65 +615,16 @@ class Panel:
 
     def _state_icon(self, r, frame):
         """运行状态图标（用户 2026-12-22）：暂停 / 1X / 2X / 认不出倍速 / 子弹时间（侧视、时钟在走）。
-        倍速、侧视只看右上角倍速键：实战时用执行器看到的（它自己截图），报轴时另开线程看（_looking）。"""
+        倍速、侧视只看右上角倍速键：时钟的每张截图里都带着（Reading.speed），报轴、实战一样用。"""
         if r is None or frame is None or not r.in_battle:
             return ""
         moving = time.perf_counter() - self._moved[1] < 0.35
         ex = self.ex if (self.worker is not None and self.mode == "live") else None
-        if ex is not None:
-            if getattr(ex, "_slow", False) and moving:
-                return "bullet"
-            if r.paused:
-                return "pause"
-            return {1: "x1", 2: "x2"}.get(getattr(ex, "speed_now", None), "run")
-        look = self.look[0] if self.look and time.monotonic() - self.look[1] < 1.0 else None
-        if look == "hidden" and moving:
+        if moving and (r.speed == "hidden" or ex is not None and getattr(ex, "_slow", False)):
             return "bullet"
         if r.paused:
             return "pause"
-        return {1: "x1", 2: "x2"}.get(look, "run")
-
-    def _looking(self):
-        """报轴时看右上角倍速键（另开线程，每 0.25 秒截一张）；实战、演练、等下一局时不看（实战的截图归执行器，免得抢时序）。"""
-        want = self.hwnd is not None and self.worker is None and self.grant is None and self.axis is not None
-        if want and self._looker is None:
-            self._looker = stop = threading.Event()
-            threading.Thread(target=self._look_loop, args=(self.hwnd, stop), name="speed-look", daemon=True).start()
-        elif not want:
-            self._stop_looking()
-
-    def _stop_looking(self):
-        if self._looker is not None:
-            self._looker.set()
-            self._looker = None
-            self.look = None
-
-    def _look_loop(self, hwnd, stop):
-        try:
-            from arkautoplay import vision as V
-            from arkautoplay import winapi
-            from arkautoplay.capture import Grabber
-            from arkautoplay.hud import Hud
-            g = Grabber(hwnd).start()
-        except Exception as e:  # noqa: BLE001                  # 看不了就只显示暂停 / 在跑，不影响报轴
-            self.log(Detail(f"倍速键看不了：{type(e).__name__}: {e}"))
-            return
-        try:
-            while not stop.is_set():
-                img = g.grab()
-                if img is not None:
-                    h, w = img.shape[:2]
-                    try:
-                        st, _ = V.speed_state(img, Hud(w, h, self._num(self.v_ui, 90)))
-                        self.look = (st, time.monotonic())
-                    except Exception:  # noqa: BLE001
-                        pass
-                stop.wait(0.25)
-        finally:
-            try:
-                g.stop()
-            except Exception:  # noqa: BLE001
-                pass
+        return {1: "x1", 2: "x2"}.get(r.speed if r.speed is not None else getattr(ex, "speed_now", None), "run")
 
     def _sync_timer_box(self):
         """选单“时差调整”那一行跟着现在的时间走。"""
@@ -1378,8 +1329,6 @@ class Panel:
             if self.worker is not None:                           # 5 秒还没停：急停信号一直留着，线程再发输入也会被拦住
                 self._finished({"result": "面板关闭时还没停下", "groups": getattr(self.ex, "report", [])}, closing=True)
         self.call_pos = self.win.pos()
-        if self._looker is not None:
-            self._looker.set()
         if self.watch is not None:
             self.watch._save("停止报轴")
             self._close_watch()

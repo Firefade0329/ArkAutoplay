@@ -61,7 +61,7 @@ class LifeProbe:
         return self._digit([img[r.y, r.x:r.right] for r in self.rows])
 
     def _digit(self, rows):
-        r, g, b = np.asarray(rows, dtype=np.int32).transpose(2, 0, 1)
+        r, g, b = np.asarray([list(row) for row in rows], dtype=np.int32).transpose(2, 0, 1)
         red = (r > 104) & (100*r > 132*g) & (100*r > 127*b)
         if not red.any(axis=1).all() or red[:, abs(self.cols) > 11].any():
             return None
