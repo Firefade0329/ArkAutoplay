@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ark_costruler.core.color import is_orange
+from ark_costruler.core.color import PixelStrip, is_orange, orange_mask
 from ark_costruler.types import OrangeRun, PixelRow
 
 FILL_GAP_TOL = 12  # Bridge white cursor / dark seams without splitting runs
@@ -12,6 +12,8 @@ MAX_CANDIDATES = 4
 
 def extract_runs(row: PixelRow, fill_gap_tol: int = FILL_GAP_TOL) -> list[OrangeRun]:
     """Scan a horizontal RGB pixel row and return gap-bridged orange segments sorted by length desc."""
+    if isinstance(row, PixelStrip):
+        return _strip_runs(row, fill_gap_tol)
     runs: list[OrangeRun] = []
     width = len(row)
     x = 0
@@ -34,6 +36,19 @@ def extract_runs(row: PixelRow, fill_gap_tol: int = FILL_GAP_TOL) -> list[Orange
         if right_edge > start:
             runs.append(OrangeRun(start=start, right_edge=right_edge))
 
+    runs.sort(key=lambda r: (r.length, r.right_edge), reverse=True)
+    return runs
+
+
+def _strip_runs(row: PixelStrip, fill_gap_tol: int) -> list[OrangeRun]:
+    """``extract_runs`` on a captured strip: up to ``fill_gap_tol`` non-orange pixels stay inside a run."""
+    at = orange_mask(row).nonzero()[0]
+    if at.size == 0:
+        return []
+    cuts = ((at[1:] - at[:-1]) > fill_gap_tol + 1).nonzero()[0].tolist()
+    firsts = [0] + [c + 1 for c in cuts]
+    lasts = cuts + [at.size - 1]
+    runs = [OrangeRun(start=int(at[a]), right_edge=int(at[b]) + 1) for a, b in zip(firsts, lasts)]
     runs.sort(key=lambda r: (r.length, r.right_edge), reverse=True)
     return runs
 

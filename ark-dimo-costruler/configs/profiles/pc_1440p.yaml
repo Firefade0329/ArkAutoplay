@@ -31,6 +31,12 @@ cost_bar_roi:
 # From client UI data; not measured at 1440p.
 cost_bar_lead_px: 7.4
 
+# is_paused from the top-right pause button glyph, see pc_1080p.yaml. The box scales with the screen;
+# five real 2560x1440 UI 90% screenshots (3 paused, 2 running) read right in both halves, areas
+# 433 / 651..657 (1080p: 433 / 622..660). UI 100% at this size not seen: an unreadable button falls
+# back to the seal bar's dimming, which is what this profile used before.
+pause_button: true
+
 # Top-right play/pause button icon region
 pause_indicator_roi:
   x: 2373

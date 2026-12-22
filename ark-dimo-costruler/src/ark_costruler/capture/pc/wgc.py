@@ -6,8 +6,9 @@ via ``IGraphicsCaptureItemInterop::CreateForWindow(hwnd)``:
   overlapping the game client, and hides the mouse cursor (``IsCursorCaptureEnabled=False``)
   and Windows 11 yellow border (``IsBorderRequired=False``).
 - GPU-side ROI-only readback: uses ``ID3D11DeviceContext::CopySubresourceRegion`` to copy
-  ONLY the 4 configured 1px-tall ROI scanlines (~16 KB total vs 14.7 MB full-frame
-  ``PrintWindow``), delivering 60-90+ Hz with <2 ms latency and <2% CPU at 2560x1440.
+  ONLY the configured 1px-tall ROI scanlines (vs 14.7 MB full-frame ``PrintWindow``).
+  Scanlines that lie directly under one another are copied as one rectangle (one GPU copy
+  instead of one per row), and a row is turned into Python values only when somebody reads it.
 - Frame-pool drain & cache reuse: drains queued WGC frames to always inspect the freshest
   game frame with zero queue lag; reuses cached ROI scanlines in ~0.005 ms when paused or
   between 30 fps logic frames.
@@ -27,6 +28,7 @@ from ark_costruler.capture.base import CaptureBackend, CaptureError
 from ark_costruler.capture.pc.bitblt import BitBltCaptureBackend
 from ark_costruler.capture.pc.dxgi import _decode_bgra_row
 from ark_costruler.capture.pc.window import PCWindowInfo, PCWindowLocator
+from ark_costruler.core.color import PixelStrip
 from ark_costruler.types import ARKNIGHTS_WINDOW_TITLES, Frame, PlatformKind, RGBPixel, Rect, TargetInfo
 
 # D3D11 / WinRT constants
@@ -62,10 +64,85 @@ def _pack_size_int32(width: int, height: int) -> int:
     return ((int(height) & 0xFFFFFFFF) << 32) | (int(width) & 0xFFFFFFFF)
 
 
+_COM_FNS: dict[tuple[Any, ...], Any] = {}
+
+
 def _com_method(ptr: ctypes.c_void_p, vtbl_idx: int, restype: Any, *argtypes: Any) -> Any:
-    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
-    fn_addr = ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[vtbl_idx]
-    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn_addr)
+    vtbl = ctypes.c_void_p.from_address(ptr.value).value  # type: ignore[arg-type]
+    fn_addr = ctypes.c_void_p.from_address(vtbl + vtbl_idx * ctypes.sizeof(ctypes.c_void_p)).value  # type: ignore[operator]
+    key = (fn_addr, restype, argtypes)
+    fn = _COM_FNS.get(key)
+    if fn is None:
+        fn = _COM_FNS[key] = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn_addr)
+    return fn
+
+
+class _RoiLayout:
+    """Where each ROI's centre scanline sits in the staging texture.
+
+    Rows with the same x range that follow one another on screen form one rectangle. Rectangles go
+    on shelves (left to right, then down) so narrow ones do not each take a full-width stretch.
+    """
+
+    def __init__(self, rois: Sequence[Rect]) -> None:
+        self.rois = frozenset(rois)
+        spans: dict[tuple[int, int], set[int]] = {}
+        for roi in rois:
+            if roi.width > 0:
+                spans.setdefault((roi.x, roi.width), set()).add(roi.center_y)
+        blocks: list[Rect] = []
+        for (x, w), ys in spans.items():
+            run: list[int] = []
+            for y in sorted(ys):
+                if run and y != run[-1] + 1:
+                    blocks.append(Rect(x, run[0], w, len(run)))
+                    run = []
+                run.append(y)
+            blocks.append(Rect(x, run[0], w, len(run)))
+        blocks.sort(key=lambda b: (-b.width, b.height, b.y))
+        self.width = max((b.width for b in blocks), default=0)
+        self.blocks: list[tuple[Rect, int, int]] = []  # (screen rectangle, staging x, staging y)
+        sx = sy = shelf = 0
+        for b in blocks:
+            if sx + b.width > self.width:
+                sx, sy, shelf = 0, sy + shelf, 0
+            self.blocks.append((b, sx, sy))
+            sx += b.width
+            shelf = max(shelf, b.height)
+        self.height = sy + shelf
+
+    def find(self, rect: Rect) -> tuple[Rect, int, int] | None:
+        for b, sx, sy in self.blocks:
+            if b.x <= rect.x and rect.right <= b.right and b.y <= rect.y and rect.bottom <= b.bottom:
+                return b, sx, sy
+        return None
+
+
+class _RoiPixels:
+    """One captured frame's ROI pixels (BGRA), read back from the staging texture."""
+
+    def __init__(self, layout: _RoiLayout, pixels: Any, missing: set[Rect]) -> None:
+        self.layout, self.pixels, self.missing = layout, pixels, missing
+        self._rows: dict[Rect, PixelStrip] = {}
+
+    def row(self, roi: Rect) -> Any:
+        strip = self._rows.get(roi)
+        if strip is None:
+            if roi not in self.layout.rois:
+                return ()
+            px = self.block(Rect(roi.x, roi.center_y, roi.width, 1))
+            if px is None:
+                return ()
+            strip = self._rows[roi] = PixelStrip(px[0], True)
+        return strip
+
+    def block(self, rect: Rect) -> Any:
+        got = self.layout.find(rect)
+        if got is None or got[0] in self.missing:
+            return None
+        b, sx, sy = got
+        y, x = sy + rect.y - b.y, sx + rect.x - b.x
+        return self.pixels[y : y + rect.height, x : x + rect.width]
 
 
 def _com_release(ptr: ctypes.c_void_p | None) -> None:
@@ -299,7 +376,12 @@ class WgcCaptureBackend(CaptureBackend):
         self._fn_map: Any = None
         self._fn_unmap: Any = None
 
-        self._cached_rows: dict[Rect, list[RGBPixel]] | None = None
+        # dict of decoded rows without NumPy, _RoiPixels with it
+        self._cached_rows: Any = None
+        self._layout: tuple[tuple[Rect, ...], _RoiLayout] | None = None
+        # When the newest picture from the game was composed, on the perf_counter() clock (0: none yet).
+        # Grabs that only return the cached picture leave it alone, so a frozen game shows up as an old time.
+        self.last_new_s: float = 0.0
         self._cached_full_pixels: Any = None
         self._cached_size: tuple[int, int] = (0, 0)
         self._fallback: BitBltCaptureBackend | None = None
@@ -663,9 +745,14 @@ class WgcCaptureBackend(CaptureBackend):
             fb.start()
             self._fallback = fb
 
-    def _build_roi_frame(self, width: int, height: int, rows_by_roi: dict[Rect, list[RGBPixel]]) -> Frame:
-        def _sampler(roi: Rect, table: dict[Rect, list[RGBPixel]] = rows_by_roi) -> Sequence[RGBPixel]:
-            return table.get(roi, ())
+    def _build_roi_frame(self, width: int, height: int, rows_by_roi: Any) -> Frame:
+        if isinstance(rows_by_roi, _RoiPixels):
+            _sampler, _blocks = rows_by_roi.row, rows_by_roi.block
+        else:
+            _blocks = None
+
+            def _sampler(roi: Rect, table: dict[Rect, list[RGBPixel]] = rows_by_roi) -> Sequence[RGBPixel]:
+                return table.get(roi, ())
 
         return Frame(
             width=width,
@@ -673,6 +760,7 @@ class WgcCaptureBackend(CaptureBackend):
             timestamp_s=time.perf_counter(),
             pixel_format="callable",
             row_sampler=_sampler,
+            block_sampler=_blocks,
             metadata={
                 "backend": self.name,
                 "hwnd": self._window.hwnd if self._window is not None else 0,
@@ -716,6 +804,17 @@ class WgcCaptureBackend(CaptureBackend):
             break
         return latest
 
+    @staticmethod
+    def _picture_time(wgc_frame: ctypes.c_void_p) -> float:
+        """``SystemRelativeTime`` of a captured frame (QPC time in 100 ns units, the clock behind perf_counter)."""
+        now = time.perf_counter()
+        ticks = ctypes.c_int64(0)
+        fn = _com_method(wgc_frame, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_int64))
+        if _hresult_u32(fn(wgc_frame, ctypes.byref(ticks))) != S_OK:
+            return now
+        t = ticks.value / 1e7
+        return t if now - 1.0 < t <= now else now
+
     def grab_frame(self, *, allow_cached: bool = True) -> Frame | None:
         if self._fallback is not None:
             return self._fallback.grab_frame()
@@ -745,6 +844,7 @@ class WgcCaptureBackend(CaptureBackend):
                 return self._build_full_frame(self._cached_size[0], self._cached_size[1], self._cached_full_pixels)
             return None
 
+        self.last_new_s = self._picture_time(wgc_frame)
         iid_clos = api["IID_Closable"]
         try:
             csz = api["SizeInt32"]()
@@ -801,6 +901,14 @@ class WgcCaptureBackend(CaptureBackend):
                     return None
 
                 try:
+                    if use_roi_mode and self._np is not None:
+                        pixels = self._read_blocks(tex, content_w, content_h, off_x, off_y)
+                        if pixels is None:
+                            return None
+                        self._cached_rows = pixels
+                        self._cached_size = (cw, ch)
+                        return self._build_roi_frame(cw, ch, pixels)
+
                     if use_roi_mode:
                         max_w = max(r.width for r in self.rois)
                         stg = self._ensure_staging(max_w, len(self.rois))
@@ -883,6 +991,39 @@ class WgcCaptureBackend(CaptureBackend):
         finally:
             _winrt_close(wgc_frame, iid_clos)
             _com_release(wgc_frame)
+
+    def _read_blocks(self, tex: ctypes.c_void_p, content_w: int, content_h: int, off_x: int, off_y: int) -> Any:
+        """Copy the ROI rectangles of one captured texture and read them back as a ``_RoiPixels``."""
+        assert self._api is not None
+        api, rois = self._api, self.rois
+        if self._layout is None or self._layout[0] is not rois:
+            self._layout = (rois, _RoiLayout(rois))
+        layout = self._layout[1]
+        if not layout.blocks:
+            return None
+        stg = self._ensure_staging(layout.width, layout.height)
+        missing: set[Rect] = set()
+        for b, dx, dy in layout.blocks:
+            x0, y0 = off_x + b.x, off_y + b.y
+            if x0 < 0 or y0 < 0 or x0 + b.width > content_w or y0 + b.height > content_h:
+                missing.add(b)  # partly outside the window's picture: as good as not captured
+                continue
+            box = api["D3D11_BOX"](x0, y0, 0, x0 + b.width, y0 + b.height, 1)
+            self._fn_copy_sub(self._context, stg, 0, dx, dy, 0, tex, 0, ctypes.byref(box))
+        mapped = api["D3D11_MAPPED_SUBRESOURCE"]()
+        hr_map = _hresult_u32(self._fn_map(self._context, stg, 0, D3D11_MAP_READ, 0, ctypes.byref(mapped)))
+        if hr_map != S_OK or not mapped.pData:
+            return None
+        try:
+            pitch = int(mapped.RowPitch)
+            size = pitch * (layout.height - 1) + layout.width * 4
+            raw = self._np.frombuffer(ctypes.string_at(mapped.pData, size), dtype=self._np.uint8)
+        finally:
+            self._fn_unmap(self._context, stg, 0)
+        pixels = self._np.lib.stride_tricks.as_strided(
+            raw, shape=(layout.height, layout.width, 4), strides=(pitch, 4, 1), writeable=False
+        )
+        return _RoiPixels(layout, pixels, missing)
 
     def stop(self) -> None:
         if self._fallback is not None:

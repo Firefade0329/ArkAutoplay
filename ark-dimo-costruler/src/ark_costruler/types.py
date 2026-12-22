@@ -77,6 +77,8 @@ class Frame:
     - ``pixels``: NumPy ndarray ``(H, W, 3|4)`` (RGB or BGR), PIL Image, or raw ``bytes``.
     - ``pixel_format``: ``"rgb"``, ``"bgr"``, ``"rgba"``, ``"bgra"``, or ``"callable"``.
     - ``row_sampler``: optional ``(rect: Rect) -> list[RGBPixel]`` shortcut used by synthetic replay.
+    - ``block_sampler``: optional ``(rect: Rect) -> ndarray | None`` returning the ``(H, W, 3|4)`` pixels of
+      a rectangle the backend captured whole (channel order is the backend's own), None when it did not.
     """
 
     width: int
@@ -86,6 +88,7 @@ class Frame:
     pixel_format: str = "rgb"
     row_sampler: Callable[[Rect], list[RGBPixel]] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    block_sampler: Callable[[Rect], Any] | None = None
 
     @property
     def resolution(self) -> Resolution:

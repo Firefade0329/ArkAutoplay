@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from statistics import median
 
-from ark_costruler.core.color import extract_row_rgb, is_orange, row_mean_brightness
+from ark_costruler.core.color import PixelStrip, extract_row_rgb, is_orange, orange_mask, row_mean_brightness
 from ark_costruler.core.pause_button import ButtonState, read_pause_button
 from ark_costruler.types import Frame, PixelRow, Rect
 
@@ -26,6 +26,13 @@ class BattleState:
     is_paused: bool
     # What decided is_paused: "meta", "button", "button_held", "seal_dim", "held", "pause_roi", "none".
     pause_source: str = "meta"
+
+
+def _orange_reds(row: PixelRow) -> list[int]:
+    """The red values of the row's orange pixels."""
+    if isinstance(row, PixelStrip):
+        return row.channels()[0][orange_mask(row)].tolist()
+    return [p[0] for p in row if is_orange(p)]
 
 
 class BattleStateDetector:
@@ -96,7 +103,7 @@ class BattleStateDetector:
         if not in_battle:
             battle_row = extract_row_rgb(frame, self.battle_indicator_roi)
             # Top-center enemy target icon has ~50 vivid orange pixels in battle vs 0 on menus.
-            in_battle = sum(1 for p in battle_row if is_orange(p)) >= 12
+            in_battle = len(_orange_reds(battle_row)) >= 12
 
         if "is_paused" in meta:
             return BattleState(in_battle=in_battle, is_paused=bool(meta["is_paused"]), pause_source="meta")
@@ -116,7 +123,7 @@ class BattleStateDetector:
             if self._button_paused is not None:
                 return BattleState(in_battle=in_battle, is_paused=self._button_paused, pause_source="button_held")
 
-        orange_reds = [p[0] for p in (seal_row or ()) if is_orange(p)]
+        orange_reds = _orange_reds(seal_row or ())
         if orange_reds:
             # Dimmed seal bar (R=126 paused or in side view vs R=252 running)
             is_paused = float(median(orange_reds)) < self.seal_dim_red_threshold

@@ -19,8 +19,9 @@ the box is given as distances from the top-right corner in reference units.
 from __future__ import annotations
 
 from enum import Enum
+from functools import lru_cache
 
-from ark_costruler.core.color import extract_row_rgb
+from ark_costruler.core.color import extract_block, extract_row_rgb
 from ark_costruler.types import Frame, Rect
 
 REF_W, REF_H = 1920.0, 1080.0
@@ -51,6 +52,7 @@ def ui_unit(width: int, height: int, ui_scaler: float) -> float:
     return ref * ui_scaler
 
 
+@lru_cache(maxsize=16)
 def glyph_rows(width: int, height: int, ui_scaler: float) -> tuple[Rect, ...]:
     """One 1-px-tall Rect per scanline of the glyph box (ROI-only backends copy each Rect's centre row)."""
     k = ui_unit(width, height, ui_scaler)
@@ -58,6 +60,15 @@ def glyph_rows(width: int, height: int, ui_scaler: float) -> tuple[Rect, ...]:
     x0, x1 = int(width - left * k), int(width - right * k)
     y0, y1 = int(top * k), int(bottom * k)
     return tuple(Rect(x0, y, x1 - x0, 1) for y in range(y0, y1))
+
+
+@lru_cache(maxsize=16)
+def glyph_box(width: int, height: int, ui_scaler: float) -> Rect:
+    """The box ``glyph_rows`` lists row by row."""
+    rows = glyph_rows(width, height, ui_scaler)
+    if not rows:
+        return Rect(0, 0, 0, 0)
+    return Rect(rows[0].x, rows[0].y, rows[0].width, len(rows))
 
 
 def _within(v: float, lo_hi: tuple[float, float]) -> bool:
@@ -74,23 +85,31 @@ def _half_state(area: float, outer: float, paused_shape) -> ButtonState:
 
 def read_halves(frame: Frame, ui_scaler: float) -> tuple[ButtonState, ButtonState, float] | None:
     """(left half state, right half state, whole normalised area); None when the rows were not captured."""
-    rows = glyph_rows(frame.width, frame.height, ui_scaler)
-    if not rows:
+    box = glyph_box(frame.width, frame.height, ui_scaler)
+    if box.height <= 0:
         return None
-    n = len(rows)
+    n = box.height
     q = n // 4
-    half = rows[0].width // 2
+    half = box.width // 2
     counts = [[0, 0], [0, 0]]  # [side][all, outer]
-    for i, rect in enumerate(rows):
-        row = extract_row_rgb(frame, rect)
-        if len(row) != rect.width:
-            return None
-        outer = i < q or i >= n - q
-        for side, part in ((0, row[:half]), (1, row[rect.width - half:])):
-            c = sum(1 for p in part if min(p[0], p[1], p[2]) > GLYPH_BRIGHT)
-            counts[side][0] += c
-            if outer:
-                counts[side][1] += c
+    block = extract_block(frame, box)
+    if block is not None and block.shape[:2] == (n, box.width):
+        lit = block[..., :3].min(axis=2) > GLYPH_BRIGHT
+        for side, part in ((0, lit[:, :half]), (1, lit[:, box.width - half:])):
+            per_row = part.sum(axis=1)
+            counts[side][0] = int(per_row.sum())
+            counts[side][1] = int(per_row[:q].sum() + per_row[n - q:].sum())
+    else:
+        for i, rect in enumerate(glyph_rows(frame.width, frame.height, ui_scaler)):
+            row = extract_row_rgb(frame, rect)
+            if len(row) != rect.width:
+                return None
+            outer = i < q or i >= n - q
+            for side, part in ((0, row[:half]), (1, row[rect.width - half:])):
+                c = sum(1 for p in part if min(p[0], p[1], p[2]) > GLYPH_BRIGHT)
+                counts[side][0] += c
+                if outer:
+                    counts[side][1] += c
     norm = (ui_unit(frame.width, frame.height, ui_scaler) * 1.5) ** 2
     states = []
     for side, shape in ((0, PAUSED_LEFT), (1, PAUSED_RIGHT)):

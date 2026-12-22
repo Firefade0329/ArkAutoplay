@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from math import ceil
 from statistics import median
 
-from ark_costruler.core.color import extract_row_rgb, is_costbar_white
+from ark_costruler.core.color import PixelStrip, extract_row_rgb, is_costbar_white, white_mask
 from ark_costruler.types import Frame, Rect
 
 
@@ -94,6 +94,12 @@ class CostBarFallback:
 
         # Measure contiguous white bar anchored near the left edge (x=0..3) so stray
         # white HUD sparkles on the right cannot spoof a progress jump.
+        if isinstance(row, PixelStrip):
+            at = white_mask(row).nonzero()[0]
+            if at.size == 0 or at[0] > 4:
+                return 0, total_px
+            cuts = ((at[1:] - at[:-1]) > 3).nonzero()[0]  # 3 dark pixels in a row end the bar
+            return int(at[cuts[0] if cuts.size else -1]) + 1, total_px
         white_px = 0
         seen_white = False
         gap = 0
