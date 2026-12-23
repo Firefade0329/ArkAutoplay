@@ -970,6 +970,45 @@ class NextRound(unittest.TestCase):
         self.assertEqual(calls, [True, False])
         self.assertFalse(self.p.menu.shown)                             # 实战中选单收起
 
+    def test_delete_gives_the_round_up_and_the_next_one_starts_by_itself(self):
+        """打到一半按 Delete：重开点到了就等新的一局、自动从第 1 组打；没点成就标红，要人再点 Auto。"""
+        from types import SimpleNamespace
+        from arkautoplay import cli, restart
+        from arkautoplay.inputs import Abort
+        p = self.p
+
+        def build_run(path, mode, settings, log, status, stop, **kw):
+            self.started.append(mode)
+            ex = SimpleNamespace(clock=p.clock, groups=[], info=dict(self.info), restart_event=None, log=log, idx=0)
+
+            def run():
+                if len(self.started) > 1:
+                    return dict(self.rep)
+                while p.grant is None:                        # 许可是开始以后才给的
+                    time.sleep(0.005)
+                self.assertIn("Delete：自动重启战斗", p._stop_hint())
+                p._restart_pressed()
+                self.assertTrue(ex.restart_event.is_set())
+                return {"result": "停止：按了 Delete：重开这一关", "end": "key_restart", "info": ex.info}
+            ex.run = run
+            return ex, lambda: None
+
+        def click(ex, allowed):
+            self.assertTrue(allowed())
+            self.assertNotIn("Delete", p._stop_hint())        # 已经在重开了，再按不算
+            ex.info["key_restart"] = {"clicked": True}
+
+        def fail(ex, allowed):
+            raise Abort("右上角暂停键认不出来", "step")
+        for effect, state, starts in ((click, "warn", 2), (fail, "error", 1)):
+            with self.subTest(state), self.mock.patch.object(cli, "build_run", build_run), \
+                    self.mock.patch.object(restart, "key_restart", effect):
+                self.started.clear()
+                self.play()
+                self.assertEqual((p.auto_state, p.grant is not None), (state, state == "warn"))
+                self.restart()
+                self.assertEqual(len(self.started), starts)
+
     def test_timer_shift_is_taken_off_when_telling_a_new_round(self):
         """时差调整过（费用尺的计时平移）：认重开时先扣掉，不然开局的第 0 帧读成第 50 帧，就认不出新的一局。"""
         self.play()

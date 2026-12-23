@@ -1238,7 +1238,9 @@ class Panel:
         from arkautoplay import restart
         from arkautoplay.inputs import Abort
         ex = self.ex
-        self.restart_event.clear()                            # 不清的话执行器的急停检查会一直报“按了 Delete”
+        # 从这里起再按 Delete 不算（_restart_armed）：等菜单那 2.5 秒看着没反应，人很容易再按一下，那样会把重开半路作废、菜单留着
+        ex.restart_event = None
+        self.restart_event.clear()
         g = self.grant
         try:
             restart.key_restart(ex, lambda: g is not None and self.grant is g and self.ex is ex and not self._not_same(g))

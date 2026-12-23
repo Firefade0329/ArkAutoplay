@@ -152,13 +152,16 @@ PR #2 的 `--stop-at`、`--exit-at-pause` 只作用于执行器。指定停止�
 
 ### 实战里按 Delete 重开（2026-12-23）
 
+这一节来自 PR #6（合入时补了两处，见 `audits/2026-12-23-pr6.md`）。这里、以及代码和测试注释里写的“用户 2026-12-23”，指 PR 那边提要求的人，“这台电脑”“本机”也是他们的，不是本仓库别处说的“用户”。
+
 用户 2026-12-23 定的做法：Auto 实战里按 Delete，先暂停（判法照出错停下时的 `_last_pause`），点左上角齿轮，等固定时长直接点中间的“重新开始”，不认菜单。不用命令行重开那套菜单判断：这台电脑上它过不了（菜单开着时费用尺一直说在战斗，真机 2026-12-20），用户不要每台电脑都截模板。
 
 - 键：急停看门（`winapi.StopWatcher`）多了 `hot`，按下那一下才算（`_held` 记着松开没有），同样只在游戏或小窗在前台时算；急停已经置位就不管。`Panel._restart_armed`：只在 `mode == "live"`、工作线程在跑、有自动接上的许可、执行器拿着 `Panel.restart_event` 时管用。报轴不发输入（用户定），等下一局时也不管。
 - 停：执行器的 `_check_stop` 看到 `restart_event` 就像急停一样抛 `Abort(…, "key_restart")`，所以哪儿都停得住（拖卡、选人这类成对输入照急停的规矩收尾）。`key_restart` 在 `LAST_PAUSE` 里：停下时游戏在跑，`_last_pause` 立刻补按一次暂停。不在 `GO_ON` 里。
-- 点：`restart.key_restart` 在执行器线程里接着做（`Panel._work`，先清 `restart_event`，不然 `_check_stop` 一直报）。截图看右上角暂停键、时钟要新鲜且在战斗；`_last_pause` 按过就只用 `_settle` 确认停住，不再按（再按就放开了）；还在跑就按一次暂停再确认；认不出暂停键（结算、菜单盖着）不点。点 `checkpoints.gear_point`，等 `MENU_OPEN_S`（2.5 秒：真机按 V 后菜单 1～2 秒才出来），再点 `checkpoints.restart_point`。每一下之前查急停和许可（`_not_same`：窗口、前台、急停看门、区服）。点到了 `Panel._key_restart` 把结束码改成 `battle_over`、`info.key_restart.clicked`，面板照掉耐久重开那样等新的一局（`_restarting`，琥珀色“按了 Delete，重开中”）；没做完就是出错，许可作废。
+- 点：`restart.key_restart` 在执行器线程里接着做（`Panel._work`，先把执行器的 `restart_event` 摘掉：不然 `_check_stop` 一直报；摘掉以后再按 Delete 也不算，等菜单那 2.5 秒看着没反应，人很容易再按，以前那样会半路作废，合入时补的）。截图看右上角暂停键、时钟要新鲜且在战斗；`_last_pause` 按过就只用 `_settle` 确认停住，停住了就不再按（再按就放开了），看得出还在跑（那一下正好碰上游戏卡，漏了）才再按一次（合入时补的）；还在跑就按一次暂停再确认；认不出暂停键（结算、菜单盖着）不点。点 `checkpoints.gear_point`，等 `MENU_OPEN_S`（2.5 秒：真机按 V 后菜单 1～2 秒才出来），再点 `checkpoints.restart_point`。每一下之前查急停和许可（`_not_same`：窗口、前台、急停看门、区服）。点到了 `Panel._key_restart` 把结束码改成 `battle_over`、`info.key_restart.clicked`，面板照掉耐久重开那样等新的一局（`_restarting`，琥珀色“按了 Delete，重开中”）；没做完就是出错，许可作废。
 - 急停键、程序要按的键、游戏键位里有 Delete 时这一局不装（日志写一行）。
 - Auto 开着时状态行写“离开鼠标键盘，P：终止代理，Delete：自动重启战斗”（`Panel._stop_hint`，用户 2026-12-23 定的字）；Delete 不管用的时候（等下一局、没装）不写后半句。
+- 正开着单位菜单、选朝向、拿着卡时也能点齿轮：客户端里点它不看当时在什么状态，都切到系统菜单，打开时游戏自己暂停、收起单位面板（机器码，国服 2.7.81；没实测）。真机截图里这几种画面齿轮都在。
 - 不按 V、只点齿轮：用户说按左上按钮。2026-12-19 本机用模板重开时记过一笔“点设置钮游戏不认”，所以真机先看这一步。
 - 测试：`tests/test_restart.py` 的 `KeyRestart`、`RestartHotkey`、`PanelKeyRestart`（不开视窗）。没在真机上验证。
 

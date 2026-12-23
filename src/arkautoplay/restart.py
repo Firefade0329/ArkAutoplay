@@ -34,6 +34,10 @@ def key_restart(ex, allowed=lambda: True):
         detail.update(frame=r.frame, button=st)
         if ex.info.get("stop_pause_pressed"):                # 停下时 _last_pause 刚按过暂停：只确认，不再按（再按就放开了）
             f, st = ex._settle(time.perf_counter())
+            if st == "running":                              # 那一下游戏没认到（正好卡了一下）：再按一次，不然游戏没人管地跑下去
+                ex.inp.key(ex.s.pause_key)
+                detail["paused_by_key"] = True
+                f, st = ex._settle(time.perf_counter())
             if st != "paused":
                 raise Abort(f"停下时按了暂停，没确认停住（{st}），没有重开", "step")
         elif st == "running" and r.paused is not True:

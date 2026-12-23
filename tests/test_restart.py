@@ -208,6 +208,42 @@ class KeyRestart(unittest.TestCase):
         self.assertEqual([s[:2] for s in self.steps], [(107, 71), (960, 504)])
         self.assertEqual(len(self.settled), 1)
 
+    def test_pause_that_did_not_take_is_pressed_once_more(self):
+        """停下时补按的那一下正好碰上游戏卡，漏了：再按一次再重开；还停不住就不点。"""
+        self.ex.info["stop_pause_pressed"] = True
+        states = ["running", "paused"]
+        self.ex._settle = lambda after, **kw: (1221, states.pop(0))
+        self.R.key_restart(self.ex)
+        self.assertEqual([s if isinstance(s, str) else s[:2] for s in self.steps], [self.ex.s.pause_key, (107, 71), (960, 504)])
+        self.steps.clear()
+        states[:] = ["running", "running"]
+        with self.assertRaises(Abort):
+            self.R.key_restart(self.ex)
+        self.assertEqual(self.steps, [self.ex.s.pause_key])
+
+    def test_pressing_delete_again_while_the_menu_opens(self):
+        """等菜单的 2.5 秒里又按了一下 Delete：不算，照样点中间。"""
+        import threading
+        from arkautoplay import panel
+        ev, grant, pressed = threading.Event(), object(), []
+        me = SimpleNamespace(ex=self.ex, grant=grant, restart_event=ev, _not_same=lambda g: "", worker=object(), mode="live",
+                             log=pressed.append)
+        me._restart_armed = lambda: panel.Panel._restart_armed(me)
+        self.ex.restart_event = ev
+        self.assertTrue(me._restart_armed())
+        ev.set()
+        sleep = self.ex._sleep
+
+        def wait(ms):
+            sleep(ms / 2)
+            if me._restart_armed():                           # 急停看门那条线程就是这样做的
+                panel.Panel._restart_pressed(me)
+            sleep(ms / 2)
+        self.ex._sleep = wait
+        rep = panel.Panel._key_restart(me, {"end": "key_restart", "result": "", "info": self.ex.info})
+        self.assertEqual((rep["end"], pressed), ("battle_over", []))
+        self.assertEqual(len([s for s in self.steps if not isinstance(s, str)]), 2)
+
     def test_paused_game_needs_no_key(self):
         self.button = "paused"
         self.R.key_restart(self.ex)
