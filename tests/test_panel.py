@@ -774,7 +774,7 @@ class NextRound(unittest.TestCase):
         self.p._set_auto("on")
         self.p._poll()
         self.assertEqual(self.p.win.msg_kind, "info")                         # Auto 开着：一直写怎么停（用户 2026-12-22）
-        self.assertEqual(self.p.win.msg_text.cget("text"), "停止代理：按 P，或把鼠标甩到左上角")
+        self.assertEqual(self.p.win.msg_text.cget("text"), "离开鼠标键盘，P：终止代理")
         self.p.worker = object()                                                 # 停在轴里写了备注的暂停：状态行写备注（用户 2026-12-22）
         self.p.status = {"player_pause": True, "pause_note": "等狗进圈再放"}
         self.p._poll()

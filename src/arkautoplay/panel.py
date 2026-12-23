@@ -467,6 +467,11 @@ class Panel:
         return (self.worker is not None and self.mode == "live" and self.grant is not None
                 and ex is not None and getattr(ex, "restart_event", None) is self.restart_event)
 
+    def _stop_hint(self):
+        """Auto 开着时状态行一直写的那句（用户 2026-12-23 定的字）。Delete 这时按了没用（在等下一局、键被占用）就不写它。"""
+        hint = f"离开鼠标键盘，{self.stop_key.upper()}：终止代理"
+        return hint + (f"，{RESTART_KEY.capitalize()}：自动重启战斗" if self._restart_armed() else "")
+
     def _restart_pressed(self):
         if not self.restart_event.is_set():
             self.restart_event.set()
@@ -624,7 +629,7 @@ class Panel:
         if msg is None and note:                              # 停在轴里写了备注的暂停：状态行写备注，第二行写可以主动继续（用户 2026-12-22）
             msg = ("pause", note)
         if msg is None and self.auto_state == "on":           # Auto 开着：状态行一直写怎么停（用户 2026-12-22）
-            msg = ("info", f"停止代理：按 {self.stop_key.upper()}，或把鼠标甩到左上角")
+            msg = ("info", self._stop_hint())
         v = {"auto": self.auto_state, "msg": msg, "collapsed": self.collapsed, "path": self.v_axis.get().strip(),
              "name": Path(self.v_axis.get().strip()).name if self.v_axis.get().strip() else ""}
         running = self.worker is not None

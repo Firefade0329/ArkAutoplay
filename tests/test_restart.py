@@ -310,6 +310,18 @@ class PanelKeyRestart(unittest.TestCase):
         self.assertEqual(rep["end"], "step")
         self.assertEqual(self.P._restarting(rep), "")
 
+    def test_hint_names_delete_only_when_it_works(self):
+        P = self.P.Panel
+        ev = self.me.restart_event
+        me = SimpleNamespace(stop_key="p", worker=object(), mode="live", grant=object(), restart_event=ev,
+                             ex=SimpleNamespace(restart_event=ev))
+        me._restart_armed = lambda: P._restart_armed(me)
+        self.assertEqual(P._stop_hint(me), "离开鼠标键盘，P：终止代理，Delete：自动重启战斗")
+        me.worker = None                                      # 在等下一局
+        self.assertEqual(P._stop_hint(me), "离开鼠标键盘，P：终止代理")
+        me.worker, me.ex.restart_event = object(), None       # Delete 是急停键或游戏键，这一局没装
+        self.assertEqual(P._stop_hint(me), "离开鼠标键盘，P：终止代理")
+
     def test_life_restart_still_recognised(self):
         self.assertEqual(self.P._restarting({"end": "battle_over", "info": {"checkpoints": {"restart_clicked": True}}}), "life")
         self.assertEqual(self.P._restarting({"end": "done", "info": {"key_restart": {"clicked": True}}}), "")
