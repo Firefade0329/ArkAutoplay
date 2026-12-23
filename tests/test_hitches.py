@@ -275,6 +275,31 @@ class SkillNotReady(Whole):
         self.done(r)
         self.assertEqual((Drop.left, r.g.fired), (0, 3))
 
+    def test_waiting_that_ran_too_far_stops_before_the_next_step(self):
+        """等技能时暂停漏了，一下走到第 306 帧，超过允许的 2 帧：同一帧剩下的步不能照发，和超帧一样停下、等下一局（Dot 2026-12-23）。"""
+        class Drop(S.LiveInput):
+            left = 1
+
+            def key_down(self, name, **kw):
+                if name == "space" and Drop.left and self.g.view_at(self.g.vt.now) == "menu":
+                    Drop.left = 0
+                    self.held.add(name)
+                    return
+                super().key_down(name, **kw)
+        axis = SHORT.replace("420 技能 E4", "300 技能 E4")
+        for short, fired in ((1, 1), (400, 0)):               # 多走以后技能好了、没好，都一样
+            with self.subTest(short=short):
+                Drop.left = 1
+                r = self.play(axis, dict(NORMAL, not_ready={1: short}, button_covered=True), inp=Drop)
+                self.assertRegex(r.rep["result"], r"超了 [3-9] 帧（上限 2），同一帧剩下的 1 步不做")
+                self.assertEqual((r.rep["end"], r.g.fired, r.rep["wrong"]), ("late", fired, []))
+                self.assertEqual(r.g.view_at(r.g.vt.now), "plain")
+                self.assertTrue(r.g._frame_at(r.g.vt.now)[1])
+                self.assertNotIn("同一帧后面的步也晚了", r.text)
+        Drop.left = 1                                          # 不限超帧的（简易模式那种）：照做
+        r = self.play(axis, dict(NORMAL, not_ready={1: 1}, button_covered=True, settings=dict(max_late=-1)), inp=Drop)
+        self.assertEqual(r.rep["result"], "完成")
+
     def test_a_direction_still_being_chosen_is_not_an_open_menu(self):
         """朝向怎么也划不上：倍速键一直藏着，下一个技能看不出菜单开没开，不能当成技能没好一直等。"""
         class Never(S.LiveInput):

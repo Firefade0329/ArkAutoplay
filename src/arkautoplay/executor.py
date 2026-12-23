@@ -2101,7 +2101,7 @@ class Executor:
             self._press(key)
             if self._wait_plain(True, SKILL_SEEN_MS) is not False:
                 self.log(f"  技能晚了 {f - start} 帧放出来（第 {f} 帧）：轴上那一帧技力还没好"
-                         + ("；同一帧后面的步也晚了这么多" if self._more and f > start else ""))
+                         + ("；同一帧后面的步也晚了这么多" if self._more and f > start and f - self._target <= ok else ""))
                 return True
         return False
 
@@ -2368,6 +2368,10 @@ class Executor:
                 self._cur, self._target = cur, target
                 for i, st in enumerate(steps):
                     self._more = i + 1 < len(steps)
+                    over = self._cur - target
+                    if i and 0 <= self.s.max_late < over:     # 前一步等技能时多走了（卡了一下、暂停漏了）：和超帧一样停（Dot 2026-12-23）
+                        raise Abort(f"等技能时多走了，超了 {over} 帧（上限 {self.s.max_late}），同一帧剩下的 {len(steps) - i} 步不做，"
+                                    "停下（游戏留在暂停）", "late")
                     self._do(st)
                 cur = self._cur                               # 选中单位时可能走了帧
                 if released:                                  # 子弹时间只算拿取到下一步做完（用户 2026-12-17）

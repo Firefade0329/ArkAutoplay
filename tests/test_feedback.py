@@ -118,6 +118,7 @@ class PackLogs(unittest.TestCase):
             (shots / s).mkdir()
             (shots / s / "120000_stop.png").write_bytes(b"png")
             (shots / s / "120000_stop_clock.json").write_bytes(b"[]")
+            (shots / s / "115900_deploy_7.png").write_bytes(b"png")
             (self.root / "logs" / f"{s}.json").write_bytes(b"{}")
         (shots / "我的截图").mkdir()
         feedback.prune_shots(shots)
@@ -141,10 +142,10 @@ class PackLogs(unittest.TestCase):
         shots = self.root / "shots"
         own = shots / self.new
         own.mkdir()
-        keep = ("101510_cardbar.png", "101511_side.png", "101512_swipe_8.png", "101513_menu_1.png", "101513_restart_menu.png",
+        keep = ("101510_cardbar.png", "101511_side.png", "101512_swipe_8.png", "101512_deploy_12.png", "101513_menu_1.png", "101513_restart_menu.png",
                 "101514_crash.png", "101514_crash_clock.json")
         end = (self.root / "logs" / f"{self.new}.json").stat().st_mtime
-        for name in (*keep, "private.png", "101514_other.json"):
+        for name in (*keep, "private.png", "101514_other.json", "101512_deploy_.png", "101512_deploy_x.png"):
             self.touch(own / name, end)
         for name in ("private.txt", "shot_101510.png", "calib_101511_grid.png", "101512_select_mouse.png"):
             self.touch(shots / name, end)
