@@ -42,6 +42,7 @@ STALE_S = 1.0                 # 时钟这么久没有新读数（游戏最小化
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
+TRANSPARENCY = (0, 10, 15, 20, 30, 40, 50, 60)   # 选单“游戏”里小窗透明度能选的（%）。15 就是原来的 0.85（用户 2026-12-23 要能调）
 RESTART_KEY = "delete"        # Auto 实战里按这个键：停下、暂停、点齿轮、点“重新开始”，新的一局照常接上（用户 2026-12-23）
 
 
@@ -125,6 +126,8 @@ class Panel:
         self.v_slow = tk.BooleanVar(value=cfg.get("slow_drag", False))
         self.v_from = tk.StringVar(value="1")
         self.v_beep = tk.BooleanVar(value=cfg.get("beep", True))
+        clear = cfg.get("transparency", 15)
+        self.v_clear = tk.StringVar(value=f"{clear if clear in TRANSPARENCY else 15}%")
         sel = cfg.get("select")
         self.v_select = tk.StringVar(value=sel if sel in [t for _, t in SELECT_MODES] else SELECT_MODES[0][1])
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
@@ -166,6 +169,8 @@ class Panel:
         for v in (self.v_offset, self.v_beep):                # 报轴的偏移、提示音改了：报轴重新照新的来
             v.trace_add("write", lambda *_a: self._new_watch())
         self.v_smart.trace_add("write", lambda *_a: self._show_speed_note())
+        self.v_clear.trace_add("write", lambda *_a: self._apply_alpha(save=True))   # 只管小窗好不好看，不影响怎么打，许可不作废
+        self._apply_alpha()
         self._show_speed_note()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._start_hotkey()
@@ -192,6 +197,8 @@ class Panel:
         m.combo(r, self.v_ui, ("90", "100"), width=4, readonly=False)
         r = m.row(b)
         m.check(r, "报轴提示音", self.v_beep)
+        m.label(r, "  小窗透明度")
+        m.combo(r, self.v_clear, [f"{v}%" for v in TRANSPARENCY], width=4)
 
         b = m.section("时差调整", opened=True)
         r = m.row(b)
@@ -279,7 +286,8 @@ class Panel:
         """收起时标题右边写这一区现在的设置。"""
         m, sm = self.menu, []
         m.summary("执行", f"从第 {self.v_from.get()} 组")
-        m.summary("游戏", f"{self.v_server.get()} · {self.v_ui.get()}% · 提示音{'开' if self.v_beep.get() else '关'}")
+        m.summary("游戏", f"{self.v_server.get()} · {self.v_ui.get()}% · 提示音{'开' if self.v_beep.get() else '关'}"
+                        f" · 透明 {self.v_clear.get()}")
         shift = self._shift()
         m.summary("时差调整", "没调" if not shift else f"{'+' if shift > 0 else ''}{shift} 帧")
         sm.append(f"偏移 {self.v_offset.get()}")
@@ -361,13 +369,34 @@ class Panel:
         except (OSError, ValueError):
             return {}
 
+    def _clear(self):
+        """选单里选的小窗透明度（%）；不是能选的就当默认 15。"""
+        try:
+            v = int(self.v_clear.get().rstrip("%"))
+        except ValueError:
+            return 15
+        return v if v in TRANSPARENCY else 15
+
+    def _alpha(self):
+        return 1 - self._clear() / 100
+
+    def _apply_alpha(self, save=False):
+        """改了透明度马上生效、记住。实战时选单收着改不了，穿透时照这个透明度（set_click_through）。"""
+        try:
+            self.root.attributes("-alpha", self._alpha())
+        except tk.TclError:
+            pass
+        if save:
+            self._save_cfg()
+
     def _save_cfg(self):
         d = {"axis": self.v_axis.get(), "ui": self._num(self.v_ui, 90), "offset": self._num(self.v_offset, 0),
              "lead_frames": self._num(self.v_lead, 3), "auto_lead": bool(self.v_auto_lead.get()), "auto_side": bool(self.v_auto_side.get()), "select": self.v_select.get(),
              "save_shots": bool(self.v_shots.get()), "slow_drag": bool(self.v_slow.get()), "simple": bool(self.v_simple.get()),
              "stop_key": self.stop_key, "menu_check": self._menu_mode(),
              "beep": bool(self.v_beep.get()), "call_pos": self.call_pos, "smart_speed": bool(self.v_smart.get()),
-             "speed_up": self._num(self.v_speed_up, 60), "speed_back": self._num(self.v_speed_back, 45)}
+             "speed_up": self._num(self.v_speed_up, 60), "speed_back": self._num(self.v_speed_back, 45),
+             "transparency": self._clear()}
         if gamesettings.shared_server() is not None:
             self._legacy_server = None
         if self._legacy_server in gamesettings.SERVER_IDS:
@@ -1175,7 +1204,7 @@ class Panel:
             from arkautoplay import winapi
             self.menu.show(False)                             # 实战中选单收起、小窗鼠标穿透（用户 2026-12-22）
             ph = self._panel_hwnd()
-            if ph and not winapi.set_click_through(ph, True, alpha=self.W.ALPHA, alpha_off=self.W.ALPHA):
+            if ph and not winapi.set_click_through(ph, True, alpha=self._alpha(), alpha_off=self._alpha()):
                 self.log("注意：小窗没能变成鼠标穿透，别让它挡在战场或卡栏上面")
             if not s.again:
                 winapi.bring_to_front(self.hwnd)
@@ -1226,7 +1255,7 @@ class Panel:
         if ph:
             try:
                 from arkautoplay import winapi
-                winapi.set_click_through(ph, False, alpha=self.W.ALPHA, alpha_off=self.W.ALPHA)
+                winapi.set_click_through(ph, False, alpha=self._alpha(), alpha_off=self._alpha())
             except Exception:  # noqa: BLE001
                 pass
         try:
