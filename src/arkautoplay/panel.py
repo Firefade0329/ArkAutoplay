@@ -42,6 +42,17 @@ STALE_S = 1.0                 # 时钟这么久没有新读数（游戏最小化
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
+RESTART_KEY = "delete"        # Auto 实战里按这个键：停下、暂停、点齿轮、点“重新开始”，新的一局照常接上（用户 2026-12-23）
+
+
+def _restarting(rep):
+    """这一局是不是程序点了“重新开始”才结束的：key 是按 Delete，life 是掉耐久，不是给空串。"""
+    if rep.get("end") != "battle_over":
+        return ""
+    info = rep.get("info") or {}
+    if (info.get("key_restart") or {}).get("clicked"):
+        return "key"
+    return "life" if (info.get("checkpoints") or {}).get("restart_clicked") else ""
 
 
 @dataclass
@@ -70,6 +81,7 @@ class Panel:
         cfg = self._load_cfg()
         self.q = queue.Queue()
         self.stop_event = threading.Event()
+        self.restart_event = threading.Event()                # 实战里按 Delete：停下、重开这一关（用户 2026-12-23；restart.key_restart）
         self.hwnd = None
         self.clock = None
         self.ex = None
@@ -411,12 +423,25 @@ class Panel:
             from arkautoplay.winapi import StopWatcher
             self.hotkey = StopWatcher(self.stop_event, key=self.stop_key, log=self.log,
                                       armed=self._armed,
-                                      focus=lambda: {self.hwnd, self.panel_hwnd})
+                                      focus=lambda: {self.hwnd, self.panel_hwnd},
+                                      hot=[(RESTART_KEY, self._restart_armed, self._restart_pressed)])
             self.hotkey.start()
             self._show_hot()
         except Exception as e:  # noqa: BLE001
             self.v_hot.set(f"急停不可用：{e}（不要用实战）")
             self.hotkey = None
+
+    def _restart_armed(self):
+        """Delete 什么时候管用：只在 Auto 实战这一局正在打、手里有自动接下一局的许可时（重开以后要靠它接上）。
+        报轴、演练、等下一局的时候都不管（报轴不发输入，用户 2026-12-23）。"""
+        ex = self.ex
+        return (self.worker is not None and self.mode == "live" and self.grant is not None
+                and ex is not None and getattr(ex, "restart_event", None) is self.restart_event)
+
+    def _restart_pressed(self):
+        if not self.restart_event.is_set():
+            self.restart_event.set()
+            self.log(f"按了 {RESTART_KEY.capitalize()}：停下，重开这一关")
 
     def _armed(self):
         """急停什么时候管用：实战、离线演练在跑，正在启动实战，或者手里有自动接下一局的许可（从点“开始”到作废一直算，
@@ -793,7 +818,7 @@ class Panel:
             return
         end = rep.get("end")
         user = self.stop_event.is_set() or end == "user"
-        restarting = end == "battle_over" and ((rep.get("info") or {}).get("checkpoints") or {}).get("restart_clicked")
+        restarting = _restarting(rep)
         if self.grant is None:                                # 没给许可（没读到键位之类）：这一局停了就是停了
             quiet = user or end in ("done", "battle_over")
             self._set_auto("off" if quiet else "error", None if quiet else self._why(rep, self.ex))
@@ -809,7 +834,7 @@ class Panel:
             if end in ("late", "missed"):
                 self._set_auto("red", self._why(rep, self.ex))
             elif restarting:
-                self._set_auto("warn", "掉耐久，重开中")
+                self._set_auto("warn", "按了 Delete，重开中" if restarting == "key" else "掉耐久，重开中")
             else:
                 self._set_auto("on")
             if self.grant.settings.checkpoints:
@@ -1136,6 +1161,13 @@ class Panel:
             logfile.close()
             return str(e) or type(e).__name__
         self.ex, self.cleanup, self.logfile, self.report_path = ex, cleanup, logfile, report_path
+        self.restart_event.clear()
+        if mode == "live":
+            busy = {k for k in ((self._keys_of(ex) or {}).get("keys") or {}).values() if isinstance(k, str)}
+            if RESTART_KEY in busy | {s.stop_key.lower(), s.pause_key, s.unpause_key, s.skill_key, s.retreat_key}:
+                runlog(f"{RESTART_KEY.capitalize()} 是急停键或游戏里用到的键：这一局按 {RESTART_KEY.capitalize()} 不会重开")
+            else:
+                ex.restart_event = self.restart_event
         runlog({"dry": "离线演练开始（模拟时钟）", "watch": "报轴开始：不发任何输入，重开会自己接上，点“停止”结束",
                 "live": "实战开始" + ("（重开自动接上）" if s.again else "")}[mode])
         self.mode, self.status = mode, {}
@@ -1160,9 +1192,28 @@ class Panel:
     def _work(self):
         try:
             rep = self.ex.run()
+            if rep.get("end") == "key_restart":
+                rep = self._key_restart(rep)
         except BaseException as e:  # noqa: BLE001              # 什么错都要报给面板，不然它一直以为还在跑
             rep = {"result": f"程序出错：{type(e).__name__}: {e}"}
         self.q.put(("done", rep))
+
+    def _key_restart(self, rep):
+        """按 Delete 停下以后（还在执行器线程里）：暂停、点齿轮、点“重新开始”（restart.key_restart）。
+        点到了就当这一局没了（battle_over），面板照常等新的一局、从第 1 组打；中途停下就当出错，要人再点 Auto。"""
+        from arkautoplay import restart
+        from arkautoplay.inputs import Abort
+        ex = self.ex
+        self.restart_event.clear()                            # 不清的话执行器的急停检查会一直报“按了 Delete”
+        g = self.grant
+        try:
+            restart.key_restart(ex, lambda: g is not None and self.grant is g and self.ex is ex and not self._not_same(g))
+            rep.update(end="battle_over", result="按 Delete 重开：已点“重新开始”，等新的一局")
+        except Abort as e:
+            rep.update(end=e.code or "step", result=f"按 Delete 重开没做完：{e}")
+            ex.log(rep["result"])
+        rep.setdefault("info", {})["key_restart"] = ex.info.get("key_restart")
+        return rep
 
     def _finished(self, rep, closing=False):
         """后台线程跑完（或关面板时）收尾。closing=True：面板要关了，线程可能还没真正退出，急停信号保持着不清。"""
@@ -1189,7 +1240,7 @@ class Panel:
         except (OSError, ValueError):
             pass
         self.log(f"结果：{rep.get('result')}（日志在 {self.report_path.parent}）")
-        restarting = rep.get("end") == "battle_over" and (rep.get("info") or {}).get("checkpoints", {}).get("restart_clicked")
+        restarting = _restarting(rep)
         self.aborted = rep.get("result") != "完成" and self.mode != "watch" and not closing and not restarting
         if self.aborted:
             self.log("要把这次的日志发回来：点选单“除错”里的“打包日志”，把生成的 zip 发过来就行")

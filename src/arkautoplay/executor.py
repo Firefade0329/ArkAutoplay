@@ -220,7 +220,7 @@ class StepError(RuntimeError):
     pass
 
 
-LAST_PAUSE = ("", "step", "late", "user", "crash")     # 这样停下的，游戏还在跑就试着暂停一次（_last_pause）
+LAST_PAUSE = ("", "step", "late", "user", "crash", "key_restart")   # 这样停下的，游戏还在跑就试着暂停一次（_last_pause）
 GO_ON = ("done", "battle_over", "late", "missed")   # 这样结束的，面板可以接着等下一局（Abort.code；done 是轴做完了）。别的都要人再点一次“开始”
 OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚要在第几帧露出来（真机 8 次开局都是第 0～2 帧）
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
@@ -303,6 +303,7 @@ class Executor:
         self.log = log
         self.status_cb = status
         self.stop_event = stop_event or threading.Event()
+        self.restart_event = None                           # 面板实战按 Delete 重开（用户 2026-12-23）：置位就像急停一样停下，结束码 key_restart
         self.side_pose = side_pose
         self.side_accepted = side_pose is not None
         self.size = size                                    # (w, h)；有截图时以截图为准
@@ -391,6 +392,8 @@ class Executor:
     def _check_stop(self):
         if self.stop_event.is_set():
             raise Abort(f"急停（{self.s.stop_key.upper()} 键 / 鼠标甩到左上角 / 停止按钮）", "user")
+        if self.restart_event is not None and self.restart_event.is_set():
+            raise Abort("按了 Delete：重开这一关", "key_restart")
 
     def _sleep(self, ms):
         end = time.perf_counter() + ms / 1000.0

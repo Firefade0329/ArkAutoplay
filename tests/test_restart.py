@@ -169,3 +169,147 @@ class RestartArgs(unittest.TestCase):
                     cli.settings_from(call.call_args.args[0])
             cli.main(["run", "x", "--restart-first", "--live"])
             self.assertTrue(cli.settings_from(call.call_args.args[0]).again)
+
+
+class KeyRestart(unittest.TestCase):
+    """面板实战按 Delete（用户 2026-12-23）：暂停、点齿轮、等固定时长、点中间。不认菜单。"""
+
+    def setUp(self):
+        from arkautoplay import restart, vision
+        self.R = restart
+        self.t = VT()
+        for m in (executor, restart):
+            self.enterContext(mock.patch.object(m, "time", self.t))
+        self.button = "running"
+        self.enterContext(mock.patch.object(vision, "pause_state", side_effect=lambda img, hud: (self.button, 600)))
+        self.steps = []
+        inp = mock.Mock(hwnd=12)
+        inp.click.side_effect = lambda x, y: self.steps.append((x, y, self.t.now))
+        inp.key.side_effect = lambda k: self.steps.append(k)
+        inp.stuck.return_value = []
+        clock = SimpleNamespace(latest=lambda: Reading(1220, False, True, "orange_seal", self.t.now))
+        self.ex = executor.Executor(Axis([]), None, clock, inp, size=(1920, 1080), log=lambda *_: None)
+        self.ex.grab = screenshot
+        self.settled = []
+        self.ex._settle = lambda after, **kw: self.settled.append(after) or (1221, "paused")
+
+    def test_running_game_paused_then_gear_then_centre(self):
+        self.R.key_restart(self.ex)
+        pause, gear, centre = self.steps
+        self.assertEqual(pause, self.ex.s.pause_key)
+        self.assertEqual(gear[:2], (107, 71))
+        self.assertEqual(centre[:2], (960, 504))
+        self.assertAlmostEqual(centre[2] - gear[2], self.R.MENU_OPEN_S, delta=0.05)
+        self.assertTrue(self.ex.info["key_restart"]["clicked"])
+
+    def test_already_paused_by_last_pause_is_not_pressed_again(self):
+        self.ex.info["stop_pause_pressed"] = True
+        self.R.key_restart(self.ex)
+        self.assertEqual([s[:2] for s in self.steps], [(107, 71), (960, 504)])
+        self.assertEqual(len(self.settled), 1)
+
+    def test_paused_game_needs_no_key(self):
+        self.button = "paused"
+        self.R.key_restart(self.ex)
+        self.assertEqual(len(self.steps), 2)
+
+    def test_not_in_battle_screen_clicks_nothing(self):
+        self.button = "unknown"
+        with self.assertRaises(Abort):
+            self.R.key_restart(self.ex)
+        self.assertEqual(self.steps, [])
+
+    def test_pause_not_confirmed_clicks_nothing(self):
+        self.ex._settle = lambda after, **kw: (1225, "running")
+        with self.assertRaises(Abort):
+            self.R.key_restart(self.ex)
+        self.assertEqual(self.steps, [self.ex.s.pause_key])
+
+    def test_grant_lost_during_wait_skips_centre(self):
+        calls = []
+        with self.assertRaises(Abort):
+            self.R.key_restart(self.ex, lambda: calls.append(1) or len(calls) < 3)
+        self.assertEqual(len(self.steps), 2)              # 暂停键、齿轮；中间那一下没点
+
+    def test_emergency_stop_during_wait_skips_centre(self):
+        def sleep(ms):
+            self.ex.stop_event.set()
+            self.ex._check_stop()
+        self.ex._sleep = sleep
+        with self.assertRaises(Abort):
+            self.R.key_restart(self.ex)
+        self.assertEqual(len(self.steps), 2)
+
+    def test_restart_event_stops_executor_like_emergency_stop(self):
+        import threading
+        self.ex.restart_event = threading.Event()
+        self.ex._check_stop()
+        self.ex.restart_event.set()
+        with self.assertRaises(Abort) as cm:
+            self.ex._check_stop()
+        self.assertEqual(cm.exception.code, "key_restart")
+        self.assertIn("key_restart", executor.LAST_PAUSE)
+        self.assertNotIn("key_restart", executor.GO_ON)   # 没点成“重新开始”就不接下一局（面板改写成 battle_over 才接）
+
+
+class RestartHotkey(unittest.TestCase):
+    def test_fires_once_per_press_and_only_when_armed(self):
+        import threading
+        fired, armed, down = [], [True], [False]
+        w = winapi.StopWatcher(threading.Event(), key="p", hot=[("delete", lambda: armed[0], lambda: fired.append(1))])
+        with mock.patch.object(winapi, "key_pressed", side_effect=lambda k: down[0]):
+            for d in (False, True, True, True, False, True):
+                down[0] = d
+                w._check_hot()
+            self.assertEqual(len(fired), 2)
+            armed[0] = False
+            for d in (False, True):
+                down[0] = d
+                w._check_hot()
+            self.assertEqual(len(fired), 2)
+            w.event.set()                                   # 急停以后不管
+            armed[0] = True
+            for d in (False, True):
+                down[0] = d
+                w._check_hot()
+            self.assertEqual(len(fired), 2)
+
+
+class PanelKeyRestart(unittest.TestCase):
+    """面板这一边，不开视窗：结束码怎么改写、Auto 认不认得是重开。"""
+
+    def setUp(self):
+        import threading
+        from arkautoplay import panel
+        self.P = panel
+        self.ex = SimpleNamespace(info={}, log=lambda *_: None)
+        self.grant = object()
+        self.me = SimpleNamespace(ex=self.ex, grant=self.grant, restart_event=threading.Event(), _not_same=lambda g: "")
+        self.me.restart_event.set()
+
+    def run_with(self, effect):
+        from arkautoplay import restart
+        with mock.patch.object(restart, "key_restart", side_effect=effect) as kr:
+            rep = self.P.Panel._key_restart(self.me, {"end": "key_restart", "result": "停止：按了 Delete", "info": self.ex.info})
+        return rep, kr
+
+    def test_clicked_becomes_round_over(self):
+        def done(ex, allowed):
+            self.assertFalse(self.me.restart_event.is_set())
+            self.assertTrue(allowed())
+            ex.info["key_restart"] = {"clicked": True}
+        rep, _ = self.run_with(done)
+        self.assertEqual(rep["end"], "battle_over")
+        self.assertEqual(self.P._restarting(rep), "key")
+
+    def test_stopped_midway_is_an_error(self):
+        def fail(ex, allowed):
+            ex.info["key_restart"] = {"gear": True}
+            raise Abort("截不到图", "step")
+        rep, _ = self.run_with(fail)
+        self.assertEqual(rep["end"], "step")
+        self.assertEqual(self.P._restarting(rep), "")
+
+    def test_life_restart_still_recognised(self):
+        self.assertEqual(self.P._restarting({"end": "battle_over", "info": {"checkpoints": {"restart_clicked": True}}}), "life")
+        self.assertEqual(self.P._restarting({"end": "done", "info": {"key_restart": {"clicked": True}}}), "")

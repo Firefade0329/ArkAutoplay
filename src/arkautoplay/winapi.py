@@ -385,14 +385,18 @@ class StopWatcher:
       所以急停键不能和程序要按的键、游戏绑的键相同（cli.stop_key_problem 查）。
     - armed：返回 False 时什么都不管（面板空闲时不响应，也不刷日志）。
     - focus：返回一组窗口句柄；急停键只在这些窗口在前台时算数（切到别的窗口打字不会误停）。鼠标甩到左上角不看前台。
+    - hot：(键名, 管不管用, 按下时调用) 的列表：别的快捷键（面板实战里按 Delete 重开，用户 2026-12-23）。
+      只认按下那一下（松开前不重复），同样只在 focus 的窗口在前台时算数；急停已经置位就不管。
     按键在真游戏前台时能不能读到没实测，docs/真机测试步骤.md 里有一步专门试。"""
 
-    def __init__(self, event, key="p", log=None, armed=None, focus=None):
+    def __init__(self, event, key="p", log=None, armed=None, focus=None, hot=()):
         self.event = event
         self.key = key
         self.log = log
         self.armed = armed
         self.focus = focus
+        self.hot = list(hot)
+        self._held = set()
         self.reason = ""
         self._quit = threading.Event()
         self.thread = threading.Thread(target=self._run, name="stop-watcher", daemon=True)
@@ -423,7 +427,25 @@ class StopWatcher:
                 self.event.set()
                 if self.log:
                     self.log(f"急停：{why}")
+            self._check_hot()
             self._quit.wait(0.015)
+
+    def _check_hot(self):
+        for key, armed, fire in self.hot:
+            try:
+                down = key_pressed(key)
+                if not down:
+                    self._held.discard(key)
+                    continue
+                if key in self._held:
+                    continue
+                self._held.add(key)
+                wins = self.focus() if self.focus is not None else None
+                if not self.event.is_set() and armed() and (not wins or foreground() in wins):
+                    fire()
+            except Exception as e:  # noqa: BLE001（快捷键出错不能连累急停）
+                if self.log:
+                    self.log(f"{key.upper()} 快捷键出错：{e}")
 
     def start(self):
         self.thread.start()

@@ -5,6 +5,58 @@ from arkautoplay import checkpoints, rounds, winapi
 from arkautoplay.executor import OPENING_FRAMES
 from arkautoplay.inputs import Abort
 
+MENU_OPEN_S = 2.5   # Delete 重开：点齿轮后等这么久再点中间。真机按 V 后菜单 1～2 秒才出来（checkpoints.MENU_WAIT_S 的记录）
+
+
+def key_restart(ex, allowed=lambda: True):
+    """面板实战里按 Delete（用户 2026-12-23）：执行器已经像急停一样停下（结束码 key_restart）以后，在同一条线程里重开。
+    先确认在战斗里、游戏停住（还在跑就按一次暂停，判法和出错停下时的 _last_pause 一样：右上角暂停键 + 新鲜的时钟），
+    再点左上角齿轮，等 MENU_OPEN_S 秒，点中间的“重新开始”。用户定的做法：不认菜单，等固定时长直接点。
+    急停、许可失效（窗口、前台、轴）随时停；停下了不补点。新的一局由面板照常认出来，从第 1 组打。"""
+    from arkautoplay import vision as V
+    detail = ex.info["key_restart"] = {}
+
+    def check():
+        ex._check_stop()
+        if not allowed():
+            raise Abort("许可失效（窗口、前台或轴设置变了），没有重开", "step")
+
+    try:
+        check()
+        img = ex._shot()
+        r, now = ex.clock.latest(), time.perf_counter()
+        if img is None:
+            raise Abort("截不到图，没有重开", "step")
+        if r.frame is None or not r.in_battle or now - r.t > ex.s.fresh_s:
+            raise Abort(f"时钟说不在战斗或读数不新鲜（来源 {r.source}），没有重开", "step")
+        h, w = img.shape[:2]
+        st, _ = V.pause_state(img, ex._hud(w, h))
+        detail.update(frame=r.frame, button=st)
+        if ex.info.get("stop_pause_pressed"):                # 停下时 _last_pause 刚按过暂停：只确认，不再按（再按就放开了）
+            f, st = ex._settle(time.perf_counter())
+            if st != "paused":
+                raise Abort(f"停下时按了暂停，没确认停住（{st}），没有重开", "step")
+        elif st == "running" and r.paused is not True:
+            ex.inp.key(ex.s.pause_key)
+            detail["paused_by_key"] = True
+            f, st = ex._settle(time.perf_counter())
+            if st != "paused":
+                raise Abort(f"按了暂停没确认停住（{st}），没有重开", "step")
+        elif st != "paused":
+            raise Abort("右上角暂停键认不出来（结算画面、菜单盖着都会这样），没有重开", "step")
+        check()
+        ui = ex.s.ui_percent
+        ex.inp.click(*checkpoints.gear_point(img, ui))
+        detail["gear"] = True
+        ex.log(f"按了 Delete：第 {r.frame} 帧，游戏停着，点了齿轮，{MENU_OPEN_S} 秒后点“重新开始”")
+        ex._sleep(MENU_OPEN_S * 1000)
+        check()
+        ex.inp.click(*checkpoints.restart_point(img, ui))
+        detail["clicked"] = True
+        ex.log("已点“重新开始”，等新的一局")
+    finally:
+        ex._final_release()
+
 
 def perform(ex, allowed=lambda: True):
     """确认第一张开局印章才算成功。重开期间的任何中断都要原地松开输入。"""
