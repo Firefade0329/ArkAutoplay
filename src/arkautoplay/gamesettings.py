@@ -2,7 +2,9 @@
 
 - 按键：值名以 KEYBOARD_SETTING_V 开头（取版本号最大的），内容是 UTF-8 的 JSON。按玩法分节嵌套，
   形如 {"normalBattle":{"pauseBattle":{"keyId":"keySpace"}, ...}, "arkvent":{...}}，每个功能一个 {"keyId": ...}；
-- 帧率：值名以 common_setting_ 开头，JSON 里 fpsStrategy 0/1/2 = 30/60/120 帧，enableVSync 开着时按显示器刷新率。
+- 帧率：值名以 common_setting_ 开头，JSON 里 fpsStrategy 0/1/2 = 30/60/120 帧，enableVSync 开着时按显示器刷新率；
+- 界面缩放：同一段 JSON 里的 uiScaler，0 = 90%，1 = 100%（同一台电脑上存的是 0，录像里量出来是 90%；1 = 100% 照研究项目
+  核过的界面数据，没在缩放 100% 的电脑上对过注册表）。
 
 位置、值名前缀、字段名、keyId 的写法参考了“明日方舟帧操小助手”（CloudTracey/arknights-frame-assistant，GPL-3.0）
 的说明和代码，这里是自己写的实现，没有复制它的代码。值名后缀（_h 后面的数字）会随游戏版本变，所以按前缀找。
@@ -133,6 +135,12 @@ def parse_fps(text):
     return fps, bool(v and int(v.group(1)) == 1)
 
 
+def parse_ui(text):
+    """同一段 JSON → 界面缩放（0.9～1.0）；没有这一项或者不是数给 None。"""
+    m = re.search(r'"uiScaler"\s*:\s*(-?\d+(?:\.\d+)?)', text or "")
+    return round(0.9 + 0.1 * min(max(float(m.group(1)), 0.0), 1.0), 3) if m else None
+
+
 def _decode(raw):
     if isinstance(raw, bytes):
         return raw.rstrip(b"\x00").decode("utf-8", "replace")
@@ -170,7 +178,7 @@ def _read_prefix(winreg, path, prefix):
 
 def _blank(sid=None, label=None):
     return {"id": sid, "server": label, "keys": dict(DEFAULT_KEYS), "source": {f: "默认" for f in DEFAULT_KEYS},
-            "keys_from_game": False, "all_keys": {}, "fps": None, "vsync": None, "notes": [], "ambiguous": None}
+            "keys_from_game": False, "all_keys": {}, "fps": None, "vsync": None, "ui": None, "notes": [], "ambiguous": None}
 
 
 def _server_info(winreg, sid, label, path, hwnd):
@@ -201,6 +209,7 @@ def _server_info(winreg, sid, label, path, hwnd):
     ctext, _ = _read_prefix(winreg, path, "common_setting_")
     if ctext:
         fps, vsync = parse_fps(ctext)
+        out["ui"] = parse_ui(ctext)
         out["vsync"] = vsync
         if vsync:
             from arkautoplay.winapi import monitor_refresh_rate

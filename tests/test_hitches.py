@@ -460,18 +460,20 @@ class SpeedFromTheClock(unittest.TestCase):
 class ClockThread(unittest.TestCase):
     """SealClock 的后台线程，截图和费用尺是假的。"""
 
-    def run_clock(self, snaps, hz=None):
-        """snaps：每次截图费用尺给的 (来源, 帧, 停着)。返回 (每次截图的时刻, 时钟)。"""
+    def run_clock(self, snaps, hz=None, ck=None, at={}):
+        """snaps：每次截图费用尺给的 (来源, 帧, 停着)。at：第几次截图时做什么。返回 (每次截图的时刻, 时钟, 告诉费用尺的关卡)。"""
         import time
 
         from ark_costruler.config import resolve_profile
-        ck = C.SealClock(log=lambda _: None, hz=hz)
+        ck = ck or C.SealClock(log=lambda _: None)
+        ck.hz = hz
         times, backend, engine = [], mock.Mock(rois=()), mock.Mock()
         backend.last_new_s = 5.0
 
         def grab():
             times.append(time.perf_counter())
             backend.last_new_s += 1.0
+            at.get(len(times), lambda: None)()
             if len(times) >= len(snaps):
                 ck._stop.set()
             return SimpleNamespace(width=1920, height=1080)
@@ -486,17 +488,25 @@ class ClockThread(unittest.TestCase):
         ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
         with mock.patch.object(C.SpeedLook, "read", lambda _s, _f, scale: 2 if scale == 0.9 else None):
             ck._run()
-        return times, ck
+        return times, ck, [c.args for c in engine.clock.use_costbar_only.call_args_list]
 
     def test_reading_carries_speed_and_picture_time(self):
-        times, ck = self.run_clock([("orange_seal", 50, True)] * 3, hz=1000)
+        times, ck, _ = self.run_clock([("orange_seal", 50, True)] * 3, hz=1000)
         self.assertEqual((ck.error, ck.latest().speed, ck.latest().img_t), (None, 2, 8.0))
         self.assertEqual(ck.pictures.last(), 8.0)
+
+    def test_the_stage_is_told_to_the_ruler_on_the_clock_thread(self):
+        """换轴时在界面线程改，时钟线程下一张图起照新的读；没变就不去打扰费用尺（换了会清掉这一局数的帧）。"""
+        ck = C.SealClock(log=lambda _: None, seal_bar=False, ui=1.0)
+        told = self.run_clock([("costbar_fallback", 1, False)] * 9, hz=1000, ck=ck,
+                              at={3: lambda: ck.set_stage(False, 1.0), 6: lambda: ck.set_stage(True)})[2]
+        self.assertEqual(told, [(True, 1.0), (False, None)])
+        self.assertEqual(self.run_clock([("orange_seal", 1, False)] * 3, hz=1000)[2], [])      # 涤墨：什么都不用说
 
     def test_outside_battle_it_looks_less_often(self):
         """不在战斗（主界面、编队、结算）一秒以后放慢到每秒 20 次；一进战斗马上恢复。"""
         with mock.patch.object(C, "IDLE_AFTER_S", 0.05):
-            times, _ = self.run_clock([("idle", None, False)] * 14 + [("orange_seal", 1, False)] * 12)
+            times, _, _ = self.run_clock([("idle", None, False)] * 14 + [("orange_seal", 1, False)] * 12)
         gaps = [b - a for a, b in zip(times, times[1:])]
         self.assertGreater(sorted(gaps[8:12])[1], 0.045)
         self.assertLess(sorted(gaps[-8:])[3], 0.04)

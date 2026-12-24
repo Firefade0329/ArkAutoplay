@@ -95,6 +95,7 @@ class OrangeClock:
         self.lut = self._primary_lut
         self._active_ui_scale_is_alt: bool = False
         self._alt_switch_hits: int = 0
+        self.seal_bar: bool = True  # False: the stage has no seal bar (use_costbar_only)
         self.active_seal_roi: Rect = profile.seal_bar_roi
         self.active_cost_roi: Rect = profile.cost_bar_roi
         self.fsm = DirectionStateMachine(
@@ -182,12 +183,6 @@ class OrangeClock:
 
     @property
     def active_ui_scaler(self) -> float:
-        if self._active_ui_scale_is_alt and self.profile.alt_ui_scale is not None:
-            return self.profile.alt_ui_scale.ui_scaler
-        return self.profile.capture.ui_scaler
-
-    @property
-    def active_ui_scaler(self) -> float:
         """In-game UI scale of the active layout (sizes the pause button)."""
         alt = self.profile.alt_ui_scale
         if self._active_ui_scale_is_alt and alt is not None:
@@ -223,6 +218,22 @@ class OrangeClock:
         self.cursor_subpixel.enabled = (not self._active_ui_scale_is_alt) and self._primary_subpixel_enabled
         self.cursor_subpixel.reset()
         self._alt_switch_hits = 0
+
+    def use_costbar_only(self, on: bool, ui_scaler: float | None = None) -> None:
+        """Tell the clock whether the stage lacks the seal bar (every stage but the 涤墨 one).
+
+        With ``on`` the seal row is never looked at: scenery at the same height can be orange (an LS-4 lamp was
+        locked onto for whole battles). The seal bar is also what reveals the in-game UI scale, so the caller has
+        to say it; ``None`` keeps the current layout.
+        """
+        if on and ui_scaler is not None and self.profile.alt_ui_scale is not None:
+            alt = abs(ui_scaler - self.profile.alt_ui_scale.ui_scaler) < abs(ui_scaler - self.profile.capture.ui_scaler)
+            if alt != self._active_ui_scale_is_alt:
+                self._apply_ui_scale(alt)
+                self.reset_battle()
+        if on == self.seal_bar:
+            self.seal_bar = not on
+            self.reset_battle()
 
     def install_lut(self, lut: SealBarLUT) -> None:
         """Hot-swap LUT (e.g. immediately after on-device self-calibration)."""
@@ -317,7 +328,7 @@ class OrangeClock:
 
         Backends that copy single scanlines may leave the cue rows out while this is False.
         """
-        return self.solver.current_total_frame is None or self.solver.direction_open
+        return self.seal_bar and (self.solver.current_total_frame is None or self.solver.direction_open)
 
     def _direction_hint(self, frame: Frame) -> Direction | None:
         """Rising/falling from the bar's look, read only while the anchor's branch is unproven."""
@@ -367,10 +378,11 @@ class OrangeClock:
             is_native_resolution(frame.resolution)
             and frame.resolution == self.profile.native_resolution
         )
+        seal_ok = native_ok and self.seal_bar
 
         candidates: list[int] = []
         seal_row = []
-        if native_ok:
+        if seal_ok:
             seal_row = extract_row_rgb(frame, self.active_seal_roi)
             candidates = extract_candidates(
                 seal_row,
@@ -458,16 +470,17 @@ class OrangeClock:
             self._cb_disturbed_in_pause = False
             self._paused_wrap = None
 
-        if native_ok and candidates:
+        if candidates:
             self._seen_valid_fill_this_battle = True
 
-        master = native_ok and self._seen_valid_fill_this_battle and (state.in_battle or self._flash_at_trough())
+        master = seal_ok and self._seen_valid_fill_this_battle and (state.in_battle or self._flash_at_trough())
         if not master:
             if self._seen_valid_fill_this_battle:
                 self._solver_unseen_s += max(0.0, dt_s)
             cb = self.costbar.read(frame)
             self.latest_frame = cb.estimated_subframe
-            reason = "non_native_resolution" if not native_ok else "seal_not_seen_yet"
+            reason = ("non_native_resolution" if not native_ok else
+                      "seal_not_seen_yet" if self.seal_bar else "no_seal_bar_on_this_stage")
             return ClockReading(
                 total_frame=self.latest_frame,
                 source=ClockSource.COSTBAR_FALLBACK,

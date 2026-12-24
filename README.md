@@ -71,6 +71,7 @@
 - 挨得近的几步没有提前的低音，先暂停再慢慢做：暂停时“现在”不会走掉。
 - 它只管到点提醒，不知道你做没做成。重开就从头报。圆点不是青色时先别照着做，暂停核对一下。
 - 游戏时间和费用尺对不上时，在选单“时差调整”里按上下箭头调秒和帧（和费用尺的 ±1s、±1f 一样），“归零”把现在算第 0 帧，“复原”回到归零以前。调的是时间，不是轴：轴写 3 秒 25 帧，你把时间调到 3 秒 25 帧，就该做那一步了。
+- 涤墨以外的关也能报：轴里写上 `关卡: 1-7`（写关卡号就行）。这些关没有印章条，时间照费用条算：费用满了、费用条被挡住、不是 1 秒回 1 费的关，时间不准。**没在真机上试过。**
 - 它不碰键盘鼠标，所以急停键这时不管用。
 
 ---
@@ -178,6 +179,7 @@ Auto 的颜色：
 ## 致谢
 
 - 计时用的是队友的“印章费用尺”（ark-dimo-costruler），基于 ZeroAd-06/ArknightsCostBarRuler。两份许可证见源码目录 `ark-dimo-costruler/` 下的 `LICENSE` 和 `LICENSE-ArknightsCostBarRuler`。打包时分别附上 `LICENSE-ark-dimo-costruler.txt` 和 `LICENSE-ArknightsCostBarRuler.txt`。
+- 各关的地图数据来自 yuanyan3060/Arknights-Tile-Pos（MIT），打包时附上 `LICENSE-Arknights-Tile-Pos.txt`。
 - 步进按法、暂停中选中单位的做法、游戏设置在注册表里的位置，参考了开源工具“明日方舟帧操小助手”（CloudTracey/arknights-frame-assistant，GPL-3.0）。本工具只借鉴了做法，没有复制它的代码。
 
 ## 自己改代码

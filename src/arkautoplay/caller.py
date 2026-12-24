@@ -20,6 +20,7 @@ from dataclasses import replace
 from arkautoplay import __version__
 from arkautoplay import axis as AX
 from arkautoplay.bar import BarTracker
+from arkautoplay import stages
 from arkautoplay.rounds import FrameTrack
 
 ROWS = 7                            # 一共列几步（有哪一组比这还多，就照那一组的步数列）
@@ -164,7 +165,7 @@ class Caller:
             raise SystemExit(f"轴只有 {self.total} 组，没有第 {self.first + 1} 组")
         self.groups = self.groups[self.first:]
         self.rows = max([ROWS] + [len(shown_items(items)) for _, items in self.groups]) + DONE_ROWS
-        self.track = FrameTrack()
+        self.track = FrameTrack(stages.clock_cycle(axis.level_id))
         self.shift = 0                                        # 费用尺的计时平移（时差调整）：认新的一局时先扣掉（用户 2026-12-22）
         self.round = 0
         self.called = self.warned = -1                        # 这一局报到第几组、预告到第几组（只往前走，新的一局才清）
@@ -198,7 +199,8 @@ class Caller:
         return rows[:self.rows], idx
 
     def _say(self, event, frame):
-        unsure = "" if self.track.sure else "。**没把握**：时间可能差 40 秒的整数倍，和费用尺对一下；不对就从下一局开始看"
+        unsure = "" if self.track.sure else (f"。**没把握**：时间可能差 {self.track.cycle // 30} 秒的整数倍，"
+                                             "和费用尺对一下；不对就从下一局开始看")
         if event in ("new", "guess"):
             self.round += 1
             self.log(f"新的一局（这次开始报轴以来第 {self.round} 局），从第 {self.first + 1} 组报起{unsure}")

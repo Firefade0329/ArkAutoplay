@@ -68,9 +68,10 @@ def build(name, script, windowed, info):
 
 
 def copy_licenses(out):
-    """费用尺及其上游的许可声明都随副本分发。"""
+    """费用尺及其上游、关卡数据的许可声明都随副本分发。"""
     shutil.copy2(RULER / "LICENSE", out / "LICENSE-ark-dimo-costruler.txt")
     shutil.copy2(RULER / "LICENSE-ArknightsCostBarRuler", out / "LICENSE-ArknightsCostBarRuler.txt")
+    shutil.copy2(SRC / "arkautoplay" / "data" / "LICENSE-Arknights-Tile-Pos.txt", out / "LICENSE-Arknights-Tile-Pos.txt")
 
 
 def main():

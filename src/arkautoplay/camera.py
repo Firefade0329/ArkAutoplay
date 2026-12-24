@@ -22,7 +22,6 @@ ADAPT_FROM, ADAPT_TO = 9.0 / 16.0, 3.0 / 4.0
 ADAPT_TO_POS = np.array([0.0, -1.4, -2.8])
 SIDE_POS = np.array([-0.75, -0.5, -1.0])
 SIDE_YAW = -10.0
-CAMERA_VIEWS = ((0.0, -4.81, -7.76), (0.0, -5.60, -8.92), (0.0, -5.08, -8.04), (0.0, -6.10, -9.78), (0.0, -7.96, -12.58))
 
 
 def rot(yaw, pitch, roll):

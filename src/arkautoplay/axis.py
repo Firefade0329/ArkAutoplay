@@ -224,10 +224,10 @@ GRID_MODS = {
 
 
 def _stage_height(level_id):
-    from arkautoplay.paths import stage_file
+    from arkautoplay import stages
     try:
-        return int(json.loads(stage_file(level_id).read_text(encoding="utf-8"))["height"])
-    except (OSError, ValueError, KeyError):
+        return int(stages.load(level_id)["height"])
+    except ValueError:
         return 8
 
 
@@ -294,7 +294,11 @@ def _header(line, ax, names):
     if key in ("格子写法", "时间写法") and ax.steps:
         raise AxisError(f"“{key}:”要写在所有步骤前面（它前面的步骤已经按默认写法读了）")
     if key == "关卡":
-        ax.level_id = val
+        from arkautoplay import stages
+        try:
+            ax.level_id = stages.resolve(val)
+        except ValueError as e:
+            raise AxisError(str(e)) from None
     elif key == "卡栏":
         ax.bar = [names.resolve(v) for v in re.split(r"[\s,，、]+", val) if v]
     elif key == "召唤":

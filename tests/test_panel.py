@@ -915,6 +915,56 @@ class NextRound(unittest.TestCase):
             look()
             self.assertEqual(len(calls), n)                      # 等下一局：换了窗口由许可那边的核对管
 
+    def test_picking_one_of_several_games(self):
+        """多开：选单里列出每个游戏窗口，选了就用它、切到前面；它关了就回到自动。正在打的时候不换。"""
+        from arkautoplay import winapi
+        alive, connected, front = {11, 22}, [], []
+        with self.mock.patch.object(self.P.Panel, "connect", lambda s: connected.append(s._find_game())), \
+                self.mock.patch.object(winapi, "game_windows", lambda unity=False: sorted(alive)), \
+                self.mock.patch.object(winapi, "find_game_window", lambda unity=False: min(alive)), \
+                self.mock.patch.object(winapi, "client_rect", lambda h: (0, 0, 1920, 1080)), \
+                self.mock.patch.object(winapi, "window_title", lambda h: "明日方舟"), \
+                self.mock.patch.object(winapi, "window_pid", lambda h: h if h in alive else None), \
+                self.mock.patch.object(winapi, "bring_to_front", front.append):
+            self.assertEqual(self.p._find_game(), 11)
+            self.assertEqual(list(self.p._windows()), ["1：明日方舟 1920×1080", "2：明日方舟 1920×1080"])
+            self.p.v_window.set("2：明日方舟 1920×1080")
+            self.p.choose_window()
+            self.assertEqual((connected, front, self.p.picked), ([22], [22], 22))
+            self.p.worker = object()                             # 正在打：不换，选单上写回原来选的
+            self.p.v_window.set("1：明日方舟 1920×1080")
+            self.p.choose_window()
+            self.p.worker = None
+            self.assertEqual((self.p.picked, self.p.v_window.get()), (22, "2：明日方舟 1920×1080"))
+            alive.discard(22)
+            self.assertEqual((self.p._find_game(), self.p.v_window.get()), (11, self.P.AUTO_WINDOW))
+            self.p.v_window.set("1：明日方舟 1920×1080")
+            self.p.choose_window()
+            self.p.v_window.set(self.P.AUTO_WINDOW)
+            self.p.choose_window()
+            self.assertIsNone(self.p.picked)
+
+    def test_the_clock_is_told_which_stage_the_axis_is_for(self):
+        """换成别的关的轴：时钟不看印章条、照游戏设置里的界面缩放读，读不到用选单里填的；换回涤墨照旧。"""
+        from arkautoplay import cli
+        told, ui = [], [1.0]
+        self.p.clock.set_stage = lambda *a: told.append(a)
+        with self.mock.patch.object(cli, "game_ui", lambda *_a: ui[0]):
+            text = self.axis.read_text(encoding="utf-8")
+            self.p.check_axis()
+            self.assertEqual((told[-1], self.p.track.cycle), ((True, None), 1200))
+            self.axis.write_text("关卡: LS-4\n卡栏: 桃金娘\n5s00 部署 桃金娘 4,2 右\n", encoding="utf-8")
+            self.assertIsNotNone(self.p.check_axis(), self.p.axis_errs)
+            self.assertEqual((told[-1], self.p.track.cycle, self.p.watch.track.cycle), ((False, 1.0), 30, 30))
+            ui[0] = None
+            self.p.v_ui.set("90")
+            self.assertEqual(told[-1], (False, 0.9))
+            self.axis.write_text(text, encoding="utf-8")
+            self.p.check_axis()
+            self.assertEqual((told[-1], self.p.track.cycle), ((True, None), 1200))
+        self.p._poll()
+        self.assertIn("这一关没有印章条", self.log())
+
     def test_stale_clock_is_not_shown_as_reliable(self):
         """截图停更（游戏最小化了）时时钟还给旧帧：圆点灰，列表不写还有多久，不能标成可靠的青色。"""
         from arkautoplay import window as W

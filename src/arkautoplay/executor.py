@@ -47,6 +47,7 @@ from arkautoplay.clock import Reading, raw_frame
 from arkautoplay.hud import Hud
 from arkautoplay.inputs import Abort
 from arkautoplay.logtext import Detail
+from arkautoplay.stages import has_seal_bar
 
 
 
@@ -581,7 +582,7 @@ class Executor:
                     self.s.ui_percent = v * 100
                     self.learned = False
         elif (r.source == "costbar_fallback" and not self._no_seal_said and r.frame >= NO_SEAL_FRAMES
-              and "crisis" in (self.axis.level_id or "")):
+              and has_seal_bar(self.axis.level_id)):
             self._no_seal_said = True
             self.log(f"注意：已经第 {r.frame} 帧了还没读到印章条，一直在按费用条估帧——画面分辨率、界面缩放不对时会这样，"
                      "帧可能不准，界面缩放也认不出来（照你填的算）")
@@ -650,7 +651,7 @@ class Executor:
         """时钟锁定后：记下来源。界面缩放、“一直没读到印章条”的提醒在 _note_seal（第一次读到印章条时）。"""
         self.info["clock_source"] = r.source
         self.log(Detail(f"时钟锁定：第 {r.frame} 帧，来源 {r.source}"))
-        if r.source == "costbar_fallback" and "crisis" in (self.axis.level_id or ""):
+        if r.source == "costbar_fallback" and has_seal_bar(self.axis.level_id):
             if r.note == "seal_not_seen_yet":                 # 开局头几帧印章条还没显示出来：正常，随后自己换成印章条
                 self.log(Detail("  开局这一下印章条还没显示出来，先按费用条读；印章条一出来时钟自己换过去（每段运行的来源记在明细的 run_segments 里）"))
             else:

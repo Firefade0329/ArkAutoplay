@@ -61,7 +61,3 @@ def work_dir(*parts):
     p = work_root().joinpath(*parts)
     p.mkdir(parents=True, exist_ok=True)
     return p
-
-
-def stage_file(level_id):
-    return DATA / "stages" / f"{level_id}.json"

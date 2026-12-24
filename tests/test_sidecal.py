@@ -10,7 +10,7 @@ from arkautoplay import camera as CAM  # noqa: E402
 from arkautoplay import sidecal as SC  # noqa: E402
 from arkautoplay import vision as V  # noqa: E402
 from arkautoplay.hud import Hud  # noqa: E402
-from arkautoplay.paths import stage_file  # noqa: E402
+from arkautoplay import stages  # noqa: E402
 
 GREEN = (28, 49, 19)
 
@@ -29,7 +29,7 @@ def render(stage, w, h, pose, tiles, shrink=0.88):
 
 class SideCalTest(unittest.TestCase):
     def setUp(self):
-        self.stage = CAM.Stage.load(stage_file("level_crisis_v2_05-01"))
+        self.stage = CAM.Stage(stages.load("level_crisis_v2_05-01"))
 
     def check(self, w, h, truth, occupied, panel=True):
         tiles = sorted(self.stage.deploy_tiles("RANGED") - set(occupied))

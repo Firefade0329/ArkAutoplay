@@ -24,12 +24,12 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from arkautoplay import axis as AX
-from arkautoplay import gamesettings
+from arkautoplay import gamesettings, stages
 from arkautoplay.caller import left_text, time_text
 from arkautoplay.checkpoints import Checkpoints, DIMO, parse_groups
 from arkautoplay.logtext import Detail, shown
 from arkautoplay.paths import DATA, work_dir
-from arkautoplay.rounds import FrameTrack
+from arkautoplay.rounds import CYCLE, FrameTrack
 
 # “暂停中直接点”（click）不再列：游戏目前不支持，暂停时点不中单位（用户 2026-12-09）。以前选过它的配置会回到默认的触摸注入；
 # 哪天游戏支持了，命令行的 --select click 还留着。
@@ -42,6 +42,7 @@ STALE_S = 1.0                 # 时钟这么久没有新读数（游戏最小化
 STOP_KEY_SUGGEST = ("P", "O", "L", "K", "J", "H", "M", "N", "B", "T", "R", "U", "I", "F12")
 SERVER_CHOICES = (("auto", "自动"), ("cn", "国服/B服"), ("tc", "繁中服"), ("jp", "日服"), ("kr", "韩服"), ("en", "国际服"))
 MENU_MODES = (("warn", "只记日志（默认）"), ("stop", "觉得不对就停"), ("off", "不截图"))   # 和命令行 --menu-check 一一对应
+AUTO_WINDOW = "自动"          # 选单“游戏窗口”没选时：只开着一个游戏就用它，开着几个用找到的第一个
 TRANSPARENCY = (0, 10, 15, 20, 30, 40, 50, 60)   # 选单“游戏”里小窗透明度能选的（%）。15 就是原来的 0.85（用户 2026-12-23 要能调）
 RESTART_KEY = "delete"        # Auto 实战里按这个键：停下、暂停、点齿轮、点“重新开始”，新的一局照常接上（用户 2026-12-23）
 
@@ -84,6 +85,7 @@ class Panel:
         self.stop_event = threading.Event()
         self.restart_event = threading.Event()                # 实战里按 Delete：停下、重开这一关（用户 2026-12-23；restart.key_restart）
         self.hwnd = None
+        self.picked = None                                    # 开着几个游戏时人选的窗口；None 是自动
         self.clock = None
         self.ex = None
         self.worker = None
@@ -133,6 +135,7 @@ class Panel:
         self.stop_key = str(cfg.get("stop_key") or "p").strip().lower()
         self.v_stop = tk.StringVar(value=self.stop_key.upper())
         self._legacy_server = cfg.get("server") if gamesettings.shared_server() is None else None
+        self.v_window = tk.StringVar(value=AUTO_WINDOW)
         self.v_server = tk.StringVar(value=self._server_label(gamesettings.chosen_server(self._legacy_server)))
         mc = cfg.get("menu_check")
         self.v_menu_check = tk.StringVar(value=next((t for k, t in MENU_MODES if k == mc), MENU_MODES[0][1]))
@@ -166,6 +169,8 @@ class Panel:
                   self.v_smart, self.v_speed_up, self.v_speed_back):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
         self.v_axis.trace_add("write", lambda *_a: self.v_points.set(""))
+        for v in (self.v_ui, self.v_server):
+            v.trace_add("write", lambda *_a: self._tell_clock())
         for v in (self.v_offset, self.v_beep):                # 报轴的偏移、提示音改了：报轴重新照新的来
             v.trace_add("write", lambda *_a: self._new_watch())
         self.v_smart.trace_add("write", lambda *_a: self._show_speed_note())
@@ -189,6 +194,11 @@ class Panel:
         m.spin(r, self.v_from, 1, 9999, width=5)
 
         b = m.section("游戏")
+        r = m.row(b)
+        m.label(r, "游戏窗口")
+        cb = m.combo(r, self.v_window, [AUTO_WINDOW], width=28)
+        cb.configure(postcommand=lambda cb=cb: cb.configure(values=[AUTO_WINDOW, *self._windows()]))
+        cb.bind("<<ComboboxSelected>>", lambda _e: self.choose_window())
         r = m.row(b)
         m.label(r, "区服")
         cb = m.combo(r, self.v_server, [t for _, t in SERVER_CHOICES], width=8)
@@ -420,6 +430,60 @@ class Panel:
     def _server_label(sid):
         return next((t for k, t in SERVER_CHOICES if k == sid), SERVER_CHOICES[0][1])
 
+    @staticmethod
+    def _windows():
+        """现在开着的游戏窗口：{选单里写的: hwnd}。"""
+        from arkautoplay import winapi
+        out = {}
+        for i, h in enumerate(winapi.game_windows(unity=True), 1):
+            try:
+                w, hgt = winapi.client_rect(h)[2:]
+            except OSError:
+                continue
+            out[f"{i}：{winapi.window_title(h)} {w}×{hgt}"] = h
+        return out
+
+    def choose_window(self):
+        """开着几个游戏时选用哪一个：选了就把那个窗口切到前面，看得见是不是它。只管这次打开程序。"""
+        from arkautoplay import winapi
+        if self.worker is not None:
+            self.log("正在跑，打完再换窗口")
+            self.v_window.set(next((k for k, h in self._windows().items() if h == self.picked), AUTO_WINDOW))
+            return
+        self.picked = self._windows().get(self.v_window.get())
+        if self.picked is None:
+            self.v_window.set(AUTO_WINDOW)
+        else:
+            winapi.bring_to_front(self.picked)
+        self.connect()
+
+    def _find_game(self, unity=False):
+        """人选了窗口就用它；它关了，或者没选，就自动找。"""
+        from arkautoplay import winapi
+        if self.picked is not None:
+            if winapi.window_pid(self.picked) is not None:
+                return self.picked
+            self.picked = None
+            self.v_window.set(AUTO_WINDOW)
+        return winapi.find_game_window(unity=unity)
+
+    def _clock_stage(self):
+        """现在这条轴的关卡该怎么读钟：(有没有印章条, 界面缩放)。没载入轴当涤墨。涤墨的界面缩放由时钟自己认；
+        别的关先看游戏设置，读不到才用选单里填的。"""
+        if stages.has_seal_bar(self.axis.level_id if self.axis is not None else DIMO):
+            return True, None
+        from arkautoplay.cli import game_ui
+        from arkautoplay.hud import ui_factor
+        return False, game_ui(self.hwnd, gamesettings.chosen_server(self._legacy_server)) or ui_factor(self.v_ui.get())
+
+    def _tell_clock(self):
+        tell = getattr(self.clock, "set_stage", None)
+        if tell is not None:
+            tell(*self._clock_stage())
+        cycle = stages.clock_cycle(self.axis.level_id if self.axis is not None else DIMO)
+        if cycle != self.track.cycle:
+            self.track = FrameTrack(cycle)
+
     def choose_server(self):
         """面板上选了区服：记到费用尺那里（只记这一份，用户 2026-12-18）。"""
         sid = next((k for k, t in SERVER_CHOICES if t == self.v_server.get()), "auto")
@@ -525,7 +589,7 @@ class Panel:
         except Exception as e:  # noqa: BLE001
             self.log(f"连接失败：{e}")
             return
-        hwnd = winapi.find_game_window()
+        hwnd = self._find_game()
         if not hwnd:
             if self.worker is None and self.hwnd is not None:   # 游戏关了：旧窗口和时钟作废（审计 F10）
                 if self.clock is not None:
@@ -552,12 +616,13 @@ class Panel:
             return
         self.hwnd = hwnd
         self.log(f"找到游戏窗口：画面 {w}×{h}")
-        self.clock = SealClock(hwnd=hwnd, log=self.log)
+        seal_bar, ui = self._clock_stage()
+        self.clock = SealClock(hwnd=hwnd, log=self.log, seal_bar=seal_bar, ui=ui)
         self.clock.start()
 
     def _changed_game(self):
         """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
-        self.track = FrameTrack()
+        self.track = FrameTrack(self.track.cycle)
         self._revoke("换了游戏窗口或者时钟重新连过")
 
     def _follow_game(self):
@@ -568,7 +633,7 @@ class Panel:
             return
         self._next_follow = now + FOLLOW_S
         from arkautoplay import winapi
-        game = winapi.find_game_window(unity=True)            # 只跟游戏窗口：标题带“明日方舟”的网页开开关关不用理
+        game = self._find_game(unity=True)                    # 只跟游戏窗口：标题带“明日方舟”的网页开开关关不用理
         gone = self.hwnd is not None and winapi.window_pid(self.hwnd) is None
         if game != self.hwnd and (game is not None or gone):
             self.connect()
@@ -803,7 +868,8 @@ class Panel:
         if event != "new" or g is None or g.waiting_since is None or self.worker is not None:
             return
         if not self.track.sure:
-            self._revoke("像是新的一局，可上一局停在 40 秒的整数倍附近，分不清是不是关了暂停菜单", error=True)
+            self._revoke("像是新的一局，可" + ("上一局停在 40 秒的整数倍附近" if self.track.cycle == CYCLE else "这一关没有印章条")
+                         + "，分不清是不是关了暂停菜单", error=True)
             return
         why = self._not_same(g)
         if why:
@@ -949,6 +1015,7 @@ class Panel:
         except (AX.AxisError, OSError, SystemExit) as e:
             self.log(f"轴读不了：{e}")
             self.axis, self.axis_errs = None, [f"轴读不了：{e}"]
+            self._tell_clock()
             self._new_watch()
             return None
         errs, _ = check_axis(ax, stage, names, simple=bool(self.v_simple.get()))
@@ -958,6 +1025,9 @@ class Panel:
             self.log("问题：" + e)
         if not errs:
             self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
+            if not stages.has_seal_bar(ax.level_id):
+                self.log("注意：这一关没有印章条，时间按费用条算（1 秒回 1 费才对得上）。费用满了、费用条被挡住的时候不准；"
+                         "Auto 在涤墨以外的关还没验证过")
         if not errs and ax.groups():
             if check_points and self.v_mode.get() == "live" and self.v_points.get().strip():
                 groups = ax.groups()
@@ -973,6 +1043,7 @@ class Panel:
         self.axis, self.axis_errs = (ax if not errs else None), ["问题：" + e for e in errs[:ERRS_SHOWN]]
         if len(errs) > ERRS_SHOWN:
             self.axis_errs.append(f"……一共 {len(errs)} 条，全的看日志（选单“除错 → 看日志”）")
+        self._tell_clock()
         self._new_watch()
         return self.axis
 

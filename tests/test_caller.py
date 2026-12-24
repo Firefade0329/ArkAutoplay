@@ -133,6 +133,21 @@ class Rounds(unittest.TestCase):
             self.assertEqual(last[-1], frame + 89)
             self.assertNotIn(True, [f is not None and f > frame + 89 for f, _ in got])
 
+    def test_without_a_seal_bar_the_menu_loses_whole_costs_not_40_seconds(self):
+        """没有印章条的关：关掉菜单费用尺从 0 重新数，只剩一费里走到哪儿。游戏在菜单里是停着的，所以接回原来那一帧，不能加 1200。"""
+        for frame in (162, 462, 1199, 2475):
+            s = Script()
+            run = lambda sec, a: s._add(sec, lambda x: Reading(int(a + x * 30 + 1e-6), False, True, "costbar_fallback", s.t))
+            run(4, frame - 119).out(10)
+            run(8, frame % 30)
+            for cycle, ok in ((30, True), (1200, False)):
+                tr, got = FrameTrack(cycle), []
+                for r in s.rows:
+                    got.append(tr.feed(r))
+                if ok:
+                    self.assertEqual([e for _, e in got if e], ["join", "lost", "back"], frame)
+                self.assertEqual(got[-1][0] == frame + 239, ok, (frame, cycle, got[-1]))
+
     def test_restart_counts_from_zero_whatever_the_old_frame_was(self):
         for old in (6, 75, 2390, 4916):
             tr, ev = FrameTrack(), []

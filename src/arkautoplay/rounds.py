@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 CYCLE = 1200                        # 印章条一圈多少帧
+COST_CYCLE = 30                     # 没有印章条的关只读费用条：一费多少帧（1 秒回 1 费）
 OUT_S = 3.0                         # 费用尺明确说不在战斗、一直这么久，才可能是新的一局
 ZERO_FRAMES = 2                     # 第 0～2 帧都算“在开局”
 ZERO_S = 0.8                        # 开局要一直站住这么久（真的开局至少 1.42 秒，剩下的时间够程序开始跑；断开过的那次先站了 0.50 秒）
@@ -82,9 +83,11 @@ class FrameTrack:
 
     feed 返回 (帧, 事件)。事件：new 看着它开局的新一局；guess 没看到开局，可帧和原来那一局怎么也对不上（多半是新的一局，也可能是结算
     画面上假的数，sure 总是 False）；back 接回原来那一局；join 第一次接上（半路开始看）；lost 刚刚读不准了；"" 没事。
-    sure：这次接上有没有把握。False 时帧可能差整圈（40 秒的倍数），或者分不清是不是新的一局。"""
+    sure：这次接上有没有把握。False 时帧可能差整圈（40 秒的倍数），或者分不清是不是新的一局。
+    cycle：关掉暂停菜单以后，费用尺读到的帧和原来的差几圈，一圈多少帧（没有印章条的关是一费）。"""
 
-    def __init__(self):
+    def __init__(self, cycle=CYCLE):
+        self.cycle = cycle
         self.rounds = RoundWatch()
         self.frame = None                                     # 最后一次读准的帧
         self.t = None
@@ -98,8 +101,8 @@ class FrameTrack:
     def feed(self, r):
         if self.rounds.feed(r):
             # 第一次开局就停在 0～2 帧时，关菜单回原帧也满足开局判据。
-            near = self.frame is not None and self.frame >= CYCLE - NEAR_CYCLE and \
-                min(self.frame % CYCLE, -self.frame % CYCLE) <= NEAR_CYCLE
+            near = self.frame is not None and self.frame >= self.cycle - NEAR_CYCLE and \
+                min(self.frame % self.cycle, -self.frame % self.cycle) <= NEAR_CYCLE
             return self._sync(r, 0, "new", not (near or self._at_start))
         ok = r.in_battle and r.frame is not None and r.frame >= 0
         if ok and r.source == "orange_seal" and r.frame > ZERO_FRAMES:
@@ -125,8 +128,9 @@ class FrameTrack:
         if r.source != "fake" and held < need:
             return None, ""
         if self.frame is None:
-            return self._sync(r, 0, "join", r.source == "fake" or r.frame <= CYCLE // 2)
-        base = max(0, -((r.frame + BACK_SLACK - self.frame) // CYCLE)) * CYCLE       # 加几圈才不比原来的帧小
+            return self._sync(r, 0, "join", r.source == "fake" or r.frame <= self.cycle // 2)
+        # 加几圈才不比原来的帧小。一圈很短时要照刚读回来那一刻算：等它站稳的这几秒里已经走过好几圈了
+        base = max(0, -(((r.frame if self.cycle == CYCLE else c[1]) + BACK_SLACK - self.frame) // self.cycle)) * self.cycle
         if r.frame + base <= self._reach(self.frame, self.t, r.t):
             still = c[1] + base - self.frame <= BACK_SLACK    # 一读回来就是原来停着的位置：开关菜单就是这样
             return self._sync(r, base, "back", still or c[0] - self.t <= SHORT_LOST_S)

@@ -18,9 +18,11 @@ from pathlib import Path
 from arkautoplay import __version__
 from arkautoplay import axis as AX
 from arkautoplay import camera as CAM
+from arkautoplay import stages
+from arkautoplay.hud import ui_factor
 from arkautoplay.logtext import Detail
 from arkautoplay.names import Names
-from arkautoplay.paths import DATA, stage_file, work_dir
+from arkautoplay.paths import work_dir
 
 
 def _out(p, default_name):
@@ -33,11 +35,10 @@ def _load_axis(path, names):
 
 
 def load_stage(level_id):
-    p = stage_file(level_id)
-    if not p.exists():
-        have = ", ".join(x.stem for x in (DATA / "stages").glob("*.json"))
-        raise SystemExit(f"没有关卡 {level_id} 的几何数据（现有：{have}）。别的关卡要先用开发者工具生成，见 DEVELOPMENT.md。")
-    return CAM.Stage.load(p)
+    try:
+        return CAM.Stage(stages.load(level_id))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
 
 
 def side_pose_file():
@@ -283,7 +284,7 @@ def cmd_convert(a):
     names = Names.default()
     ax = AX.load(a.src, names)
     if a.level:
-        ax.level_id = a.level
+        ax.level_id = load_stage(a.level).level_id
     if getattr(a, "support", None):
         ax.support = names.resolve(a.support)
     dropped = {}                                               # 游戏不让选朝向的卡：丢掉写了的朝向
@@ -464,16 +465,26 @@ def cmd_shot(a):
     return 0
 
 
-def make_clock(kind, hwnd=None, fpd=None, log=print):
+def game_ui(hwnd, server="auto"):
+    """游戏设置里的界面缩放（0.9～1.0，注册表）；读不到给 None。"""
+    from arkautoplay import gamesettings
+    try:
+        return gamesettings.read(hwnd, server).get("ui")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def make_clock(kind, hwnd=None, fpd=None, log=print, level_id=stages.DIMO, ui=None):
     from arkautoplay import clock as CK
     if kind == "http":
         return CK.HttpClock()
-    return CK.SealClock(profile="auto", backend="auto", hwnd=hwnd, frames_per_dp=fpd, log=log)
+    return CK.SealClock(profile="auto", backend="auto", hwnd=hwnd, frames_per_dp=fpd, log=log,
+                        seal_bar=stages.has_seal_bar(level_id), ui=ui)
 
 
 def cmd_clock(a):
     hwnd = a.session.hwnd if a.session else (_find_window() if a.clock == "seal" else None)
-    ck = make_clock(a.clock, hwnd, a.fpd)
+    ck = make_clock(a.clock, hwnd, a.fpd, print, load_stage(a.level).level_id, game_ui(hwnd, chosen_server()) if hwnd else None)
     ck.start()
     t_end = time.time() + a.seconds
     last = None
@@ -790,13 +801,18 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
     _, _, w, h = winapi.client_rect(hwnd)
     info["window"] = [w, h]
     apply_game_settings(settings, hwnd, log, info, strict=(mode == "live"))
+    if mode != "restart" and not stages.has_seal_bar(ax.level_id):     # 涤墨由时钟认出来（Executor._note_seal），别的关照游戏设置
+        ui = game_ui(hwnd, settings.server)
+        if ui and abs(ui * 100 - settings.ui_percent) > 0.5:
+            log(f"注意：游戏设置里界面缩放是 {ui * 100:.0f}%，填的是 {settings.ui_percent:g}%；按 {ui * 100:.0f}% 算")
+            settings.ui_percent = round(ui * 100, 1)
     if (w, h) not in NATIVE_SIZES:
         log(f"注意：游戏画面是 {w}×{h}，不是 1920×1080 或 2560×1440。印章费用尺只有这两套配置，"
             "时钟多半读不准（会退回费用条，要给 --fpd 每费帧数）。建议把游戏调成这两种分辨率之一")
     try:
         ck = clock
         if ck is None:
-            ck = make_clock(clock_kind, hwnd, fpd, log)
+            ck = make_clock(clock_kind, hwnd, fpd, log, ax.level_id, ui_factor(settings.ui_percent))
             ck.start()
             cleanup.append(ck.stop)
         if mode == "watch":
@@ -1109,11 +1125,11 @@ def cmd_select_test(a):
                  server=a.server or chosen_server())
     apply_game_settings(s, hwnd, print)
     watcher = start_stop_watcher(stop, s, hwnd, print)
-    ck = make_clock(a.clock, hwnd, None)
+    ck = make_clock(a.clock, hwnd, None, print, stage.level_id, ui_factor(s.ui_percent))
     ck.start()
     g = Grabber(hwnd).start()
     inp = inputs.PcInput(hwnd, armed=True, stop_event=stop)
-    ex = Executor(AX.Axis(steps=[], level_id=a.level), stage, ck, inp, g.grab, s, Names.default(), print, stop_event=stop,
+    ex = Executor(AX.Axis(steps=[], level_id=stage.level_id), stage, ck, inp, g.grab, s, Names.default(), print, stop_event=stop,
                   size=(w, h), shots_dir=work_dir("shots"))
     try:
         if a.select == "touch":
@@ -1270,7 +1286,7 @@ def main(argv=None, *, session=None):
     p = sub.add_parser("convert", help="把轴（引擎 JSON / CSV / 文本）转成文本格式")
     p.add_argument("src")
     p.add_argument("-o", "--out")
-    p.add_argument("--level", help="关卡 id（默认 level_crisis_v2_05-01）")
+    p.add_argument("--level", help="关卡，如 1-7 或 level_main_01-07（默认涤墨 level_crisis_v2_05-01）")
     p.add_argument("--support", help="助战干员的名字（借来的那个）：卡栏草稿里把它排在自己的干员后面，并写进“助战:”一行")
     p = sub.add_parser("map", help="画格子示意图（--shot 给截图时叠格线）")
     p.add_argument("--level", default="level_crisis_v2_05-01")
@@ -1302,6 +1318,7 @@ def main(argv=None, *, session=None):
     p.add_argument("--seconds", type=float, default=60)
     p.add_argument("--clock", default="seal", choices=("seal", "http"), help="seal = 内置印章费用尺；http = 读已开着的尺子 exe")
     p.add_argument("--fpd", type=int, help="非涤墨关卡退回费用条时，每费多少帧")
+    p.add_argument("--level", default=stages.DIMO, help="打的是哪一关（1-7、LS-4……）。只有涤墨有印章条，别的关读费用条")
     p = sub.add_parser("run", help="执行轴：默认报轴（只提示，不发输入），--dry 离线演练，--live 实战")
     p.add_argument("axis")
     p.add_argument("--live", action="store_true", help="实战：真的发键鼠")

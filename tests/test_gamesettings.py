@@ -53,6 +53,14 @@ class Parse(unittest.TestCase):
                          ("f", "space", "v", "tab", "w"))
 
 
+class UiScale(unittest.TestCase):
+    def test_ui_scale_is_read_from_the_same_setting(self):
+        from arkautoplay.gamesettings import parse_ui
+        for text, want in (('{"fpsStrategy": 2, "uiScaler": 0.0}', 0.9), ('{"uiScaler":1.0}', 1.0), ('{"uiScaler": 0.5}', 0.95),
+                           ('{"fpsStrategy": 2}', None), ("", None), (None, None)):
+            self.assertEqual(parse_ui(text), want, text)
+
+
 class StopKey(unittest.TestCase):
     def setUp(self):
         from arkautoplay.executor import Settings

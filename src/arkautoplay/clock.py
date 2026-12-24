@@ -137,9 +137,10 @@ class Pictures:
 
 
 class SealClock:
-    """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。"""
+    """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。
+    seal_bar：这一关有没有印章条（只有涤墨有）；没有就只读费用条，ui 是游戏的界面缩放（0.9 / 1.0，没有印章条时认不出来，要告诉它）。"""
 
-    def __init__(self, profile="auto", backend="auto", hwnd=None, frames_per_dp=None, hz=None, log=print):
+    def __init__(self, profile="auto", backend="auto", hwnd=None, frames_per_dp=None, hz=None, log=print, seal_bar=True, ui=None):
         self.profile_name = profile
         self.backend_name = backend
         self.hwnd = hwnd
@@ -154,6 +155,11 @@ class SealClock:
         self.error = None
         self.engine = None
         self.life_probe = None
+        self._stage = (bool(seal_bar), ui)
+
+    def set_stage(self, seal_bar, ui=None):
+        """换了关卡或者界面缩放：时钟线程下一张图起照新的读。"""
+        self._stage = (bool(seal_bar), ui)
 
     def _window_profile(self):
         """profile 是 auto、知道窗口时：按窗口客户区大小挑 pc_1440p / pc_1080p（和费用尺 _auto_select_pc_profile 一样的规则）。
@@ -224,10 +230,14 @@ class SealClock:
             else:
                 look = None
         idle_since = None                                     # 从什么时候起不在战斗：在菜单里慢点看，省占用
+        stage = (True, None)                                  # 费用尺现在照哪种关卡读
         try:
             while not self._stop.is_set():
                 t0 = time.perf_counter()
                 try:
+                    if self._stage != stage:
+                        stage = self._stage
+                        self.engine.clock.use_costbar_only(not stage[0], stage[1])
                     probe = self.life_probe
                     want = (probe, bool(cue_rows) and self.engine.clock.wants_direction_cue)
                     if rows and want != active:
