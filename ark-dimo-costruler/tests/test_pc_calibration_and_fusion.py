@@ -25,7 +25,7 @@ from ark_costruler.core.engine import RulerEngine
 from ark_costruler.core.fusion import DualSourceFuser
 from ark_costruler.core.lut import PERIOD_FRAMES, SealBarLUT, nominal_fill_px_for_oc
 from ark_costruler.core.solver import MonotonicSolver
-from ark_costruler.types import Direction, Frame, Rect, Resolution
+from ark_costruler.types import ClockSource, Direction, Frame, Rect, Resolution
 
 
 class TestPc1080pEmpiricalCalibration(unittest.TestCase):
@@ -556,6 +556,13 @@ class TestPc1080pEmpiricalCalibration(unittest.TestCase):
                 row_sampler=_sampler,
             )
 
+        # Away from the trough nothing changes: seal and HUD gone together reads the DP bar at once (between battles that
+        # is what clears a garbage seal lock off a loading screen, so the next battle is still recognised)
+        away = RulerEngine(profile, SyntheticSealReplayBackend(), auto_load_local_lut=True).clock
+        for i, raw_right in enumerate((600, 601, 602)):
+            away.tick(_make_frame(i / 60.0, raw_right, 100))
+        self.assertEqual(away.tick(_make_frame(3 / 60.0, 0, 100, battle_hud=False)).source, ClockSource.COSTBAR_FALLBACK)
+
         # Auto-switch to UI100 on 2 ticks near peak, then walk into falling -> trough -> Cycle 1
         t = 0.0
         dt = 1.0 / 60.0
@@ -582,7 +589,9 @@ class TestPc1080pEmpiricalCalibration(unittest.TestCase):
             r_flash = clock.tick(_make_frame(t, 0, 122, battle_hud=False))
             # Must NOT reset battle during transient <300ms flash!
             self.assertTrue(r_flash.in_battle)
-            self.assertIsNotNone(r_flash.total_frame)
+            # ... and must keep the seal frame instead of the DP-bar estimate (46 here; 660 -> 165 on a real PC)
+            self.assertIn(r_flash.total_frame - r_zero.total_frame, (0, 1, 2))
+            self.assertNotEqual(r_flash.source, ClockSource.COSTBAR_FALLBACK)
 
         # Next tick: raw_right=1 (raw=3 -> oc=3) must seamlessly continue Cycle 1 (NOT re-lock!)
         t += dt
@@ -593,9 +602,13 @@ class TestPc1080pEmpiricalCalibration(unittest.TestCase):
 
         # Genuine exit out of battle (> 0.30s dark) must reset cleanly to IDLE
         r_exit = r_c1
+        seen = []
         for _ in range(20):
             t += dt
             r_exit = clock.tick(_make_frame(t, 0, 0, battle_hud=False))
+            seen.append(r_exit.source)
+        self.assertEqual(seen.index(ClockSource.IDLE), 11)
+        self.assertGreaterEqual(seen.count(ClockSource.COSTBAR_FALLBACK), 5)  # callers notice the end by these
         self.assertFalse(r_exit.in_battle)
         self.assertEqual(r_exit.note, "out_of_battle")
 

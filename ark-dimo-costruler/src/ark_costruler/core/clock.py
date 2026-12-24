@@ -28,6 +28,11 @@ PAUSED_PLATEAU_ASSIST_S = 0.25
 # relearn the DP-bar px/frame rate afterwards instead of bridging with the old one.
 RATE_FORGET_PAUSE_S = 0.5
 
+# How long a picture that stops looking like a battle still counts as one at the empty trough (see _flash_at_trough).
+# Both limits: the trough itself is 3 battle frames (0.1 s), and a fast sampler must keep some DP-bar ticks before IDLE.
+FLASH_HOLD_TICKS = 6
+FLASH_HOLD_S = 0.11
+
 # Slow motion (0.2x bullet time, 1/8 speed): one seal pixel can span 2 logic frames and neither the
 # cursor cue (disabled below 1440p) nor the slow DP bar may move inside it. When recent seal commits
 # show a steady slow cadence, the plateau's next frame starts exactly one period after its first
@@ -343,6 +348,18 @@ class OrangeClock:
             )
         return reading
 
+    def _flash_at_trough(self) -> bool:
+        """First half of the out-of-battle debounce, with the seal bar about to be (or being) empty anyway: keep riding it.
+
+        The leak flash tints the enemy icon red. When that hits the empty trough (battle frame 660, 1860, ...) the DP-bar
+        estimate used to come out for those ticks (660 -> 165 on a real PC, 2026-12-24) and callers took it for a new battle.
+        Only at the trough: on loading screens between battles the seal can lock onto garbage, and the DP bar taking over
+        is what gets rid of it. A genuine exit still reads the DP bar in the second half and goes IDLE at the same tick.
+        """
+        if self.latest_frame is None or self._out_of_battle_ticks > FLASH_HOLD_TICKS or self._out_of_battle_s > FLASH_HOLD_S:
+            return False
+        return (self.latest_frame + self.lut.entry_offset + 6) % self.lut.period_frames <= 9
+
     def _tick(self, frame: Frame) -> ClockReading:
         """Advance the clock by one captured frame and return the authoritative reading."""
         hz, dt_s = self._estimate_hz_and_dt(frame.timestamp_s)
@@ -444,7 +461,7 @@ class OrangeClock:
         if native_ok and candidates:
             self._seen_valid_fill_this_battle = True
 
-        master = native_ok and state.in_battle and self._seen_valid_fill_this_battle
+        master = native_ok and self._seen_valid_fill_this_battle and (state.in_battle or self._flash_at_trough())
         if not master:
             if self._seen_valid_fill_this_battle:
                 self._solver_unseen_s += max(0.0, dt_s)

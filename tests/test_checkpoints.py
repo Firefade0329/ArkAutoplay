@@ -31,7 +31,8 @@ def screenshot(lost=0, w=1920, ui=90, h=None):
     if lost:
         def box(left, top, right, bottom, col):
             img[round(top*k):round(bottom*k), w//2+round(left*k):w//2+round(right*k)] = col
-        box(277, 21, 372, 42.7, (164, 0, 0))
+        box(277, 21, 372, 43.4, (100, 17, 18))                # 真画面上边这一道是半透明的，不是一刀切（1440p 录像量的）
+        box(277, 22.6, 372, 43.4, (164, 0, 0))
         box(286, 24, 302, 39, 255)
         box(331, 30, 338, 33, 255)
         box(344, 25, 344 + 4 * lost, 38, 255)
@@ -94,7 +95,7 @@ class CheckpointVision(unittest.TestCase):
         for img in (bad, good, bad, good):
             see(img)
         self.assertFalse(probe.lost)
-        for img in (bad, bad, good, good):                    # 红标过一阵会消失，看到过就算
+        for img in (bad, bad, good, good):                    # 看到过就算
             see(img)
         self.assertTrue(probe.lost)
 
