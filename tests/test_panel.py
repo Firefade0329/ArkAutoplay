@@ -673,7 +673,7 @@ class NextRound(unittest.TestCase):
 
     def test_requested_restart_is_not_a_failure_dialog(self):
         self.rep = {"result": "停止：已点重新开始", "end": "battle_over",
-                    "info": {"checkpoints": {"restart_clicked": True}}}
+                    "info": {"checkpoints": {"loss_at": 660}, "key_restart": {"clicked": True}}}
         self.play()
         self.assertFalse(self.p.aborted)
         self.assertNotIn("要把这次的日志发回来", self.log())
@@ -993,12 +993,12 @@ class NextRound(unittest.TestCase):
             ex.run = run
             return ex, lambda: None
 
-        def click(ex, allowed):
+        def click(ex, allowed, why):
             self.assertTrue(allowed())
             self.assertNotIn("Delete", p._stop_hint())        # 已经在重开了，再按不算
             ex.info["key_restart"] = {"clicked": True}
 
-        def fail(ex, allowed):
+        def fail(ex, allowed, why):
             raise Abort("右上角暂停键认不出来", "step")
         for effect, state, starts in ((click, "warn", 2), (fail, "error", 1)):
             with self.subTest(state), self.mock.patch.object(cli, "build_run", build_run), \

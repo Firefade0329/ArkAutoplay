@@ -330,7 +330,7 @@ class PanelKeyRestart(unittest.TestCase):
         return rep, kr
 
     def test_clicked_becomes_round_over(self):
-        def done(ex, allowed):
+        def done(ex, allowed, why):
             self.assertFalse(self.me.restart_event.is_set())
             self.assertTrue(allowed())
             ex.info["key_restart"] = {"clicked": True}
@@ -339,7 +339,7 @@ class PanelKeyRestart(unittest.TestCase):
         self.assertEqual(self.P._restarting(rep), "key")
 
     def test_stopped_midway_is_an_error(self):
-        def fail(ex, allowed):
+        def fail(ex, allowed, why):
             ex.info["key_restart"] = {"gear": True}
             raise Abort("截不到图", "step")
         rep, _ = self.run_with(fail)
@@ -358,6 +358,18 @@ class PanelKeyRestart(unittest.TestCase):
         me.worker, me.ex.restart_event = object(), None       # Delete 是急停键或游戏键，这一局没装
         self.assertEqual(P._stop_hint(me), "离开鼠标键盘，P：终止代理")
 
-    def test_life_restart_still_recognised(self):
-        self.assertEqual(self.P._restarting({"end": "battle_over", "info": {"checkpoints": {"restart_clicked": True}}}), "life")
+    def test_life_restart_goes_the_same_way(self):
+        from arkautoplay import restart
+        self.ex.info["checkpoints"] = {"loss_at": 660}
+        def done(ex, allowed, why):
+            self.assertEqual(why, "掉耐久")
+            ex.info["key_restart"] = {"clicked": True}
+        with mock.patch.object(restart, "key_restart", side_effect=done):
+            self.me.ex.run = lambda: {"end": "life_restart", "result": "停止", "info": self.ex.info}
+            self.me._key_restart = lambda rep: self.P.Panel._key_restart(self.me, rep)
+            self.me.q = mock.Mock()
+            self.P.Panel._work(self.me)
+        rep = self.me.q.put.call_args[0][0][1]
+        self.assertEqual((rep["end"], self.P._restarting(rep)), ("battle_over", "life"))
         self.assertEqual(self.P._restarting({"end": "done", "info": {"key_restart": {"clicked": True}}}), "")
+

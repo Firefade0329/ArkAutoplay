@@ -14,8 +14,6 @@ from arkautoplay.paths import setup_ruler_path
 setup_ruler_path()
 
 DIMO = "level_crisis_v2_05-01"
-REVIEW_MARGIN = 12  # 距执行器按暂停的触发点至少留出这些游戏帧。二倍速时 12 帧约 200 毫秒。
-REVIEW_GAP_S = 0.25
 MENU_WAIT_S = 4.0  # 打开菜单后最多等这么久认出重开菜单。真机按 V 后菜单 1～2 秒才出来，原来的 1.8 秒等不到（2026-12-20）
 
 
@@ -31,51 +29,48 @@ def parse_groups(text, count):
     return groups
 
 
-class LifeProbe:
-    """耐久红字中心在屏幕中线右约 178 个参考单位。只取几行，遮挡、缺笔不猜。"""
+class LossBadge:
+    """掉耐久时画面上方、耐久数字右边的红标（盾牌、叉、−N）。只看固定几行的颜色，不认数字（用户 2026-12-24）。
+    826 张实机截图：有红标的 20 张底色都是 (164, 0, 0)，没有红标的一张都不像。红标过一阵会消失，所以每张画面都看，看到过就记住。"""
+
+    RED = (164, 0, 0)
+    ROWS = (22.6, 31.6, 41.2, 14.5, 49.5)                     # 参考单位：红标里的上、中、下三行，和贴着它外面的上下两行
+    NEED = 2                                                  # 连着几张画面都像才算（隔约 17 毫秒一张），一闪而过的不算
 
     def __init__(self, w, h, ui):
         from ark_costruler.types import Rect
 
         self.size, self.ui = (w, h), ui
         k = Hud(w, h, ui).k
-        x0 = w // 2 + round(165 * k)
-        width = round(27 * k)
-        self.rows = tuple(Rect(x0, round(y*k), width, 1) for y in (35, 39, 45, 49, 52, 56))
-        self.cols = (np.arange(width) + x0 - w // 2) / k - 178.5
+        x0 = w // 2 + round(290 * k)
+        self.rows = tuple(Rect(x0, int(y * k), round(70 * k), 1) for y in self.ROWS)
+        self.hits = 0
+        self.lost = False                                     # 时钟线程写，执行器线程读
 
     def sample(self, frame):
-        """时钟的同一张画面，只读小块。切换 UI 缩放时上一张缓存可能没有这些行。"""
+        """时钟的同一张画面，只读小块。切换 UI 缩放时上一张缓存可能没有这些行：不算。"""
         from ark_costruler.core.color import extract_row_rgb
 
-        if (frame.width, frame.height) != self.size:
-            return None
-        rows = [extract_row_rgb(frame, roi) for roi in self.rows]
-        if any(len(row) != self.rows[0].width for row in rows):
-            return None
-        return self._digit(rows)
+        seen = False
+        if (frame.width, frame.height) == self.size:
+            rows = [extract_row_rgb(frame, roi) for roi in self.rows]
+            seen = all(len(row) == self.rows[0].width for row in rows) and self._badge(rows)
+        self.hits = self.hits + 1 if seen else 0
+        if self.hits >= self.NEED:
+            self.lost = True
+        return seen
 
     def read(self, img):
         if img is None or img.shape[:2] != self.size[::-1]:
-            return None
-        return self._digit([img[r.y, r.x:r.right] for r in self.rows])
+            return False
+        return self._badge([img[r.y, r.x:r.right] for r in self.rows])
 
-    def _digit(self, rows):
-        r, g, b = np.asarray([list(row) for row in rows], dtype=np.int32).transpose(2, 0, 1)
-        red = (r > 104) & (100*r > 132*g) & (100*r > 127*b)
-        if not red.any(axis=1).all() or red[:, abs(self.cols) > 11].any():
-            return None
-        # 上下各看一笔，区分 3 的右弧、2 的左下斜笔和 1 的竖线。
-        left, mid, right = [red[:, mask].any(axis=1) for mask in
-                            (self.cols < -4, abs(self.cols) <= 3.5, self.cols > 4)]
-        if left[1] and right[1] and not mid[1] and mid[2] and mid[5]:
-            if right[3] and not left[3] and left[4] and right[4] and not mid[4]:
-                return 3
-            if left[4] and not right[4] and left[5] and right[5] and not right[3]:
-                return 2
-        if mid.all() and not right.any() and not left[2:].any() and red[2:].sum(axis=1).max() <= len(self.cols)*0.27:
-            return 1
-        return None
+    def _badge(self, rows):
+        px = np.asarray([list(row) for row in rows], dtype=np.int32)
+        red = (abs(px - self.RED) <= (30, 40, 40)).all(axis=2).mean(axis=1)
+        white = (px[1].min(axis=1) > 200).mean()              # 中间那行压着白色的盾牌和数字
+        # 上下两行几乎全红、中间红底白字，外面两行不红（整片发红的特效不算）
+        return bool(min(red[0], red[2]) >= 0.7 and red[1] >= 0.3 and white >= 0.03 and red[3:].max() <= 0.1)
 
 
 def gear_point(img, ui):
@@ -123,28 +118,25 @@ def restart_visible(img, ui):
 
 
 class Checkpoints:
-    """一次实战一份。只在等待、组间检查，不打断拖卡、选人或步进的成对输入。"""
+    """一次实战一份。最后一个检查点以前看到掉耐久的红标就停下重开：和按 Delete 一样，执行器每次查急停时顺便看（check），
+    停下以后由面板点“重新开始”（restart.key_restart）。"""
 
     def __init__(self, ex, allowed, notify, attempt):
         self.ex, self.allowed, self.notify = ex, allowed, notify
         self.last = ex.s.checkpoints[-1]
         self.until = ex.target_of(ex.groups[self.last - 1][0])
         self.probe = None
-        self.full_at = None
-        self.last_sample = None
-        self.next_review = 0.0
-        self._failed_key = None
-        self._retry_at = self._retry_gap = 0.0
         self.detail = ex.info["checkpoints"] = dict(attempt=attempt, until=self.until, reached=[])
 
+    def _watch(self):
+        self.probe = self.ex.clock.life_probe = LossBadge(*self.ex._wh(), self.ex.s.ui_percent)
+
     def start(self, start):
-        ex = self.ex
         if start >= self.last:
-            ex.log("已过最后一个检查点，本局不再主动重开")
+            self.ex.log("已过最后一个检查点，本局不再主动重开")
             return
-        self.probe = LifeProbe(*ex._wh(), ex.s.ui_percent)
-        ex.clock.life_probe = self.probe
-        ex.log(f"第 {self.detail['attempt']} 局，第 {self.last} 组前监看耐久。先要读到 3 才判漏")
+        self._watch()
+        self.ex.log(f"第 {self.detail['attempt']} 局，第 {self.last} 组前监看掉耐久（画面上方的红标）")
 
     def stop(self):
         if self.probe is not None and self.ex.clock.life_probe is self.probe:
@@ -159,74 +151,42 @@ class Checkpoints:
             self.stop()
         self.detail["reached"].append(dict(group=group, frame=frame))
         msg = f"第 {self.detail['attempt']} 局，已到第 {group} 组"
-        if self.full_at is None:
-            msg += "，未确认过耐久 3"
         if final:
             msg += "。本局不再主动重开，继续照轴打"
         self.ex.log(msg)
         self.notify(msg)
 
-    def _usable(self, r):
-        return (r.in_battle and r.source == "orange_seal" and r.frame is not None
-                and 0 <= r.frame < self.until and time.perf_counter() - r.t <= self.ex.s.fresh_s)
-
-    def _room(self, r, trigger):
-        # 读数是截图时的。按执行器允许的最高帧速折算已经过去的时间。
-        age = max(0.0, time.perf_counter() - r.t)
-        return trigger - r.frame > REVIEW_MARGIN + age * 30 * self.ex.s.max_clock_speed
-
-    def observe(self, r, *, trigger=None):
-        ex = self.ex
-        if self.probe is None or r.t == self.last_sample or not self._usable(r):
+    def check(self):
+        """看到过红标就停下，结束码 life_restart。许可没了（窗口、轴变了）只记一句，不再监看。"""
+        if self.probe is None:
             return
-        self.last_sample = r.t
-        if self.probe.ui != ex.s.ui_percent:
-            self.probe = LifeProbe(*ex._wh(), ex.s.ui_percent)
-            ex.clock.life_probe = self.probe
-            self.full_at = None
+        if self.probe.ui != self.ex.s.ui_percent:
+            self._watch()
             return
-        if r.life == 3:
-            self._failed_key = None
-            if self.full_at is None:
-                self.full_at = self.detail["full_at"] = r.frame
-                ex.log(f"第 {r.frame} 帧，读到耐久 3，开始判漏")
+        if not self.probe.lost:
             return
-        if self.full_at is None or r.life not in (1, 2) or r.frame <= self.full_at:
-            return
-        # 提前量已算进 trigger。临近暂停仍收耐久 3，但不核对轴文件、截整图或点齿轮。
-        trigger = self.until if trigger is None else min(trigger, self.until)
-        if r.paused is not False or r.t < self.next_review or not self._room(r, trigger):
-            return
-        key = (trigger, r.life)
-        if self._failed_key == key and r.t < self._retry_at:
-            return
-        t = time.perf_counter()
-        self.next_review = t + REVIEW_GAP_S
-        if not self.allowed() or not self._room(r, trigger):
-            return
-        img = ex._shot()
-        ui = ex.s.ui_percent
-        if self.probe.read(img) != r.life or not gear_visible(img, ui):
-            # 同一段一直看不清才降到每秒一次。下一组或耐久又变了只受最小间隔限制。
-            self._retry_gap = min(1.0, self._retry_gap * 2) if self._failed_key == key else REVIEW_GAP_S
-            self._failed_key = key
-            self._retry_at = t + self._retry_gap
-            return
-        self._failed_key = None
         if not self.allowed():
+            self.stop()
+            self.ex.log("看到掉耐久，可许可已失效（窗口、前台或轴设置变了），不重开")
             return
-        current = ex._gate("重开前核对战场")
-        if (not self._usable(current) or current.life != r.life or current.paused is not False
-                or not self._room(current, trigger)
-                or time.perf_counter() - t > ex.s.fresh_s):
-            return
-        self.detail.update(loss_at=current.frame, life=r.life)
-        ex._check_stop()
-        ex.inp.click(*gear_point(img, ui))
-        ex.log(f"第 {current.frame} 帧，耐久 3 → {r.life}，已点齿轮，核对重开菜单")
-        click_restart(ex, ui, self.probe.size, self.allowed)
-        self.detail["restart_clicked"] = True
-        raise Abort("已点“重新开始”，等待确认下一局", "battle_over")
+        r = self.ex.clock.latest()
+        self.detail["loss_at"] = r.frame
+        self.stop()
+        raise Abort(f"掉耐久（时钟第 {r.frame} 帧）：重开这一关", "life_restart")
+
+    def explains(self, wait_s=0.3):
+        """时钟倒退停下时：是不是掉耐久闹的。掉耐久那一下上方整条闪红，碰上印章条走到底，时钟会错读一张
+        （真机 2026-12-24：660 → 165），而红标可能晚一两张画面才看得出。最多等 wait_s 秒，急停不等。"""
+        end = time.perf_counter() + wait_s
+        while self.probe is not None and not self.ex.stop_event.is_set():
+            try:
+                self.check()
+            except Abort as e:
+                return e
+            if time.perf_counter() >= end:
+                break
+            time.sleep(0.01)
+        return None
 
 
 def click_restart(ex, ui, size, allowed):

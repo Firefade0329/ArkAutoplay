@@ -220,7 +220,7 @@ class StepError(RuntimeError):
     pass
 
 
-LAST_PAUSE = ("", "step", "late", "user", "crash", "key_restart")   # 这样停下的，游戏还在跑就试着暂停一次（_last_pause）
+LAST_PAUSE = ("", "step", "late", "user", "crash", "key_restart", "life_restart")   # 这样停下的，游戏还在跑就试着暂停一次（_last_pause）
 GO_ON = ("done", "battle_over", "late", "missed")   # 这样结束的，面板可以接着等下一局（Abort.code；done 是轴做完了）。别的都要人再点一次“开始”
 OPENING_FRAMES = 3                  # 自动接上的那一局，印章条最晚要在第几帧露出来（真机 8 次开局都是第 0～2 帧）
 NO_SEAL_FRAMES = 90                 # 涤墨里到这一帧还没读到过印章条：在日志里提醒一次（只提醒，不停）
@@ -394,6 +394,8 @@ class Executor:
             raise Abort(f"急停（{self.s.stop_key.upper()} 键 / 鼠标甩到左上角 / 停止按钮）", "user")
         if self.restart_event is not None and self.restart_event.is_set():
             raise Abort("按了 Delete：重开这一关", "key_restart")
+        if self.checkpoints:
+            self.checkpoints.check()
 
     def _sleep(self, ms):
         end = time.perf_counter() + ms / 1000.0
@@ -686,8 +688,6 @@ class Executor:
             held = (not self._slow and r.paused is True and r.frame is not None and raw_frame(r) >= 1 and r.frame == still_f
                     and time.perf_counter() - still_t >= PLAYER_PAUSE_S)
             self._status(frame=r.frame, source=r.source, player_pause=held)
-            if self.checkpoints and not self._slow:
-                self.checkpoints.observe(r, trigger=frame)
             if r.frame is not None:
                 last_none = None
                 if self._seg is None and raw_frame(r) >= 1 and r.paused is False and r.source.startswith("orange"):
@@ -1787,7 +1787,7 @@ class Executor:
         只按一次，按完不核对。停下那一刻的截图（右上角是暂停键）和时钟（新鲜、在战斗、在跑）都说在跑才按；越过急停和甩角，
         不越过前台（和 _pause_if_running 一样的规矩，第三轮审计）：切走了窗口、系统拒绝输入、这一局已经没了、正在点重开都不按。"""
         if (not self._may_pause_on_error or self.end not in LAST_PAUSE
-                or self._slow or "loss_at" in self.info.get("checkpoints", {})):
+                or self._slow):
             return
         self._may_pause_on_error = False
         try:
@@ -2407,6 +2407,8 @@ class Executor:
                 self.log(f"轴执行完：{end - start} 组" + ("（只做了一部分）" if end < len(self.groups) else "")
                          + ("，游戏停在暂停" if end > start else ""))
         except Abort as e:
+            if e.code == "battle_over" and self.checkpoints:
+                e = self.checkpoints.explains() or e
             result, self.end = f"停止：{e}", e.code
             self.state = "停止"
             self.log(result)

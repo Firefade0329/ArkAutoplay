@@ -32,7 +32,7 @@ class Reading:
     source: str
     t: float
     note: str = ""
-    life: int | None = None         # 只在启用实战检查点时取样。未知绝不当掉耐久
+    lost: bool | None = None        # 这张画面上有没有掉耐久的红标；只在启用实战检查点时取样
     flaky: bool = False
     shift: int = 0
     speed: int | str | None = None  # 1 / 2 / "hidden"（不在平常的战斗画面）/ "unknown"（在，认不出）；None 是没取样
@@ -234,16 +234,16 @@ class SealClock:
                         # WGC 只取扫描线，在截图线程内切换。关掉检查点、认准涨落以后恢复原取样量。
                         backend.rois = base_rows + (cue_rows if want[1] else ()) + (probe.rows if probe else ())
                         active = want
-                    life = speed = None
+                    lost = speed = None
                     if probe is None and look is None:
                         snap = self.engine.tick()
                     else:
                         image = backend.grab_frame()
                         snap = self.engine.step_frame(image) if image is not None else None
-                        if snap is not None and snap.reading.in_battle:
-                            if probe is not None:
-                                life = probe.sample(image)
-                            if look is not None:
+                        if snap is not None:
+                            if probe is not None:             # 掉耐久那一下整条闪红，时钟可能正好认不出在战斗：照样看
+                                lost = probe.sample(image)
+                            if look is not None and snap.reading.in_battle:
                                 speed = look.read(image, self.engine.clock.active_ui_scaler)
                 except Exception as e:  # noqa: BLE001
                     with self._lock:
@@ -258,7 +258,7 @@ class SealClock:
                     raw = getattr(r, "total_frame", None)
                     shift = frame - raw if isinstance(frame, int) and isinstance(raw, int) else 0   # 这一读含的计时平移
                     img_t = getattr(backend, "last_new_s", None)
-                    now = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, life,
+                    now = Reading(frame, bool(r.is_paused), bool(r.in_battle), src, t0, r.note, lost,
                                   bool(getattr(r, "is_flaky", False)), shift, speed,
                                   img_t if isinstance(img_t, float) and img_t > 0 else None)
                     self.pictures.note(now)

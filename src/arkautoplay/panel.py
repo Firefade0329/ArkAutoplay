@@ -51,9 +51,9 @@ def _restarting(rep):
     if rep.get("end") != "battle_over":
         return ""
     info = rep.get("info") or {}
-    if (info.get("key_restart") or {}).get("clicked"):
-        return "key"
-    return "life" if (info.get("checkpoints") or {}).get("restart_clicked") else ""
+    if not (info.get("key_restart") or {}).get("clicked"):
+        return ""
+    return "life" if "loss_at" in (info.get("checkpoints") or {}) else "key"
 
 
 @dataclass
@@ -872,8 +872,7 @@ class Panel:
             else:
                 self._set_auto("on")
             if self.grant.settings.checkpoints:
-                detail = (rep.get("info") or {}).get("checkpoints") or {}
-                if detail.get("restart_clicked"):
+                if restarting == "life":
                     self.grant.retries += 1
                 self.log(f"本次已开始 {self.grant.attempts} 局，因掉耐久点过 {self.grant.retries} 次重开")
             self.grant.waiting_since = time.monotonic()
@@ -1086,7 +1085,7 @@ class Panel:
             s.checkpoints = parse_groups(self.v_points.get(), len(checked.groups()))
             notice = ""
             if s.checkpoints:
-                notice += f"· 掉耐久重开：第 {s.checkpoints[-1]} 组前耐久掉到 1～2 会自动重开，请留人看护\n"
+                notice += f"· 掉耐久重开：第 {s.checkpoints[-1]} 组前一掉耐久就自动重开，请留人看护\n"
             from arkautoplay.executor import speed_problem
             problem = speed_problem(s)
             if problem:
@@ -1226,27 +1225,28 @@ class Panel:
     def _work(self):
         try:
             rep = self.ex.run()
-            if rep.get("end") == "key_restart":
+            if rep.get("end") in ("key_restart", "life_restart"):
                 rep = self._key_restart(rep)
         except BaseException as e:  # noqa: BLE001              # 什么错都要报给面板，不然它一直以为还在跑
             rep = {"result": f"程序出错：{type(e).__name__}: {e}"}
         self.q.put(("done", rep))
 
     def _key_restart(self, rep):
-        """按 Delete 停下以后（还在执行器线程里）：暂停、点齿轮、点“重新开始”（restart.key_restart）。
+        """按 Delete 或掉耐久停下以后（还在执行器线程里）：暂停、点齿轮、点“重新开始”（restart.key_restart）。
         点到了就当这一局没了（battle_over），面板照常等新的一局、从第 1 组打；中途停下就当出错，要人再点 Auto。"""
         from arkautoplay import restart
         from arkautoplay.inputs import Abort
         ex = self.ex
+        why = "掉耐久" if rep.get("end") == "life_restart" else "按了 Delete"
         # 从这里起再按 Delete 不算（_restart_armed）：等菜单那 2.5 秒看着没反应，人很容易再按一下，那样会把重开半路作废、菜单留着
         ex.restart_event = None
         self.restart_event.clear()
         g = self.grant
         try:
-            restart.key_restart(ex, lambda: g is not None and self.grant is g and self.ex is ex and not self._not_same(g))
-            rep.update(end="battle_over", result="按 Delete 重开：已点“重新开始”，等新的一局")
+            restart.key_restart(ex, lambda: g is not None and self.grant is g and self.ex is ex and not self._not_same(g), why)
+            rep.update(end="battle_over", result=f"{why}，重开：已点“重新开始”，等新的一局")
         except Abort as e:
-            rep.update(end=e.code or "step", result=f"按 Delete 重开没做完：{e}")
+            rep.update(end=e.code or "step", result=f"{why}，重开没做完：{e}")
             ex.log(rep["result"])
         rep.setdefault("info", {})["key_restart"] = ex.info.get("key_restart")
         return rep

@@ -8,8 +8,9 @@ from arkautoplay.inputs import Abort
 MENU_OPEN_S = 2.5   # Delete 重开：点齿轮后等这么久再点中间。真机按 V 后菜单 1～2 秒才出来（checkpoints.MENU_WAIT_S 的记录）
 
 
-def key_restart(ex, allowed=lambda: True):
-    """面板实战里按 Delete（用户 2026-12-23）：执行器已经像急停一样停下（结束码 key_restart）以后，在同一条线程里重开。
+def key_restart(ex, allowed=lambda: True, why="按了 Delete"):
+    """面板实战里按 Delete（用户 2026-12-23）、或者看到掉耐久（why，用户 2026-12-24）：执行器已经像急停一样停下
+    （结束码 key_restart、life_restart）以后，在同一条线程里重开。
     先确认在战斗里、游戏停住（还在跑就按一次暂停，判法和出错停下时的 _last_pause 一样：右上角暂停键 + 新鲜的时钟），
     再点左上角齿轮，等 MENU_OPEN_S 秒，点中间的“重新开始”。用户定的做法：不认菜单，等固定时长直接点。
     急停、许可失效（窗口、前台、轴）随时停；停下了不补点。新的一局由面板照常认出来，从第 1 组打。"""
@@ -52,7 +53,7 @@ def key_restart(ex, allowed=lambda: True):
         ui = ex.s.ui_percent
         ex.inp.click(*checkpoints.gear_point(img, ui))
         detail["gear"] = True
-        ex.log(f"按了 Delete：第 {r.frame} 帧，游戏停着，点了齿轮，{MENU_OPEN_S} 秒后点“重新开始”")
+        ex.log(f"{why}：第 {r.frame} 帧，游戏停着，点了齿轮，{MENU_OPEN_S} 秒后点“重新开始”")
         ex._sleep(MENU_OPEN_S * 1000)
         check()
         ex.inp.click(*checkpoints.restart_point(img, ui))
