@@ -319,7 +319,8 @@ class SealClock:
                         snap = self.engine.step_frame(image) if image is not None else None
                         if snap is not None:
                             if probe is not None:             # 掉耐久那一下整条闪红，时钟可能正好认不出在战斗：照样看
-                                lost = probe.sample(image)
+                                drawn = getattr(backend, "last_new_s", None)
+                                lost = probe.sample(image, drawn if isinstance(drawn, float) else None)
                             if look is not None and snap.reading.in_battle:
                                 speed = look.read(image, self.engine.clock.active_ui_scaler)
                                 if speed in (1, 2):

@@ -283,6 +283,7 @@ class OrangeClock:
         self._was_in_battle = True
         cost = self.cost
         self.latest_frame = cost.step(seen, frame.timestamp_s, running=running, speed=self.game_speed)
+        cost.watch_opening(dt_s, running)
         return ClockReading(
             total_frame=self.latest_frame,
             source=ClockSource.COST_COVERED if cost.covered else ClockSource.COST_BAR,
@@ -290,7 +291,8 @@ class OrangeClock:
             in_battle=True,
             is_flaky=not cost.exact,
             costbar_px=seen.px,
-            note="dp_full" if cost.full else "" if cost.exact else "estimated_since_dp_full" if cost.was_full else "estimated",
+            note="joined_midway" if cost.joined else "dp_full" if cost.full else "" if cost.exact
+            else "estimated_since_dp_full" if cost.was_full else "estimated",
         )
 
     def install_lut(self, lut: SealBarLUT) -> None:

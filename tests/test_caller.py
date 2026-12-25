@@ -398,6 +398,13 @@ class Calls(unittest.TestCase):
         self.assertFalse(b.thread.is_alive())
         self.assertEqual(len(played), 1)                      # 停了以后，排着的不再响
 
+    def test_joining_midway_without_a_seal_bar(self):
+        """没有印章条的关没有“整圈”可说：半路打开小窗报轴，说一句没把握，不能报错。"""
+        c = self.caller_for("关卡: 1-7\n卡栏: 桃金娘\n5s00 部署 桃金娘 A1 右\n")
+        for i in range(200):
+            c.feed(Reading(12 + i // 2, False, True, "cost_bar", i / 60, "joined_midway", flaky=True))
+        self.assertEqual(sum("没把握" in str(x) for x in self.logs), 1, self.logs)
+
     def test_joining_midway_does_not_replay_the_past(self):
         c = self.caller()
         self.feed(c, Script().battle(3, 700))

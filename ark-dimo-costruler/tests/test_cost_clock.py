@@ -39,7 +39,9 @@ def replay(name, *, tell_speed=True):
         seen = CostLook(bool(hud), bool(full), px, None if started is None else bool(started),
                         None if negative is None else bool(negative), tuple(c == "1" for c in bin(int(number, 16))[3:]) if number else ())
         for _ in range(count):
-            frame = clock.step(seen, t, running=None if button is None else bool(button), speed=speed or None if tell_speed else None)
+            running = None if button is None else bool(button)
+            frame = clock.step(seen, t, running=running, speed=speed or None if tell_speed else None)
+            clock.watch_opening(1 / 60, running)
             out.append((t, frame, button, speed, clock.exact, seen))
             t += 1 / 60
     return clock, out
@@ -94,6 +96,7 @@ class RecordedBattles(unittest.TestCase):
             _clock, out = replay(name)
             first = next(i for i, o in enumerate(out) if o[5].full)
             self.assertTrue(all(o[4] for o in out[:first]), name)
+            self.assertIs(_clock.joined, False, name)        # the opening was seen
             self.assertEqual(out[first][1], at_full, name)
             self.assertFalse(any(o[4] for o in out[first:]), name)
 
@@ -227,7 +230,8 @@ class ClientRules(unittest.TestCase):
                 self.assertLessEqual(abs(clock.frame - game.frame), 0 if game.look().px or game.look().started is not None else 1, (cost, boost, game.frame))
 
     def test_a_covered_bar_is_counted_over(self):
-        for gap in (3, 20, 47, 95):
+        """Covered for more than a turn, only real time says how many turns it were: right, but no longer sure."""
+        for gap, sure in ((3, True), (20, True), (47, False), (95, False)):
             game = Game()
             clock, _, t = self.follow(game, 200)
             for _ in range(gap):
@@ -237,7 +241,19 @@ class ClientRules(unittest.TestCase):
                     self.assertTrue(clock.covered)
                 game.tick()
             _, wrong, _ = self.follow(game, 60, clock=clock, t=t)
-            self.assertEqual((wrong, clock.exact), ([], True), gap)
+            self.assertEqual((wrong, clock.exact), ([], sure), gap)
+
+    def test_a_game_that_hung_behind_a_covered_bar_is_not_called_exact(self):
+        game = Game()
+        clock, _, t = self.follow(game, 200)
+        for i in range(120):                                 # two seconds, the game hangs in the second one
+            t += 1 / 60
+            clock.step(CostLook(True, False, None, None, False, ()), t, running=True)
+            if i < 60 and i % 2:
+                game.tick()
+        clock.step(game.look(), t + 1 / 60, running=True)
+        self.assertNotEqual(clock.frame, game.frame)         # nothing on screen tells: a whole turn too many
+        self.assertFalse(clock.exact)
 
     def test_full_dp_goes_on_with_real_time_and_says_so(self):
         game = Game()
@@ -324,8 +340,23 @@ class WholeClock(unittest.TestCase):
         for _ in range(140):
             game.tick()
         got = self.show(game.look, 1, tick=game.tick)
-        self.assertTrue(got[-1].is_flaky)
-        self.assertEqual(got[-1].note, "estimated")
+        self.assertEqual({(r.is_flaky, r.note) for r in got}, {(True, "joined_midway")})
+
+    def test_joining_on_an_empty_bar_is_no_opening(self):
+        for paused in (False, True):
+            self.setUp()
+            game = Game()
+            while game.cost < 14 or game.look().px:
+                game.tick()
+            if paused:
+                got = self.show(game.look, 3, paused=True)
+                self.assertEqual({(r.is_flaky, r.note) for r in got}, {(True, "joined_midway")})
+            got = self.show(game.look, 1, tick=game.tick)
+            self.assertEqual((got[-1].is_flaky, got[-1].note), (True, "joined_midway"), paused)
+            fresh = Game()                                   # the next battle is seen from its beginning again
+            self.opening(fresh)
+            got = self.show(fresh.look, 1, tick=fresh.tick)
+            self.assertEqual((got[-1].total_frame, got[-1].is_flaky, got[-1].note), (29, False, ""), paused)
 
     def test_seal_stages_do_not_look_at_it(self):
         self.clock.use_costbar_only(False)

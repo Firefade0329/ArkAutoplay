@@ -380,7 +380,8 @@ class WgcCaptureBackend(CaptureBackend):
         self._cached_rows: Any = None
         self._layout: tuple[tuple[Rect, ...], _RoiLayout] | None = None
         # When the newest picture from the game was composed, on the perf_counter() clock (0: none yet).
-        # Grabs that only return the cached picture leave it alone, so a frozen game shows up as an old time.
+        # Grabs that only return the cached picture leave it alone, so a frozen game shows up as an old time. It is set
+        # together with the pixels: after a failed readback the cache still holds the picture before.
         self.last_new_s: float = 0.0
         self._cached_full_pixels: Any = None
         self._cached_size: tuple[int, int] = (0, 0)
@@ -844,7 +845,7 @@ class WgcCaptureBackend(CaptureBackend):
                 return self._build_full_frame(self._cached_size[0], self._cached_size[1], self._cached_full_pixels)
             return None
 
-        self.last_new_s = self._picture_time(wgc_frame)
+        drawn_s = self._picture_time(wgc_frame)
         iid_clos = api["IID_Closable"]
         try:
             csz = api["SizeInt32"]()
@@ -907,6 +908,7 @@ class WgcCaptureBackend(CaptureBackend):
                             return None
                         self._cached_rows = pixels
                         self._cached_size = (cw, ch)
+                        self.last_new_s = drawn_s
                         return self._build_roi_frame(cw, ch, pixels)
 
                     if use_roi_mode:
@@ -944,6 +946,7 @@ class WgcCaptureBackend(CaptureBackend):
 
                         self._cached_rows = rows_by_roi
                         self._cached_size = (cw, ch)
+                        self.last_new_s = drawn_s
                         return self._build_roi_frame(cw, ch, rows_by_roi)
 
                     # Full-frame mode (e.g. probe-roi --auto-scan)
@@ -983,6 +986,7 @@ class WgcCaptureBackend(CaptureBackend):
 
                     self._cached_full_pixels = pixels
                     self._cached_size = (fw, fh)
+                    self.last_new_s = drawn_s
                     return self._build_full_frame(fw, fh, pixels)
                 finally:
                     _com_release(tex)

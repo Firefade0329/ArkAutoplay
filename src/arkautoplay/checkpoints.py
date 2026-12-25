@@ -37,7 +37,7 @@ class LossBadge:
     # 参考单位：红标里的上、中、下三行，和贴着它外面的上下两行。红标上边有一道半透明的边（21～22.5），数字从 24.5 左右开始，
     # 最上面那行要落在这中间：原来的 22.6 在 1080p、缩放 100% 正好压着边，认不出来（拿 1440p 真录像缩出来量的）
     ROWS = (23.6, 31.6, 41.2, 14.5, 49.5)
-    NEED = 2                                                  # 连着几张画面都像才算（隔约 17 毫秒一张），一闪而过的不算
+    NEED = 2                                                  # 连着几张不同的画面都像才算，一闪而过的不算
 
     def __init__(self, w, h, ui):
         from ark_costruler.types import Rect
@@ -46,18 +46,21 @@ class LossBadge:
         k = Hud(w, h, ui).k
         x0 = w // 2 + round(290 * k)
         self.rows = tuple(Rect(x0, int(y * k), round(70 * k), 1) for y in self.ROWS)
-        self.hits = 0
+        self.hits, self._last = 0, (None, False)              # _last：上一次看的是哪张画面、像不像
         self.lost = False                                     # 时钟线程写，执行器线程读
 
-    def sample(self, frame):
-        """时钟的同一张画面，只读小块。切换 UI 缩放时上一张缓存可能没有这些行：不算。"""
+    def sample(self, frame, drawn=None):
+        """时钟的同一张画面，只读小块。切换 UI 缩放时上一张缓存可能没有这些行：不算。
+        drawn：这张画面是什么时候画的（WGC 的 last_new_s）。游戏没画新的时截图给的还是上一张，同一张不算第二次（Dot 2026-12-25）。"""
         from ark_costruler.core.color import extract_row_rgb
 
+        if drawn and drawn == self._last[0]:
+            return self._last[1]
         seen = False
         if (frame.width, frame.height) == self.size:
             rows = [extract_row_rgb(frame, roi) for roi in self.rows]
             seen = all(len(row) == self.rows[0].width for row in rows) and self._badge(rows)
-        self.hits = self.hits + 1 if seen else 0
+        self.hits, self._last = self.hits + 1 if seen else 0, (drawn, seen)
         if self.hits >= self.NEED:
             self.lost = True
         return seen

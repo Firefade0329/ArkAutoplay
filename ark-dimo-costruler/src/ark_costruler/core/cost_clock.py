@@ -12,7 +12,8 @@ the bar shows the elapsed share of the period. What changes the speed, and what 
 
 So the clock counts steps instead of assuming a fixed 30 frames a DP: from the last position it looks for the
 number of frames that lands on the position on screen. While DP is full nothing on screen counts frames; the clock
-goes on with real time then and says so (``exact`` turns False).
+goes on with real time then and says so (``exact`` turns False). The same holds when the bar was covered for so long
+that several whole turns fit what it shows afterwards.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ BOOSTS = (1.0, 1.15, 1.13, 1.10)   # speeds seen in the client's data; tried whe
 RUN_FPS = 60.0              # logic frames per second at 2x
 SLOW_FPS = 6.0              # and at 0.2x: a unit or card is picked up, which also hides the pause button
 SAME_NUMBER = 0.12          # share of the number's scanline that may differ when a menu closes again
+OPENING_STAND_S = 0.5       # a battle stands at frame 0 for longer than this while it opens (recorded: 1.55 s)
 QUICKEST_RESTART_S = 3.0    # leaving a battle and starting the next one takes at least 4.5 s off the battle screen
 
 
@@ -157,6 +159,8 @@ class CostClock:
         self.boost = 1.0                                     # recovery speed from operators, learned from the steps
         self.negative = False
         self.from_start = False
+        self.joined: bool | None = None                      # True: not seen from its beginning (None: cannot say yet)
+        self._stood = 0.0                                    # how long it has stood at frame 0
         self._number: tuple[bool, ...] = ()
         self._due = self._most = 0.0                         # frames since the last one counted: by real time, at most
         self._hidden = True                                  # the bar was empty in the last picture
@@ -272,12 +276,23 @@ class CostClock:
         self.frame = int(round(self.p / (STEP * self.base * self._pace_of(self.negative))))
         return self.frame
 
+    def watch_opening(self, dt: float, running: bool | None) -> None:
+        """Was the empty bar the count started from the beginning of the battle? There it stands for more than a second
+        (without a pause button); in the middle of a battle it is just the first frame or two of a DP."""
+        if self.joined is None and self.frame is not None:
+            if self.frame == 0 and running is not False:
+                self._stood += dt
+            else:
+                self.joined = self._stood < OPENING_STAND_S
+                self.exact = self.exact and not self.joined
+
     def _count(self, seen: CostLook, negative: bool, most: int):
         """The frame count that puts the bar where the picture has it: (frames, progress, laps), or None."""
-        best = None
+        best, fits = None, []
         step = self._step_px(negative)
         cost = (TIME_COST if step >= CLEAR_STEP_PX else 0.05) * step
-        furthest = self._due + 0.75 / (STEP * self.base * self._pace_of(negative))   # nearly a whole turn is a step back
+        turn = 1.0 / (STEP * self.base * self._pace_of(negative))
+        furthest = self._due + 0.75 * turn                   # nearly a whole turn is a step back
         fit = FIT_PX + (1.5 if self._hidden else 0.0)        # the first frames of a DP cannot be told apart
         for n in range(most + 1):
             splits = range(n + 1) if negative != self.negative and n <= 6 else ()
@@ -291,7 +306,12 @@ class CostClock:
                 rank = off + cost * min(late, 3.0) + 0.1 * (0 < n and bool(splits) and old < n) if most <= 8 else late + 0.1 * off
                 if best is None or rank < best[0]:
                     best = rank, (n, p, laps)
-        return best and best[1]
+                fits.append(n)
+        if best is None:
+            return None
+        if any(abs(n - best[1][0]) > turn / 2 for n in fits):
+            self.exact = False                               # covered for so long that only real time tells the turns apart
+        return best[1]
 
     def _relock(self, seen: CostLook, negative: bool):
         """The bar has been readable for a while but not where any count puts it: go by real time, then follow it."""

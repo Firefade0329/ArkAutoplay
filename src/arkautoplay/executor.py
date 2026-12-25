@@ -445,6 +445,9 @@ class Executor:
             if r.flaky and r.source not in ("orange_seal", "orange_frozen") and "dp_full" in r.note and "dp_full_at" not in self.info:
                 self.info["dp_full_at"] = r.frame
                 self.log(f"注意：第 {r.frame} 帧起费用满了，费用条不走，没有东西能数帧：这一局后面的帧是按时间推的，可能差几帧")
+            if r.flaky and r.source == "cost_bar" and r.note == "estimated" and "estimated_at" not in self.info:
+                self.info["estimated_at"] = r.frame
+                self.log(f"注意：费用条被挡住太久，走了几格是按时间推的（到第 {r.frame} 帧）：这一局后面的帧可能差整格费用（30 帧）")
         return r
 
     @property
@@ -641,6 +644,9 @@ class Executor:
                 if not (r.source == "fake" or self.s.again or r.t - since >= (LOCK_STILL_S if r.paused is True else LOCK_RUN_S)):
                     time.sleep(0.01)
                     continue
+                if r.note == "joined_midway":                 # 费用条一秒一格、每格一样：读数总在头 30 帧，看着像刚开局
+                    raise Abort("这一关没有印章条，时钟要从开局数起；现在是半路接上的，不知道第几帧，这一局不打。"
+                                "先让程序等着，再重新进这一关", "missed")
                 self._last, self._frame_t = (r.frame, r.t), r.t
                 self._armed = True
                 self._src0 = r.source
@@ -2224,6 +2230,8 @@ class Executor:
         result = f"关键点：{why}，停在第 {frame} 帧，下次从第 {next_group} 组开始"
         if self.resume_file is not None:
             result += f"（原局保持暂停，用 --from {next_group} --resume）"
+        elif self.info.get("mode") == "live":                 # 没有印章条的关（cli._run_body）
+            result = f"关键点：{why}，停在第 {frame} 帧，第 {next_group} 组起没做。这一关不能续跑，剩下的请手动打"
         self.log(result)
         return result
 

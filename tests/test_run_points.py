@@ -7,6 +7,7 @@ import unittest
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -55,6 +56,59 @@ class RunPoints(unittest.TestCase):
                     cli.settings_from(run.call_args.args[0])
             cli.main(["run", "x", "--live", "--from", "3", "--resume"])
             self.assertTrue(cli.settings_from(run.call_args.args[0]).resume)
+
+    def test_only_the_seal_bar_stage_can_be_resumed(self):
+        """别的关时钟要从开局数起，程序退出就断了：不写存档、不说能续跑，--resume 直接拒绝（Dot 2026-12-25）。"""
+        def start(level, *args):
+            ex = SimpleNamespace(axis=SimpleNamespace(level_id=level), info={}, s=None, resume_file=None, inp=mock.Mock(),
+                                 run=lambda count=None: {"result": "完成"})
+            logs, stop = [], mock.Mock()
+            with mock.patch.object(cli, "build_run", return_value=(ex, lambda: None)), mock.patch.object(cli, "_find_window", return_value=1), \
+                    mock.patch.object(cli, "work_dir", return_value=self.folder), mock.patch.object(cli, "start_stop_watcher"), \
+                    mock.patch.object(winapi, "bring_to_front"), mock.patch.object(cli, "cmd_run") as run:
+                cli.main(["run", "x", "--live", *args])
+                a = run.call_args.args[0]
+                a.session = None
+                cli._run_body(a, "live", logs.append, mock.Mock(), self.folder / "r.json", stop)
+            return ex.resume_file, "".join(map(str, logs))
+        for args in (["--stop-at", "2"], ["--exit-at-pause"], ["--from", "2", "--resume"]):
+            self.assertEqual(start("level_crisis_v2_05-01", *args)[0], self.folder / "checkpoint.json")
+        for args in (["--stop-at", "2"], ["--exit-at-pause"]):
+            file, text = start("level_main_01-07", *args)
+            self.assertIsNone(file)
+            self.assertIn("不能用 --resume", text)
+        self.assertNotIn("--resume", start("level_main_01-07")[1])
+        with self.assertRaisesRegex(SystemExit, "只能用在涤墨"):
+            start("level_main_01-07", "--from", "2", "--resume")
+
+    def test_a_stop_without_a_save_does_not_promise_one(self):
+        def live(ex):
+            ex.resume_file, ex.info["mode"] = None, "live"
+        rep = self.play(stop_at=2, prepare=live)
+        self.assertEqual(rep["end"], "checkpoint", rep["result"])
+        self.assertIn("不能续跑", rep["result"])
+        self.assertNotIn("--resume", rep["result"])
+        self.assertFalse(self.save.exists())
+
+    def test_joined_in_the_middle_without_a_seal_bar_does_nothing(self):
+        """费用条每格一样：半路接上时读数总在头 30 帧，不能当成刚开局。"""
+        latest = self.game.latest
+        self.game.latest = lambda: replace(latest(), source="cost_bar", note="joined_midway", flaky=True)
+        rep = self.play(count=1)
+        self.assertEqual((rep["end"], rep["groups"]), ("missed", []), rep["result"])
+        self.assertIn("半路接上", rep["result"])
+
+    def test_frames_taken_from_real_time_are_said_once(self):
+        latest = self.game.latest
+
+        def read():
+            r = latest()
+            return replace(r, source="cost_bar", note="estimated", flaky=True) if r.frame and r.frame > 40 else replace(r, source="cost_bar")
+        self.game.latest = read
+        rep = self.play(count=1)
+        self.assertEqual(rep["result"], "完成")
+        self.assertEqual(sum("按时间推的" in str(x) for x in self.logs), 1)
+        self.assertEqual(rep["info"]["estimated_at"], 41)
 
     def test_stop_then_resume_does_the_untouched_group_once(self):
         first = self.play(stop_at=2)

@@ -199,8 +199,9 @@ class Caller:
         return rows[:self.rows], idx
 
     def _say(self, event, frame):
-        unsure = "" if self.track.sure else (f"。**没把握**：时间可能差 {self.track.cycle // 30} 秒的整数倍，"
-                                             "和费用尺对一下；不对就从下一局开始看")
+        unsure = "" if self.track.sure else "。**没把握**：" + (
+            f"时间可能差 {self.track.cycle // 30} 秒的整数倍，和费用尺对一下；不对就从下一局开始看" if self.track.cycle else
+            "这一关的时间要从开局一直数下来，半路接上、数漏了都不准；从下一局开始看")
         if event in ("new", "guess"):
             self.round += 1
             self.log(f"新的一局（这次开始报轴以来第 {self.round} 局），从第 {self.first + 1} 组报起{unsure}")

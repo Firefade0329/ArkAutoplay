@@ -973,7 +973,12 @@ def _run_body(a, mode, log, logf, rp, stop):
         ex, done = build_run(a.axis, mode, settings, log, None, stop, a.clock, a.fpd, a.speed, hwnd=hwnd,
                              report_path=rp, **({"axis": axis} if axis is not None else {}))
         if mode == "live" and (settings.resume or settings.exit_at_pause or settings.stop_at):
-            ex.resume_file = work_dir() / "checkpoint.json"
+            if stages.has_seal_bar(ex.axis.level_id):
+                ex.resume_file = work_dir() / "checkpoint.json"
+            elif settings.resume:                             # 时钟要从开局数起，程序退出就断了（Dot 2026-12-25）
+                raise SystemExit("--resume 只能用在涤墨：这一关没有印章条，时钟要从开局数起，接不上原来那一局")
+            else:
+                log("注意：这一关没有印章条，分段停下以后不能用 --resume 接着打，剩下的要手动打")
         if a.session:
             if (not a.session.valid() or (settings.server, settings.stop_key) != a.session.controls
                     or ex.info.get("game_settings") != a.session.game_settings):

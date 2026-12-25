@@ -99,6 +99,21 @@ class CheckpointVision(unittest.TestCase):
             see(img)
         self.assertTrue(probe.lost)
 
+    def test_the_same_picture_does_not_count_twice(self):
+        """游戏没画新的时，WGC 给的还是上一张：一张认错的画面看几次都只算一张（Dot 2026-12-25）。"""
+        img = screenshot(1)
+        frame = Frame(width=1920, height=1080, timestamp_s=1., row_sampler=lambda r: img[r.center_y, r.x:r.right].tolist())
+        probe = LossBadge(1920, 1080, 90)
+        self.assertEqual([probe.sample(frame, 5.0) for _ in range(4)], [True] * 4)
+        self.assertFalse(probe.lost)
+        probe.sample(frame, 5.1)                              # 又画了一张，还是像
+        self.assertTrue(probe.lost)
+        for none in (None, 0.0):                              # 说不出画面时刻的后端（BitBlt）：每次都是新截的
+            probe = LossBadge(1920, 1080, 90)
+            probe.sample(frame, none)
+            probe.sample(frame, none)
+            self.assertTrue(probe.lost)
+
     def test_badge_position_follows_the_screen_shape(self):
         for w, h in ((2560, 1080), (3440, 1440), (1920, 1200), (1600, 1200), (1280, 720)):
             for ui in (90, 100):
@@ -307,6 +322,45 @@ class GuardFlow(unittest.TestCase):
             self.assertTrue(restart_visible(g.grab(), 90))
             self.assertIsNone(g.grab_fresh())
 
+    def test_the_picture_time_belongs_to_the_pixels(self):
+        """新画面来了、像素没读成：给的还是上一张，画面时刻也得是上一张的，不然旧画面会当成新的（Dot 2026-12-25）。"""
+        import ctypes
+
+        from ark_costruler.capture.pc import wgc
+        roi = resolve_profile("pc_1080p", None).cost_bar_roi
+        b = wgc.WgcCaptureBackend(rois=(roi,))
+        b._frame_pool, b._window, b._pool_size = object(), SimpleNamespace(hwnd=1), (1920, 1080)
+
+        class Size(ctypes.Structure):
+            _fields_ = [("Width", ctypes.c_int32), ("Height", ctypes.c_int32)]
+        b._api = {"user32": SimpleNamespace(IsWindow=lambda _: True, IsIconic=lambda _: False), "SizeInt32": Size,
+                  "IID_Closable": None, "IID_DxgiAccess": None, "IID_ID3D11Texture2D": ctypes.c_int(0), "GUID": ctypes.c_int}
+
+        def method(_ptr, index, *_types):
+            def call(*args):
+                out = args[-1]._obj
+                if index == 8:
+                    out.Width, out.Height = 1920, 1080
+                else:
+                    out.value = 1
+                return 0
+            return call
+        news, pixels = [], []
+        b._drain_latest_wgc_frame = lambda **kw: news.pop(0)
+        b._picture_time = lambda f: float(f.value)
+        b._get_client_offset_and_size = lambda *_: (0, 0, 1920, 1080)
+        b._read_blocks = lambda *_: pixels.pop(0)
+        old, new = {roi: [(1, 1, 1)]}, {roi: [(2, 2, 2)]}
+        news += [ctypes.c_void_p(5), ctypes.c_void_p(6), None, ctypes.c_void_p(7)]
+        pixels += [old, None, new]
+        got = []
+        with mock.patch.object(wgc, "_com_method", method), mock.patch.object(wgc, "_com_release"), \
+                mock.patch.object(wgc, "_winrt_close"), mock.patch.object(wgc, "_com_qi", lambda *_: (0, ctypes.c_void_p(1))):
+            for _ in range(4):
+                f = b.grab_frame()
+                got.append((f and f.row_sampler(roi)[0][0], b.last_new_s))
+        self.assertEqual(got, [(1, 5.0), (None, 5.0), (1, 5.0), (2, 7.0)])
+
     def test_restart_never_uses_cached_fallback(self):
         self.clicks.append("gear")
         self.ex.grab_menu = mock.Mock(side_effect=[self.menu, None, np.zeros((2, 2, 3))])
@@ -367,6 +421,29 @@ class GuardFlow(unittest.TestCase):
         self.assertIsNone(ck.latest().lost)
         self.assertEqual(backend.rois, (probe.rows[0],))
         backend.grab_frame.assert_called_once()
+
+    def test_the_clock_says_which_picture_it_is(self):
+        for step, lost in ((0.0, False), (0.02, True)):
+            self.guard._watch()
+            probe = self.guard.probe
+            ck = SealClock(log=lambda _: None, hz=1000)
+            ck.life_probe = probe
+            backend = mock.Mock(rois=(probe.rows[0],), last_new_s=5.0)
+            left = [6]
+
+            def grab():
+                backend.last_new_s += step
+                left[0] -= 1
+                if not left[0]:
+                    ck._stop.set()
+                return Frame(width=1920, height=1080, timestamp_s=1.0, pixel_format="rgb", pixels=self.battle)
+            backend.grab_frame.side_effect = grab
+            engine = mock.Mock()
+            engine.step_frame.return_value = SimpleNamespace(adjusted_total_frame=50, reading=SimpleNamespace(
+                source="orange_seal", in_battle=False, is_paused=False, note=""))
+            ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
+            ck._run()
+            self.assertEqual((ck.error, probe.lost), (None, lost))
 
     @unittest.skipUnless(sys.platform == "win32", "Windows 通知区")
     def test_notification_requests_no_focus_and_removes_icon(self):
