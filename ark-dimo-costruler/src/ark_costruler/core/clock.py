@@ -8,6 +8,7 @@ from dataclasses import replace
 from ark_costruler.config import ProfileConfig
 from ark_costruler.core.battle_state import BattleStateDetector
 from ark_costruler.core.color import extract_row_rgb, is_orange
+from ark_costruler.core.cost_clock import CostClock, look
 from ark_costruler.core.costbar import CostBarFallback
 from ark_costruler.core.direction import DirectionStateMachine
 from ark_costruler.core.direction_cue import read_direction_cue
@@ -96,6 +97,8 @@ class OrangeClock:
         self._active_ui_scale_is_alt: bool = False
         self._alt_switch_hits: int = 0
         self.seal_bar: bool = True  # False: the stage has no seal bar (use_costbar_only)
+        self.cost: CostClock | None = None  # counts the frames then
+        self.game_speed: int | None = None  # 1 / 2 as last read by the caller; only used while DP is full
         self.active_seal_roi: Rect = profile.seal_bar_roi
         self.active_cost_roi: Rect = profile.cost_bar_roi
         self.fsm = DirectionStateMachine(
@@ -151,6 +154,8 @@ class OrangeClock:
         self._cb_disturbed_in_pause: bool = False
         self._paused_wrap: tuple[int, int] | None = None  # (frame after the wrap step, px before it)
         self._cadence: deque[tuple[float, int]] = deque(maxlen=6)
+        self._cost_gone_s: float = 0.0  # how long the DP panel was gone before it came back
+        self._cost_back_s: float = 0.0
 
     def reset_battle(self) -> None:
         """Reset per-battle timing state while keeping the active LUT."""
@@ -162,6 +167,7 @@ class OrangeClock:
         if reset_detector is not None:
             reset_detector()
         self.latest_frame = None
+        self.cost = None
         self._seen_valid_fill_this_battle = False
         self._was_in_battle = False
         self._last_timestamp_s = None
@@ -234,6 +240,58 @@ class OrangeClock:
         if on == self.seal_bar:
             self.seal_bar = not on
             self.reset_battle()
+
+    def _tick_cost(self, frame: Frame, dt_s: float) -> ClockReading:
+        """One picture on a stage without the seal bar: battle or not, paused or not, and the DP-bar clock.
+
+        The pause menu hides the DP panel and reads as "out of battle", as it does with the seal bar. The count is
+        kept over it: it goes on when the panel comes back with the same bar and the same number.
+        """
+        seen = look(frame, self.active_cost_roi, self.active_ui_scaler)
+        state = self.battle_detector.detect(frame, has_seal_candidates=seen.hud, ui_scaler=self.active_ui_scaler)
+        if self.cost is None and state.in_battle and not seen.hud and self.profile.alt_ui_scale is not None:
+            # in battle, but no DP panel where this layout has it: is it where the other UI scale has it?
+            alt = not self._active_ui_scale_is_alt
+            layout = self.profile.alt_ui_scale if alt else self.profile
+            scale = self.profile.alt_ui_scale.ui_scaler if alt else self.profile.capture.ui_scaler
+            other = look(frame, layout.cost_bar_roi, scale)
+            self._alt_switch_hits = self._alt_switch_hits + 1 if other.hud and other.px is not None else 0
+            if self._alt_switch_hits >= 3:
+                self._apply_ui_scale(alt)
+                seen = other
+        self.pause_source = getattr(state, "pause_source", "meta")
+        running = None if self.pause_source in ("button_held", "held", "none") else not state.is_paused
+        if seen.hud or (state.in_battle and running is not None and self._was_in_battle):
+            self._out_of_battle_s = 0.0
+        else:
+            self._out_of_battle_s += dt_s
+            if not self._was_in_battle or self._out_of_battle_s >= 0.30:
+                self._was_in_battle, self._cost_back_s = False, 0.0
+                self._cost_gone_s = self._out_of_battle_s
+                return ClockReading(None, ClockSource.IDLE, is_paused=state.is_paused, note="out_of_battle")
+        if self.cost is not None and not self._was_in_battle:
+            goes_on = self.cost.goes_on(seen, self._cost_gone_s, self._cost_back_s)
+            self._cost_back_s += dt_s
+            if goes_on is None:
+                return ClockReading(None, ClockSource.IDLE, is_paused=state.is_paused, note="dp_panel_returning")
+            if goes_on:
+                seen = replace(seen, started=None)  # still fading in
+            else:
+                self.cost.reset()
+        if self.cost is None:
+            self.cost = CostClock(self.active_cost_roi.width, self.costbar.lead_px, frames_per_dp=self.costbar.frames_per_dp)
+        self._was_in_battle = True
+        cost = self.cost
+        self.latest_frame = cost.step(seen, frame.timestamp_s, running=running, speed=self.game_speed)
+        return ClockReading(
+            total_frame=self.latest_frame,
+            source=ClockSource.COST_COVERED if cost.covered else ClockSource.COST_BAR,
+            is_paused=state.is_paused,
+            in_battle=True,
+            is_flaky=not cost.exact,
+            costbar_px=seen.px,
+            note="dp_full" if cost.full else "" if cost.exact else "estimated_since_dp_full" if cost.was_full else "estimated",
+        )
 
     def install_lut(self, lut: SealBarLUT) -> None:
         """Hot-swap LUT (e.g. immediately after on-device self-calibration)."""
@@ -378,7 +436,9 @@ class OrangeClock:
             is_native_resolution(frame.resolution)
             and frame.resolution == self.profile.native_resolution
         )
-        seal_ok = native_ok and self.seal_bar
+        if native_ok and not self.seal_bar:
+            return self._tick_cost(frame, dt_s)
+        seal_ok = native_ok
 
         candidates: list[int] = []
         seal_row = []
@@ -479,8 +539,7 @@ class OrangeClock:
                 self._solver_unseen_s += max(0.0, dt_s)
             cb = self.costbar.read(frame)
             self.latest_frame = cb.estimated_subframe
-            reason = ("non_native_resolution" if not native_ok else
-                      "seal_not_seen_yet" if self.seal_bar else "no_seal_bar_on_this_stage")
+            reason = "seal_not_seen_yet" if native_ok else "non_native_resolution"
             return ClockReading(
                 total_frame=self.latest_frame,
                 source=ClockSource.COSTBAR_FALLBACK,

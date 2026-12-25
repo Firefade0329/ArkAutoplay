@@ -868,7 +868,7 @@ class Panel:
         if event != "new" or g is None or g.waiting_since is None or self.worker is not None:
             return
         if not self.track.sure:
-            self._revoke("像是新的一局，可" + ("上一局停在 40 秒的整数倍附近" if self.track.cycle == CYCLE else "这一关没有印章条")
+            self._revoke("像是新的一局，可" + ("上一局停在 40 秒的整数倍附近" if self.track.cycle == CYCLE else "上一局还停在开局")
                          + "，分不清是不是关了暂停菜单", error=True)
             return
         why = self._not_same(g)
@@ -1026,8 +1026,8 @@ class Panel:
         if not errs:
             self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
             if not stages.has_seal_bar(ax.level_id):
-                self.log("注意：这一关没有印章条，时间按费用条算（1 秒回 1 费才对得上）。费用满了、费用条被挡住的时候不准；"
-                         "Auto 在涤墨以外的关还没验证过")
+                self.log("注意：这一关没有印章条，时钟数的是费用条。费用满 99 以后没有东西能数帧，那之后的时间是推的，可能差几帧；"
+                         "Auto 在涤墨以外的关还没在真机上验证过")
         if not errs and ax.groups():
             if check_points and self.v_mode.get() == "live" and self.v_points.get().strip():
                 groups = ax.groups()

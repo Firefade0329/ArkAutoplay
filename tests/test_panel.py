@@ -955,7 +955,7 @@ class NextRound(unittest.TestCase):
             self.assertEqual((told[-1], self.p.track.cycle), ((True, None), 1200))
             self.axis.write_text("关卡: LS-4\n卡栏: 桃金娘\n5s00 部署 桃金娘 4,2 右\n", encoding="utf-8")
             self.assertIsNotNone(self.p.check_axis(), self.p.axis_errs)
-            self.assertEqual((told[-1], self.p.track.cycle, self.p.watch.track.cycle), ((False, 1.0), 30, 30))
+            self.assertEqual((told[-1], self.p.track.cycle, self.p.watch.track.cycle), ((False, 1.0), None, None))
             ui[0] = None
             self.p.v_ui.set("90")
             self.assertEqual(told[-1], (False, 0.9))

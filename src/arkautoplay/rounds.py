@@ -13,8 +13,9 @@
 """
 from __future__ import annotations
 
+from arkautoplay.clock import MAIN, SURE
+
 CYCLE = 1200                        # 印章条一圈多少帧
-COST_CYCLE = 30                     # 没有印章条的关只读费用条：一费多少帧（1 秒回 1 费）
 OUT_S = 3.0                         # 费用尺明确说不在战斗、一直这么久，才可能是新的一局
 ZERO_FRAMES = 2                     # 第 0～2 帧都算“在开局”
 ZERO_S = 0.8                        # 开局要一直站住这么久（真的开局至少 1.42 秒，剩下的时间够程序开始跑；断开过的那次先站了 0.50 秒）
@@ -84,7 +85,8 @@ class FrameTrack:
     feed 返回 (帧, 事件)。事件：new 看着它开局的新一局；guess 没看到开局，可帧和原来那一局怎么也对不上（多半是新的一局，也可能是结算
     画面上假的数，sure 总是 False）；back 接回原来那一局；join 第一次接上（半路开始看）；lost 刚刚读不准了；"" 没事。
     sure：这次接上有没有把握。False 时帧可能差整圈（40 秒的倍数），或者分不清是不是新的一局。
-    cycle：关掉暂停菜单以后，费用尺读到的帧和原来的差几圈，一圈多少帧（没有印章条的关是一费）。"""
+    cycle：关掉暂停菜单以后，费用尺读到的帧和原来的差几圈，一圈多少帧。没有印章条的关是 None：那边的时钟自己记着帧，
+    菜单关掉以后接着数，是不是新的一局也由它分（费用尺 core/cost_clock.py 的 goes_on）。"""
 
     def __init__(self, cycle=CYCLE):
         self.cycle = cycle
@@ -101,11 +103,11 @@ class FrameTrack:
     def feed(self, r):
         if self.rounds.feed(r):
             # 第一次开局就停在 0～2 帧时，关菜单回原帧也满足开局判据。
-            near = self.frame is not None and self.frame >= self.cycle - NEAR_CYCLE and \
+            near = self.cycle and self.frame is not None and self.frame >= self.cycle - NEAR_CYCLE and \
                 min(self.frame % self.cycle, -self.frame % self.cycle) <= NEAR_CYCLE
             return self._sync(r, 0, "new", not (near or self._at_start))
         ok = r.in_battle and r.frame is not None and r.frame >= 0
-        if ok and r.source == "orange_seal" and r.frame > ZERO_FRAMES:
+        if ok and r.source in SURE and r.frame > ZERO_FRAMES:
             self._at_start = False                            # 看过后面的印章帧，不能拿上次开局的 0 当结束帧
         fits = ok and self.frame is not None and self.frame - 1 <= r.frame + self.base <= self._reach(self.frame, self.t, r.t)
         if fits and (self.synced or self._blink and r.t - self.t <= BLINK_S):
@@ -124,14 +126,14 @@ class FrameTrack:
         self._cand = c = (c[0], c[1], r.frame, r.t)
         held = r.t - c[0]
         # 从第 0 帧附近开始的多等一会儿：让 RoundWatch 先认是不是新的一局
-        need = SETTLE_LONG_S if not r.source.startswith("orange") else max(SETTLE_S, ZERO_S + 0.2 if c[1] <= ZERO_FRAMES else 0)
+        need = SETTLE_LONG_S if r.source not in MAIN else max(SETTLE_S, ZERO_S + 0.2 if c[1] <= ZERO_FRAMES else 0)
         if r.source != "fake" and held < need:
             return None, ""
         if self.frame is None:
-            return self._sync(r, 0, "join", r.source == "fake" or r.frame <= self.cycle // 2)
-        # 加几圈才不比原来的帧小。一圈很短时要照刚读回来那一刻算：等它站稳的这几秒里已经走过好几圈了
-        base = max(0, -(((r.frame if self.cycle == CYCLE else c[1]) + BACK_SLACK - self.frame) // self.cycle)) * self.cycle
-        if r.frame + base <= self._reach(self.frame, self.t, r.t):
+            return self._sync(r, 0, "join", r.source == "fake" or (r.frame <= self.cycle // 2 if self.cycle else not r.flaky))
+        # 加几圈才不比原来的帧小
+        base = max(0, -((r.frame + BACK_SLACK - self.frame) // self.cycle)) * self.cycle if self.cycle else 0
+        if (self.cycle or c[1] >= self.frame - BACK_SLACK) and r.frame + base <= self._reach(self.frame, self.t, r.t):
             still = c[1] + base - self.frame <= BACK_SLACK    # 一读回来就是原来停着的位置：开关菜单就是这样
             return self._sync(r, base, "back", still or c[0] - self.t <= SHORT_LOST_S)
         # 加圈以后快得不可能：没看到开局的新一局

@@ -95,9 +95,16 @@ class CostBarOnly(unittest.TestCase):
         if lamp:
             for s in (self.prof.seal_bar_roi, self.prof.alt_ui_scale.seal_bar_roi):
                 img[s.y - 2:s.y + s.height + 2, s.x:s.x + 420] = (252, 83, 17)
+        from ark_costruler.core.cost_clock import number_strip
         c, lead = ((self.prof.cost_bar_roi, 6.3) if ui < 0.95 else (self.prof.alt_ui_scale.cost_bar_roi, 7.0))
         n = max(0, round((frame % 30) / 30 * (c.width + lead) - lead))
         img[c.y:c.y + c.height, c.x:c.x + n] = 255
+        if frame % 30:
+            img[c.y:c.y + c.height, c.x - 7:c.x] = 70                             # 条左边那几个淡的像素
+        d = number_strip(1920, 1080, ui)
+        for i in range(7):                                                        # 费用数字：每一费不一样的几道竖线
+            if (frame // 30 + 8) >> i & 1:
+                img[d.y - 12:d.y + 12, d.x + 10 + 9 * i:d.x + 14 + 9 * i] = 255
         return Frame(width=1920, height=1080, timestamp_s=10 + frame / 30, pixels=img, pixel_format="rgb")
 
     def read(self, ck, frames, **kw):
@@ -109,21 +116,52 @@ class CostBarOnly(unittest.TestCase):
         self.assertEqual(len({f for f, _ in got[40:]}), 1)
         ck = self.clock()
         ck.use_costbar_only(True, 0.9)
-        got = self.read(ck, range(0, 400))
-        self.assertEqual({s for _, s in got}, {"costbar_fallback"})
-        late = [want - f for want, (f, _) in enumerate(got)]
-        self.assertEqual(sorted(set(late)), [0, 1])                               # 每费刚归零那一帧条太短、看不见，晚 1 帧
-        self.assertEqual([i for i, d in enumerate(late) if d], [i for i in range(400) if i % 30 == 1])
+        got = self.read(ck, range(0, 330))                                     # 画面照整 30 帧一费画；第 11 费多一帧在费用尺的测试里
+        self.assertEqual({s for _, s in got}, {"cost_bar"})
+        self.assertEqual([f for f, _ in got], list(range(330)))
         self.assertFalse(ck.wants_direction_cue)                                  # 印章条的取样行也不用截
 
-    def test_the_ui_scale_has_to_be_told(self):
-        for told, ok in ((1.0, True), (0.9, False)):
-            ck = self.clock()
-            ck.use_costbar_only(True, told)
-            got = self.read(ck, range(0, 100), ui=1.0)
-            self.assertEqual(got[-1][0] == 99, ok, told)
-        ck.use_costbar_only(True, 1.0)                                            # 后来改对了：从那时起重新数
-        self.assertEqual(self.read(ck, range(120, 151), ui=1.0)[-1][0], 30)
+    def test_a_wrong_ui_scale_is_noticed(self):
+        """设置里的界面缩放读不到、填错了：开局第 0 帧要站一秒多，这时换到另一种，不耽误数帧。"""
+        for told in (1.0, 0.9):
+            for ui in (1.0, 0.9):
+                ck = self.clock()
+                ck.use_costbar_only(True, told)
+                got = self.read(ck, [0] * 5 + list(range(1, 100)), ui=ui)
+                self.assertEqual((got[-1], ck.active_ui_scaler), ((99, "cost_bar"), ui), told)
+
+    def test_a_window_whose_frame_eats_two_columns(self):
+        """1920 宽的屏幕上开窗口，画面只有 1918 宽（用户的电脑，2026-12-24）：界面贴着边画，费用条照样读得准；涤墨照旧当成分辨率不对。"""
+        from types import SimpleNamespace
+
+        from ark_costruler.capture.registry import cost_clock_rois
+        from ark_costruler.core.color import extract_block
+
+        from arkautoplay.clock import NearNative, near_native
+        self.assertEqual([near_native(*s) for s in ((1920, 1080), (1918, 1080), (2558, 1440), (1600, 900), (1920, 1200))],
+                         [(1920, 1080), (1920, 1080), (2560, 1440), None, None])
+        ck, at = self.clock(), [0]
+
+        def grab():
+            f = self.picture(at[0])
+            f.pixels = np.delete(f.pixels, (600, 1300), axis=1)                   # 中间的往左 1 个像素，右边的 2 个
+            f.width = 1918
+            return f
+        back = NearNative(SimpleNamespace(grab_frame=grab, rois=(), name="x"), (1918, 1080), (1920, 1080))
+        ck.use_costbar_only(True, 0.9)
+        back.on, got = True, []
+        back.rois = rows = tuple(cost_clock_rois(self.prof))
+        self.assertEqual([(a.x - b.x, a.y - b.y) for a, b in zip(rows, back.rois)], [(2, 0)] * len(rows))
+        for at[0] in range(200):
+            r = ck.tick(back.grab_frame())
+            got.append((r.total_frame, r.source.value))
+        self.assertEqual(got, [(i, "cost_bar") for i in range(200)])
+        box = self.prof.battle_indicator_roi
+        self.assertTrue((extract_block(back.grab_frame(), box) == extract_block(self.picture(199), box)).all())
+        back.on = False
+        self.assertEqual((back.grab_frame().width, back.name), (1918, "x"))
+        back.rois = rows
+        self.assertEqual(back.rois, rows)
 
     def test_back_to_a_dimo_axis_the_seal_bar_is_read_again(self):
         ck = self.clock()

@@ -21,9 +21,9 @@ def has_seal_bar(level_id):
 
 
 def clock_cycle(level_id):
-    """时钟忘了圈数以后（关掉暂停菜单）帧会差多少的整数倍，给 rounds.FrameTrack。"""
-    from arkautoplay.rounds import COST_CYCLE, CYCLE
-    return CYCLE if has_seal_bar(level_id) else COST_CYCLE
+    """时钟忘了圈数以后（关掉暂停菜单）帧会差多少的整数倍，给 rounds.FrameTrack。数费用条的时钟自己记着帧，不会忘：None。"""
+    from arkautoplay.rounds import CYCLE
+    return CYCLE if has_seal_bar(level_id) else None
 
 
 @functools.lru_cache(maxsize=1)

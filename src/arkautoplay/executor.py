@@ -43,7 +43,7 @@ from arkautoplay import camera as CAM
 from arkautoplay import sidecal
 from arkautoplay import vision as V
 from arkautoplay.bar import BarTracker
-from arkautoplay.clock import Reading, raw_frame
+from arkautoplay.clock import COVERED, MAIN, SURE, Reading, raw_frame
 from arkautoplay.hud import Hud
 from arkautoplay.inputs import Abort
 from arkautoplay.logtext import Detail
@@ -442,7 +442,15 @@ class Executor:
                 self._last, self._last_img = (r.frame, r.t), r.img_t
             if not self._seal_seen:
                 self._note_seal(r)
+            if r.flaky and r.source not in ("orange_seal", "orange_frozen") and "dp_full" in r.note and "dp_full_at" not in self.info:
+                self.info["dp_full_at"] = r.frame
+                self.log(f"注意：第 {r.frame} 帧起费用满了，费用条不走，没有东西能数帧：这一局后面的帧是按时间推的，可能差几帧")
         return r
+
+    @property
+    def _bar_name(self):
+        """时钟读的是哪一条，给人看的名字。"""
+        return "印章条" if has_seal_bar(self.axis.level_id) else "费用条"
 
     _last_img = None                                          # 上一张读数的画面是什么时候画的
 
@@ -567,7 +575,7 @@ class Executor:
         """第一次读到印章条时做一次：记下来（之后退回费用条要停，_gate），界面缩放以时钟认出来的为准。
         不能只在锁定那一下看：开局第 0 帧印章条还没显示出来，时钟先按费用条读——真机 32 次实战里 25 次是这样开局的，
         其中一次界面缩放填错了，一直没被纠正（第二次全量审计 C01）。"""
-        if r.source.startswith("orange"):
+        if r.source in MAIN:
             self._seal_seen = True
             self._seal_first = raw_frame(r)                   # 认开局用：扣掉时差调整的平移
             self._src0 = r.source
@@ -619,7 +627,7 @@ class Executor:
             if self.s.resume and time.perf_counter() - t0 > 5:
                 raise Abort("续跑时没有锁定原局暂停画面，请手动核对")
             if self.s.again and "restart" in self.info and not (
-                    r.in_battle and r.source == "orange_seal" and r.frame is not None
+                    r.in_battle and r.source in SURE and r.frame is not None
                     and 0 <= raw_frame(r) <= OPENING_FRAMES and time.perf_counter() - r.t <= self.s.fresh_s):
                 raise Abort("重开后已失去刚确认的开局读数，不继续等下一局")
             if r.in_battle and r.frame is not None:
@@ -691,7 +699,7 @@ class Executor:
             self._status(frame=r.frame, source=r.source, player_pause=held)
             if r.frame is not None:
                 last_none = None
-                if self._seg is None and raw_frame(r) >= 1 and r.paused is False and r.source.startswith("orange"):
+                if self._seg is None and raw_frame(r) >= 1 and r.paused is False and r.source in MAIN:
                     self._seg = (r.frame, r.t, r.source)     # 开局走起来就开始量：第 1 组也知道是不是二倍速
                 if self.s.smart_speed and not self._slow and r.frame < frame:
                     self._smart_speed(r, frame)
@@ -704,7 +712,8 @@ class Executor:
                 elif now - still_t >= 10 and (said_t is None or now - said_t >= 10):   # 停帧时每 10 秒说一句（第四轮审计 F21）
                     said_t = now                              # 玩家自己暂停的：面板顶上标着〔主动暂停〕，停了多久只写日志文件（用户 2026-12-16）
                     self.log((Detail if r.paused is True else str)(f"时钟停在第 {r.frame} 帧已经 {now - still_t:.0f} 秒（{'暂停中' if r.paused else '没在走'}，来源 {r.source}），"
-                             f"在等第 {frame} 帧；游戏暂停着的话手动取消暂停"))
+                             f"在等第 {frame} 帧；游戏暂停着的话手动取消暂停"
+                             + ("" if has_seal_bar(self.axis.level_id) or r.paused else "。这一关要是不自然回费，费用条不动，数不了帧")))
             else:
                 last_none = last_none or time.perf_counter()
                 if time.perf_counter() - last_none > 5:
@@ -719,10 +728,10 @@ class Executor:
             self._check_stop()
             r = self._read()
             if r.frame is not None and raw_frame(r) > OPENING_FRAMES or time.perf_counter() - t0 > 5:
-                raise Abort("自动接上以后没看到印章条从头涨起来，拿不准是不是新的一局：不打。是的话手动点“开始”")
+                raise Abort(f"自动接上以后没看到{self._bar_name}从头涨起来，拿不准是不是新的一局：不打。是的话手动点“开始”")
             time.sleep(0.004)
         if self._seal_first is None or self._seal_first > OPENING_FRAMES:
-            raise Abort(f"自动接上以后印章条一露出来就是第 {self._seal_first} 帧，不是刚开局：不打")
+            raise Abort(f"自动接上以后{self._bar_name}一露出来就是第 {self._seal_first} 帧，不是刚开局：不打")
 
     def _wait_foreground(self, frame):
         """第一次发输入前：游戏不在前台就等用户点一下游戏窗口（之后再失去前台就停）。"""
@@ -785,7 +794,7 @@ class Executor:
             elif r.t != last_t and r.t >= t_ok:
                 last_t = r.t
                 info["sources"].add(r.source)
-                occl = occluded_ok and r.source == "orange_frozen"
+                occl = occluded_ok and r.source == "orange_frozen"   # 只有印章条被挡住时还有费用条能证明没走
                 if r.frame is None:
                     first_f, cnt = None, 0
                 else:
@@ -821,7 +830,7 @@ class Executor:
         这时按暂停键是瞎切换——游戏要是其实停着，按了反而会跑起来。"""
         info = getattr(self, "_settle_info", None) or {}
         src = info.get("sources") or set()
-        return bool(src) and src <= {"orange_frozen"} and not info.get("moved")
+        return bool(src) and src <= set(COVERED) and not info.get("moved")
 
     def _pk(self):
         """暂停键给人看的名字。"""
@@ -834,8 +843,8 @@ class Executor:
         if r.frame is None or not r.in_battle or age > self.s.fresh_s:
             why = r.note or ("不在战斗" if not r.in_battle else ("读不到帧" if r.frame is None else f"读数 {age:.1f} 秒前的"))
             raise Abort(f"{what}前时钟读数不可用（来源 {r.source}：{why}），不发输入，停下")
-        if (self._src0 or "").startswith("orange") and r.source == "costbar_fallback":
-            raise Abort(f"{what}前时钟从印章条退回了费用条估算（帧不可信），不发输入，停下")
+        if self._src0 in MAIN and r.source == "costbar_fallback":
+            raise Abort(f"{what}前时钟读不到{self._bar_name}、退回了费用条粗估（帧不可信），不发输入，停下")
         return r
 
     def _gate(self, what, paused_at=None):
@@ -844,17 +853,17 @@ class Executor:
         不满足就停，不发这个输入。返回这次读数。"""
         self._check_stop()
         r = self._usable(self._read(), what)
-        if (paused_at is not None and r.source == "orange_frozen" and r.frame == paused_at and r.paused is False
+        if (paused_at is not None and r.source in COVERED and r.frame == paused_at and r.paused is False
                 and getattr(self, "_occl_still_at", None) != paused_at):
             f, st = self._settle(time.perf_counter(), occluded_ok=True)       # 印章条被挡住：当场按费用条确认帧没动（审计 F04）
             if st == "paused" and f == paused_at and self._settle_info.get("occluded_still"):
                 self._occl_still_at = f
             r = self._usable(self._read(), what)              # 等了这一会儿以后重读的才是放行用的读数：同样要过硬条件（Dot 2026-12-11 B1）
-        occl_ok = (r.source == "orange_frozen" and r.frame == paused_at
+        occl_ok = (r.source in COVERED and r.frame == paused_at
                    and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
         if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
             seen = f"时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，原来停在第 {paused_at} 帧"
-            running = r.paused is False and r.source != "orange_frozen"   # 印章条被挡住时“在跑”是看暂停图标猜的，不算数
+            running = r.paused is False and r.source not in COVERED   # 印章条被挡住时“在跑”是看暂停图标猜的，不算数
             if not self.s.simple or running:                  # 简易模式只放过“还停着、帧对不上”；游戏明确在跑时照样停：
                 raise Abort(f"{what}前游戏不在暂停（{seen}），不发输入，停下")   # 这时发操作帧全是乱的，选中还会把暂停按反（审计 C03）
             self.log(Detail(f"  简易模式：{what}前{seen}；只记一笔，照做"))
@@ -877,7 +886,7 @@ class Executor:
             r = self._read()
             fresh = r.frame is not None and r.in_battle and time.perf_counter() - r.t <= self.s.fresh_s
             if st == "running" and self._occluded_only():
-                self.log(f"  中途停下：时钟读不到帧（印章条被挡住，帧停在 {f}），只有暂停图标说在跑，没补按暂停——请手动检查游戏是不是在跑")
+                self.log(f"  中途停下：时钟读不到帧（{self._bar_name}被挡住，帧停在 {f}），只有暂停图标说在跑，没补按暂停——请手动检查游戏是不是在跑")
             elif st == "running" and fresh:
                 self.inp.key(self.s.pause_key, force=True)
                 f2, st2 = self._settle(time.perf_counter(), check_stop=False)
@@ -923,7 +932,7 @@ class Executor:
         f, st = self._settle(time.perf_counter(), resumed=True)
         if st == "paused" and f == self._cur:
             r = self._read()
-            if r.paused is True and r.frame == f and r.source == "orange_seal" and self._plain(r):
+            if r.paused is True and r.frame == f and r.source in SURE and self._plain(r):
                 # 平常画面、暂停键还是停着的样子、帧一点没动：这一下游戏没认到，再按一次。单位菜单开着（慢动作）不走这里
                 self.log(Detail(f"  按了{self._pk()}继续，游戏还停在第 {f} 帧，再按一次"))
                 self.info["resume_again"] = self.info.get("resume_again", 0) + 1
@@ -935,7 +944,7 @@ class Executor:
             # 以前在这里直接停下）。多看一会儿：帧动了、或者印章条回来并且说在跑，就是跑起来了。
             if not self._wait_occluded_resume(f):
                 # 还是看不出来：不停。这时没有输入要发；游戏要是真停着，等下一组那里每 10 秒会说一句。
-                self.log(f"  按了{self._pk()}继续，印章条被挡住、帧停在 {f} 没动，只有暂停图标说在跑：没法确认游戏跑起来了；"
+                self.log(f"  按了{self._pk()}继续，{self._bar_name}被挡住、帧停在 {f} 没动，只有暂停图标说在跑：没法确认游戏跑起来了；"
                          f"不停，接着等下一组（游戏要是真停着，手动按一下{self._pk()}）")
         elif st != "running":
             why = f"按了{self._pk()}继续，没能确认游戏正常运行（{st}，第 {f} 帧）"
@@ -1132,8 +1141,8 @@ class Executor:
             r = self._read()
             # 暂停中尺子修正一帧，或者印章被挡住、临时退回费用条，都不能当成玩家按了继续。
             moved = (r.frame is not None and r.frame > at and r.paused is False and r.in_battle
-                     and time.perf_counter() - r.t <= self.s.fresh_s and r.source != "orange_frozen"
-                     and not ((self._src0 or "").startswith("orange") and r.source == "costbar_fallback"))
+                     and time.perf_counter() - r.t <= self.s.fresh_s and r.source not in COVERED
+                     and not (self._src0 in MAIN and r.source == "costbar_fallback"))
             self._status(frame=r.frame, source=r.source, player_pause=not moved, pause_note=note if not moved else "")
             if moved:
                 break
@@ -1214,7 +1223,7 @@ class Executor:
             return
         if not live and now < p["next"] or (pending is not None and r.t - pending[2] < SPEED_SETTLE_S):
             return
-        if not (r.paused is False and r.in_battle and r.source == "orange_seal" and now - r.t <= self.s.fresh_s):
+        if not (r.paused is False and r.in_battle and r.source in SURE and now - r.t <= self.s.fresh_s):
             return
         p["next"] = now + SPEED_LOOK_S
         st, seen = (None if r.speed == "unknown" else r.speed, "时钟没给") if live else self._speed_icon()
@@ -1309,7 +1318,7 @@ class Executor:
         while time.perf_counter() < deadline:
             self._check_stop()
             r = self._read()
-            if r.frame is not None and (r.frame > f or (r.source != "orange_frozen" and r.paused is False)):
+            if r.frame is not None and (r.frame > f or (r.source not in COVERED and r.paused is False)):
                 return True
             time.sleep(0.004)
         return False
@@ -1469,7 +1478,7 @@ class Executor:
         self._occl_still_at = None
         f, st = self._settle(time.perf_counter(), occluded_ok=True)
         if st == "running":
-            why = "费用条在走" if self._settle_info.get("sources") == {"orange_frozen"} else "时钟说在跑"
+            why = "费用条在走" if self._settle_info.get("sources", set()) <= set(COVERED) else "时钟说在跑"
             self.log(Detail(f"  选中后游戏在跑（第 {f} 帧，{why}），补按一下暂停"))
             self._push(self.s.pause_key)
             f, st = self._settle(time.perf_counter(), occluded_ok=True)
@@ -1554,7 +1563,7 @@ class Executor:
             released = time.perf_counter()
             nxt, st = self._settle(released)
             if st == "running" and self._occluded_only():
-                raise Abort(f"步进后印章条被挡住、帧停在 {nxt}，只有暂停图标说在跑：判断不了游戏状态，不补按暂停，停下")
+                raise Abort(f"步进后{self._bar_name}被挡住、帧停在 {nxt}，只有暂停图标说在跑：判断不了游戏状态，不补按暂停，停下")
             if st == "running":                              # 两下只被认了一下：游戏在跑
                 self.log(Detail(f"  步进后游戏在跑（第 {nxt} 帧，可能两下只算了一下），补按一下暂停"))
                 self.last_rescue = dict(running_at=nxt, hold_ms=self.hold, released=round(released, 4), retry_at=round(time.perf_counter(), 4))
@@ -1813,7 +1822,7 @@ class Executor:
             # 截图到现在人可能自己按了暂停：按之前再看一眼时钟。直接取读数，不走 _read：因为“时钟帧跳了”停下时，
             # _read 会把同一个错再报一遍，可这正是最常见的意外停下，游戏真的在跑。
             r, now = self.clock.latest(), time.perf_counter()
-            if (r.frame is None or not r.in_battle or r.paused is not False or r.source == "orange_frozen"
+            if (r.frame is None or not r.in_battle or r.paused is not False or r.source in COVERED
                     or now - r.t > self.s.fresh_s or now - captured_at > self.s.fresh_s):
                 self.log(f"  停下时截图里游戏在跑，时钟没跟着确认，没按{self._pk()}——请看一眼游戏是不是还在跑")
                 return
@@ -2201,7 +2210,7 @@ class Executor:
         r = self._gate("分段执行", paused_at=cur)
         if r.paused is not True or r.frame != cur:
             raise Abort("无法确认仍暂停在原帧，请手动核对")
-        if self.resume_file is not None and r.source != "orange_seal":
+        if self.resume_file is not None and r.source not in SURE:
             raise Abort("印章条读数不清楚，无法核对分段存档，请手动接手")
 
     def _stop_point(self, next_group, cur, why):

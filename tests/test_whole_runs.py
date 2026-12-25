@@ -64,6 +64,24 @@ class WholeRuns(unittest.TestCase):
                         if name.startswith("1-2-4"):
                             self.assertEqual(set(late), {0})
 
+    def test_every_computer_finishes_without_a_seal_bar_too(self):
+        """没有印章条的关：时钟数费用条，从第 0 帧起就读得准。停着的时候拿卡划过费用条，那一会儿读不到（cost_covered，帧停着）。"""
+        def covered(g, _opening, at, _t):
+            return "cost_covered" if g._frame_at(at)[1] and int(at * 10) % 10 < 3 else "cost_bar"
+        for hide in (False, True):
+            with mock.patch.object(S.Game, "_source", covered if hide else S.Game._source):
+                for name, m in S.MACHINES.items():
+                    lags = None
+                    for seed in (1, 2):
+                        with self.subTest(name=name, hide=hide, seed=seed):
+                            if lags is None and name.startswith("极端"):
+                                lags = S.one(self.axis, dict(m, cost=True), seed)[1]._lags
+                                continue
+                            late, ex, _ = self.play(self.axis, dict(m, cost=True), seed, lags)
+                            lags = ex._lags
+                            self.assertLessEqual(max(late), 2)
+                            self.assertEqual(ex.info["clock_source"][:5], "cost_")
+
     def test_step_back_right_before_a_group_does_not_wait_for_the_player(self):
         """时钟改正读数、停住时离下一组已经很近：再按继续就会走过头，直接步进过去。离得远的自动继续，都不等人（用户 2026-12-22）。"""
         wait = S.E.Executor._wait_player

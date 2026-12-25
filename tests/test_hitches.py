@@ -460,14 +460,14 @@ class SpeedFromTheClock(unittest.TestCase):
 class ClockThread(unittest.TestCase):
     """SealClock 的后台线程，截图和费用尺是假的。"""
 
-    def run_clock(self, snaps, hz=None, ck=None, at={}):
+    def run_clock(self, snaps, hz=None, ck=None, at={}, backend=None):
         """snaps：每次截图费用尺给的 (来源, 帧, 停着)。at：第几次截图时做什么。返回 (每次截图的时刻, 时钟, 告诉费用尺的关卡)。"""
         import time
 
         from ark_costruler.config import resolve_profile
         ck = ck or C.SealClock(log=lambda _: None)
         ck.hz = hz
-        times, backend, engine = [], mock.Mock(rois=()), mock.Mock()
+        times, backend, engine = [], backend or mock.Mock(rois=()), mock.Mock()
         backend.last_new_s = 5.0
 
         def grab():
@@ -502,6 +502,19 @@ class ClockThread(unittest.TestCase):
                               at={3: lambda: ck.set_stage(False, 1.0), 6: lambda: ck.set_stage(True)})[2]
         self.assertEqual(told, [(True, 1.0), (False, None)])
         self.assertEqual(self.run_clock([("orange_seal", 1, False)] * 3, hz=1000)[2], [])      # 涤墨：什么都不用说
+
+    def test_the_cost_rows_are_captured_only_without_a_seal_bar(self):
+        from ark_costruler.capture.registry import cost_clock_rois
+        from ark_costruler.config import resolve_profile
+        prof = resolve_profile("pc_1080p", None)
+        want = set(cost_clock_rois(prof))
+        for seal in (False, True):
+            ck = C.SealClock(log=lambda _: None, seal_bar=seal, ui=0.9)
+            backend = mock.Mock(rois=(prof.seal_bar_roi,))
+            self.run_clock([("cost_bar", 1, False)] * 3, hz=1000, ck=ck, backend=backend)
+            self.assertIsNone(ck.error)
+            self.assertEqual((want <= set(backend.rois), want.isdisjoint(backend.rois)), (not seal, seal))
+        self.assertEqual(ck.engine.clock.game_speed, 2)                           # 费用满着的时候没东西能数帧，按倍速推
 
     def test_outside_battle_it_looks_less_often(self):
         """不在战斗（主界面、编队、结算）一秒以后放慢到每秒 20 次；一进战斗马上恢复。"""

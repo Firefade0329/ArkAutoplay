@@ -22,6 +22,8 @@ SOURCE_BADGE_MAP: dict[ClockSource, tuple[str, str]] = {
     ClockSource.ORANGE_SEAL: ("SEAL", PALETTE_CYAN),
     ClockSource.ORANGE_FROZEN: ("OCCLUDED", PALETTE_AMBER),
     ClockSource.COSTBAR_FALLBACK: ("DP-FALLBACK", PALETTE_AMBER),
+    ClockSource.COST_BAR: ("DP", PALETTE_CYAN),
+    ClockSource.COST_COVERED: ("OCCLUDED", PALETTE_AMBER),
     ClockSource.IDLE: ("IDLE", PALETTE_MUTED),
 }
 
@@ -93,7 +95,7 @@ class OverlayViewModel:
         else:
             relative_text = ""
 
-        cursor_blocked = reading.source == ClockSource.ORANGE_FROZEN
+        cursor_blocked = reading.source in (ClockSource.ORANGE_FROZEN, ClockSource.COST_COVERED)
         if reading.is_flaky:
             badge_text = "FLAKY"
             badge_color = PALETTE_DANGER

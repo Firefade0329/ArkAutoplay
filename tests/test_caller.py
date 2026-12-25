@@ -133,20 +133,39 @@ class Rounds(unittest.TestCase):
             self.assertEqual(last[-1], frame + 89)
             self.assertNotIn(True, [f is not None and f > frame + 89 for f, _ in got])
 
-    def test_without_a_seal_bar_the_menu_loses_whole_costs_not_40_seconds(self):
-        """没有印章条的关：关掉菜单费用尺从 0 重新数，只剩一费里走到哪儿。游戏在菜单里是停着的，所以接回原来那一帧，不能加 1200。"""
-        for frame in (162, 462, 1199, 2475):
+    def test_without_a_seal_bar_the_clock_keeps_its_own_count(self):
+        """没有印章条的关：时钟数费用条，关掉菜单自己接着数（费用尺 cost_clock 的测试），这边照它说的接，不加整圈；
+        从半路才开始看的帧说明没把握；真的重开从 0 数，哪怕上一局停在哪儿。"""
+        def script(*parts):
             s = Script()
-            run = lambda sec, a: s._add(sec, lambda x: Reading(int(a + x * 30 + 1e-6), False, True, "costbar_fallback", s.t))
-            run(4, frame - 119).out(10)
-            run(8, frame % 30)
-            for cycle, ok in ((30, True), (1200, False)):
-                tr, got = FrameTrack(cycle), []
-                for r in s.rows:
-                    got.append(tr.feed(r))
-                if ok:
-                    self.assertEqual([e for _, e in got if e], ["join", "lost", "back"], frame)
-                self.assertEqual(got[-1][0] == frame + 239, ok, (frame, cycle, got[-1]))
+            for sec, a, flaky in parts:
+                if a is None:
+                    s.out(sec)
+                else:
+                    s._add(sec, lambda x, a=a, k=flaky: Reading(int(a + x * 30 + 1e-6), False, True, "cost_bar", s.t, flaky=k))
+            return s.rows
+        for frame in (162, 1199, 2475):
+            tr, got = FrameTrack(None), []
+            for r in script((4, frame - 119, False), (10, None, 0), (8, frame, False)):
+                got.append(tr.feed(r) + (tr.sure,))
+            self.assertEqual([x[1:] for x in got if x[1]], [("join", True), ("lost", True), ("back", True)], frame)
+            self.assertEqual(got[-1][0], frame + 239, frame)
+        tr, got = FrameTrack(None), []
+        for r in script((4, 7, True), (10, None, 0), (4, 12, True)):              # 都是半路接上的：和原来那一局对不上
+            got.append(tr.feed(r) + (tr.sure,))
+        self.assertEqual(got[-1][0], 131)
+        self.assertFalse(got[-1][2])
+        for old in (6, 75, 1500, 2390):
+            tr, ev = FrameTrack(None), []
+            s = Script()
+            s._add(3, lambda x: Reading(int(old + x * 30 + 1e-6), False, True, "cost_bar", s.t))
+            s.out(6)
+            s._add(1.5, lambda x: Reading(0, False, True, "cost_bar", s.t))
+            s._add(3, lambda x: Reading(int(x * 30 + 1e-6), False, True, "cost_bar", s.t))
+            for r in s.rows:
+                f, e = tr.feed(r)
+                ev += [(e, tr.sure)] if e else []
+            self.assertEqual((ev[-1], f), (("new", True), 89), old)
 
     def test_restart_counts_from_zero_whatever_the_old_frame_was(self):
         for old in (6, 75, 2390, 4916):

@@ -1,0 +1,344 @@
+"""The DP-bar clock for stages without the seal bar (core/cost_clock.py).
+
+``data/cost_clock_two_battles_1080p.json.gz`` is what one recording shows (2026-12-24, CN client, 1920x1080 with a
+1918 px wide window, UI 90%, 60 fps): stage 1-7 and stage 7-18 in practice mode, with Closure (DP below zero), Vulpisfoglia
+(+15% natural recovery), 1x / 2x / 0.2x, pauses, the pause menu, cards dragged over the bar and DP at 99. ``runs`` holds
+the looks of consecutive pictures: [pictures, hud, full, px, started, negative, button, speed, number], ``strips`` the
+raw scanlines of single pictures. Independent of the bar, frames have to follow real time while the speed button and
+the pause button say the game runs: 30 a second at 1x, 60 at 2x.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import unittest
+from pathlib import Path
+from statistics import median
+
+from ark_costruler.capture.registry import cost_clock_rois
+from ark_costruler.config import resolve_profile
+from ark_costruler.core.clock import OrangeClock
+from ark_costruler.core.cost_clock import EMPTY_LOOK, STEP, CostClock, CostLook, bar_strip, look, number_strip
+from ark_costruler.types import ClockSource, Frame
+
+DATA = Path(__file__).parent / "data" / "cost_clock_two_battles_1080p.json.gz"
+PROFILE = resolve_profile("pc_1080p", None)
+ROI, LEAD = PROFILE.cost_bar_roi, PROFILE.cost_bar_lead_px
+
+
+def load():
+    return json.loads(gzip.decompress(DATA.read_bytes()))
+
+
+def replay(name, *, tell_speed=True):
+    """Feed one battle; return (clock, [(t, frame, button, speed, exact, look)])."""
+    battle = load()["battles"][name]
+    clock, t, out = CostClock(ROI.width, LEAD), battle["t0"], []
+    for count, hud, full, px, started, negative, button, speed, number in battle["runs"]:
+        seen = CostLook(bool(hud), bool(full), px, None if started is None else bool(started),
+                        None if negative is None else bool(negative), tuple(c == "1" for c in bin(int(number, 16))[3:]) if number else ())
+        for _ in range(count):
+            frame = clock.step(seen, t, running=None if button is None else bool(button), speed=speed or None if tell_speed else None)
+            out.append((t, frame, button, speed, clock.exact, seen))
+            t += 1 / 60
+    return clock, out
+
+
+def stretches(out):
+    """Stretches of at least 0.3 s with the game running at one shown speed: (t0, t1, speed, frames counted)."""
+    found, start = [], None
+    for i, (t, _f, button, speed, _e, _s) in enumerate([*out, (0, 0, 0, 0, 0, 0)]):
+        on = button == 1 and speed in (1, 2) and _f is not None
+        if start is not None and (not on or out[start][3] != speed):
+            a, b = out[start], out[i - 1]
+            if b[0] - a[0] >= 0.3:
+                found.append((a[0], b[0], a[3], b[1] - a[1]))
+            start = None
+        if on and start is None:
+            start = i
+    return found
+
+
+class RecordedBattles(unittest.TestCase):
+    def test_frames_follow_real_time_wherever_the_buttons_show_it(self):
+        for name, least in (("1-7", 40), ("7-18", 50)):
+            _clock, out = replay(name)
+            found = stretches(out)
+            self.assertGreaterEqual(len(found), least, name)
+            off = [(round(a, 2), round(b, 2), v, n, round((b - a) * 30 * v, 1)) for a, b, v, n in found if abs(n - (b - a) * 30 * v) > 1.6]
+            self.assertEqual(off, [], name)
+
+    def test_no_frame_is_slipped_at_1x(self):
+        """Against real time the count may not shift by a frame anywhere inside a stretch at 1x (two pictures a frame).
+        At 2x a recording at 60 fps cannot show this: pictures repeat and skip by themselves."""
+        for name, least in (("1-7", 1200), ("7-18", 2000)):
+            out, i, seen, bad = replay(name)[1], 0, 0, []
+            while i < len(out):
+                j = i
+                while j < len(out) and out[j][2] == 1 and out[j][3] == 1 and not out[j][5].full:
+                    j += 1
+                moves = [(out[k][0], out[k][1]) for k in range(i + 1, j) if out[k][1] != out[k - 1][1]]
+                if len(moves) >= 8:
+                    seen += len(moves)
+                    late = [f - 30 * t for t, f in moves]
+                    slip = median(late[-4:]) - median(late[:4])
+                    if abs(slip) > 0.6:
+                        bad.append((round(out[i][0], 2), round(out[j - 1][0], 2), round(slip, 2)))
+                i = max(j, i + 1)
+            self.assertEqual(bad, [], name)
+            self.assertGreater(seen, least, name)
+
+    def test_every_frame_is_exact_until_dp_is_full(self):
+        for name, at_full in (("1-7", 3227), ("7-18", 4340)):
+            _clock, out = replay(name)
+            first = next(i for i, o in enumerate(out) if o[5].full)
+            self.assertTrue(all(o[4] for o in out[:first]), name)
+            self.assertEqual(out[first][1], at_full, name)
+            self.assertFalse(any(o[4] for o in out[first:]), name)
+
+    def test_the_count_never_goes_back_and_never_leaps(self):
+        for name in ("1-7", "7-18"):
+            seq = [o[1] for o in replay(name)[1] if o[1] is not None]
+            self.assertEqual([(a, b) for a, b in zip(seq, seq[1:]) if not 0 <= b - a <= 5], [], name)
+
+    def test_the_pause_menu_costs_no_frames(self):
+        _clock, out = replay("1-7")                          # menus at 183.7..187.6 (paused) and 198.6..200.4 (running)
+        at = lambda t: min(out, key=lambda o: abs(o[0] - t))[1]  # noqa: E731
+        self.assertLessEqual(at(187.6) - at(183.6), 3)
+        self.assertLessEqual(at(200.4) - at(198.6), 3)
+
+    def test_what_single_pictures_show(self):
+        width = load()["number_width"]
+        self.assertEqual(width, number_strip(1920, 1080, 0.9).width)
+        for item in load()["strips"]:
+            rows = {bar_strip(ROI): item["bar"], number_strip(1920, 1080, 0.9): item["number"]}
+            frame = Frame(1920, 1080, 0.0, row_sampler=lambda r, rows=rows: [(v, v, v) for v in rows.get(r, [])])
+            seen = look(frame, ROI, 0.9)
+            self.assertEqual([seen.hud, seen.full, seen.px, seen.negative], item["look"], item["t"])
+
+
+class Game:
+    """The client's own DP timer and bar (BattleCostManager.UpdateCost, UICostPanel): integers, Q32.32."""
+
+    PERIOD, DT, READY = 2**32, 143165440, 42950
+
+    def __init__(self, width=ROI.width, lead=LEAD, period_s=1.0):
+        self.width, self.lead, self.period = width, lead, int(self.PERIOD * period_s)
+        self.left, self.frame, self.boost, self.cost = self.period, 0, 1.0, 10
+
+    def tick(self):
+        self.frame += 1
+        self.left -= int(self.DT * self.boost * (0.5 if self.cost < 0 else 1.0))
+        if self.left <= self.READY:
+            self.left += self.period
+            self.cost += 1
+
+    def look(self):
+        p = 1 - self.left / self.period
+        px = max(0, min(self.width, round(p * (self.width + self.lead) - self.lead)))
+        filled = p * (self.width + self.lead)
+        started = None if px or 1.5 < filled < 3.5 else filled >= 3.5
+        return CostLook(True, False, px, started, self.cost < 0, tuple(bool(self.cost + 8 >> i & 1) for i in range(7)))
+
+
+class ClientRules(unittest.TestCase):
+    def follow(self, game, frames, *, pictures=2, clock=None, t=0.0, events=None):
+        clock = clock or CostClock(game.width, game.lead)
+        wrong = []
+        for _ in range(frames):
+            for _k in range(pictures):
+                t += 1 / 60
+                got = clock.step(game.look(), t, running=True)
+                if got != game.frame:
+                    wrong.append((game.frame, got))
+            if events and game.frame in events:
+                events[game.frame](game)
+            game.tick()
+        return clock, wrong, t
+
+    def test_plain_recovery_including_the_long_eleventh_point(self):
+        clock, wrong, _ = self.follow(Game(), 1500)
+        self.assertEqual((wrong, clock.exact), ([], True))
+
+    def test_every_layout(self):
+        for name in ("pc_1080p", "pc_1440p"):
+            p = resolve_profile(name, None)
+            for roi, lead in ((p.cost_bar_roi, p.cost_bar_lead_px), (p.alt_ui_scale.cost_bar_roi, p.alt_ui_scale.cost_bar_lead_px)):
+                self.assertEqual(self.follow(Game(roi.width, lead), 700)[1], [], (name, roi))
+
+    def test_below_zero_and_faster_recovery_multiply(self):
+        """The count is right within one frame while a change of speed is being learned, and exact afterwards."""
+        def deploy(boost, cost):
+            def f(g):
+                g.boost, g.cost = boost, cost
+            return f
+        for boost in (1.10, 1.13, 1.15):
+            events = {97: deploy(boost, 5), 400: deploy(boost, -4), 900: deploy(1.0, -2), 1300: deploy(1.0, 20)}
+            clock, wrong, _ = self.follow(Game(), 1800, events=events)
+            self.assertEqual([w for w in wrong if abs(w[0] - w[1]) > 1], [], boost)
+            self.assertLess(len(wrong), 40, boost)
+            self.assertEqual(self.follow(Game(), 0, clock=clock)[1], [])
+            self.assertEqual([w for w in wrong if w[0] > 1320], [], boost)
+
+    def test_a_contract_with_a_quarter_of_the_recovery(self):
+        """120 frames a point, 1.4 px a frame (0.7 below zero): single frames blur, but nothing adds up."""
+        def cost(value):
+            return lambda g: setattr(g, "cost", value)
+        for pictures in (1, 2, 3, 4):                        # 2x, 1x, and a game that lags: real time must not add frames
+            clock = CostClock(ROI.width, LEAD, frames_per_dp=120)
+            clock, wrong, _ = self.follow(Game(period_s=4.0), 1500, pictures=pictures, clock=clock, events={300: cost(-3), 700: cost(5)})
+            # the first frames of a point (4, below zero 9) show nothing; what was guessed there is made up for right after
+            self.assertLess(sum(abs(a - b) > 3 for a, b in wrong), 60, pictures)
+            self.assertLessEqual(max(abs(a - b) for a, b in wrong), 7, pictures)
+            self.assertEqual((clock.boost, clock.exact), (1.0, True), pictures)
+
+    def test_a_bar_a_hair_behind_after_a_long_pause_is_not_a_whole_turn(self):
+        """Paused in the first frames of a point, a unit picked up for seconds (no pause button, bar covered), then the bar
+        reads one frame less than counted: that is no turn of 29 frames (a recording at 0.25x recovery, 2026-12-18)."""
+        for frames_per_dp, period, into in ((30, 1.0, 1), (120, 4.0, 5)):
+            game = Game(period_s=period)
+            clock, _, t = self.follow(game, frames_per_dp + into, clock=CostClock(ROI.width, LEAD, frames_per_dp=frames_per_dp))
+            at = clock.step(game.look(), t, running=False)
+            self.assertEqual(at, frames_per_dp + into)
+            covered, behind = (CostLook(True, False, px, started, False, (True,)) for px, started in ((None, None), (0, False)))
+            for i in range(1200):
+                t += 1 / 60
+                clock.step(covered if i < 1100 else behind, t, running=None)
+            self.assertLessEqual(clock.frame - at, 1, frames_per_dp)
+            self.assertTrue(clock.exact)
+
+    def test_frame_steps_out_of_a_pause_are_seen_one_by_one(self):
+        """Also the first two frames of a point, which show no bright pixel: the faint ones left of the bar tell them apart."""
+        for cost, boost in ((10, 1.0), (-3, 1.0), (10, 1.15), (-3, 1.15)):
+            game, clock, t = Game(), CostClock(ROI.width, LEAD), 0.0
+            game.boost, game.cost = boost, cost
+            clock.step(game.look(), t, running=False)
+            clock.boost = boost
+            for _ in range(150):
+                game.tick()
+                if cost < 0:
+                    game.cost = cost
+                t += 0.02
+                clock.step(game.look(), t, running=True)     # the one picture in between
+                for _k in range(6):
+                    t += 1 / 60
+                    clock.step(game.look(), t, running=False)
+                self.assertLessEqual(abs(clock.frame - game.frame), 0 if game.look().px or game.look().started is not None else 1, (cost, boost, game.frame))
+
+    def test_a_covered_bar_is_counted_over(self):
+        for gap in (3, 20, 47, 95):
+            game = Game()
+            clock, _, t = self.follow(game, 200)
+            for _ in range(gap):
+                for _k in range(2):
+                    t += 1 / 60
+                    clock.step(CostLook(True, False, None, None, False, ()), t, running=True)
+                    self.assertTrue(clock.covered)
+                game.tick()
+            _, wrong, _ = self.follow(game, 60, clock=clock, t=t)
+            self.assertEqual((wrong, clock.exact), ([], True), gap)
+
+    def test_full_dp_goes_on_with_real_time_and_says_so(self):
+        game = Game()
+        clock, _, t = self.follow(game, 200)
+        full = CostLook(True, True, None, None, False, (True,))
+        for _ in range(300):
+            t += 1 / 60
+            clock.step(full, t, running=True, speed=2)
+        self.assertFalse(clock.exact)
+        self.assertTrue(clock.full)
+        self.assertAlmostEqual(clock.frame, 200 + 300, delta=30)
+        at = clock.frame
+        for _ in range(60):
+            t += 1 / 60
+            clock.step(full, t, running=False)
+        self.assertEqual(clock.frame, at)
+        spent = Game()
+        for _ in range(40):
+            t += 1 / 30
+            clock.step(spent.look(), t, running=True)
+            spent.tick()
+        self.assertAlmostEqual(clock.frame, at + 39, delta=1)
+
+
+class WholeClock(unittest.TestCase):
+    """OrangeClock told that the stage has no seal bar: battle on and off, menu, new battle."""
+
+    def setUp(self):
+        self.clock, self.t = OrangeClock(PROFILE), 0.0
+        self.clock.use_costbar_only(True, 0.9)
+
+    def show(self, seen, seconds, *, battle=True, paused=False, tick=None):
+        """``seen``: a CostLook or a function that gives one; ``tick``: called for every second picture (1x)."""
+        out = []
+        import ark_costruler.core.clock as module
+        real = module.look
+        try:
+            for i in range(round(seconds * 60)):
+                self.t += 1 / 60
+                module.look = lambda *_a: seen() if callable(seen) else seen
+                out.append(self.clock.tick(Frame(1920, 1080, self.t, metadata={"in_battle": battle, "is_paused": paused})))
+                if tick and i % 2:
+                    tick()
+        finally:
+            module.look = real
+        return out
+
+    def opening(self, game):
+        self.show(EMPTY_LOOK, 6.0, battle=False)
+        return self.show(game.look, 1.5)
+
+    def test_opening_running_and_covered(self):
+        game = Game()
+        got = self.opening(game)
+        self.assertEqual({(r.total_frame, r.source, r.is_flaky) for r in got}, {(0, ClockSource.COST_BAR, False)})
+        got = self.show(game.look, 4, tick=game.tick)
+        self.assertEqual((got[-1].total_frame, got[-1].source, got[-1].in_battle), (119, ClockSource.COST_BAR, True))
+        got = self.show(CostLook(True, False, None, None, False, ()), 0.2)
+        self.assertEqual({(r.total_frame, r.source) for r in got}, {(119, ClockSource.COST_COVERED)})
+
+    def test_a_menu_keeps_the_count_and_a_new_battle_starts_over(self):
+        for run in (100, 119, 120, 121, 135, 148, 500):      # wherever in the point the menu opens
+            self.setUp()
+            game = Game()
+            self.opening(game)
+            self.show(game.look, run / 30, tick=game.tick)
+            before = self.clock.latest_frame
+            self.assertEqual(before, game.frame - 1, run)
+            gone = self.show(EMPTY_LOOK, 5, battle=False)
+            self.assertEqual(gone[-1].source, ClockSource.IDLE)
+            self.assertIsNone(gone[-1].total_frame)
+            back = self.show(game.look, 2, tick=game.tick)
+            self.assertEqual(back[-1].total_frame, game.frame - 1, run)
+            self.assertFalse(back[-1].is_flaky, run)
+            fresh = Game()
+            got = self.opening(fresh)
+            self.assertEqual(got[-1].total_frame, 0, run)
+            self.assertGreaterEqual(sum(r.total_frame == 0 for r in got) / 60, 0.95, run)   # callers wait for a steady frame 0
+            got = self.show(fresh.look, 3, tick=fresh.tick)
+            self.assertEqual((got[-1].total_frame, got[-1].is_flaky), (89, False), run)
+
+    def test_joining_in_the_middle_is_marked(self):
+        game = Game()
+        for _ in range(140):
+            game.tick()
+        got = self.show(game.look, 1, tick=game.tick)
+        self.assertTrue(got[-1].is_flaky)
+        self.assertEqual(got[-1].note, "estimated")
+
+    def test_seal_stages_do_not_look_at_it(self):
+        self.clock.use_costbar_only(False)
+        self.assertEqual(self.show(Game().look, 0.1)[-1].source, ClockSource.COSTBAR_FALLBACK)
+
+    def test_rows_for_the_capture_backend(self):
+        rows = cost_clock_rois(PROFILE)
+        self.assertEqual(rows[:2], [bar_strip(ROI), number_strip(1920, 1080, 0.9)])
+        self.assertEqual(len(rows), 4)
+        for r in rows:
+            self.assertTrue(0 <= r.x and r.right <= 1920 and 0 <= r.y and r.bottom <= 1080, r)
+        self.assertAlmostEqual(STEP * 30, 1.0, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

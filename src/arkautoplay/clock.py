@@ -1,7 +1,7 @@
 """游戏内时钟。
 
 - SealClock（默认）：在本进程里跑队友印章费用尺的 RulerEngine（截图后端 + OrangeClock），后台线程按 60 Hz 取样。
-  涤墨里用顶部印章条当主时钟（1200 帧一圈），别的关卡、非原生分辨率时它自己退回右下角费用条（要给每费帧数）。
+  涤墨里用顶部印章条当主时钟（1200 帧一圈）；别的关没有印章条，数右下角费用条走了几格（SURE、COVERED）。
 - HttpClock：如果队友的尺子 exe 已经开着，读它的本地接口 http://127.0.0.1:2606/（totalElapsedFrames 等）。
 - FakeClock：离线演练用，模拟一局在跑的游戏（每秒 30 帧，空格切换暂停），配合 inputs.NullInput 检查执行逻辑。
 
@@ -38,6 +38,12 @@ class Reading:
     speed: int | str | None = None  # 1 / 2 / "hidden"（不在平常的战斗画面）/ "unknown"（在，认不出）；None 是没取样
     img_t: float | None = None      # 游戏画出这张画面的时刻（perf_counter）；None 是这个时钟说不出
     same_s: float = 0.0             # 同一张画面已经看了多久（Pictures.note 填）：游戏卡住、没画新的就一直涨
+
+
+# 主时钟读得准的来源：涤墨是印章条，别的关是费用条（费用尺 core/cost_clock.py）；和它正好被挡住、只能推的来源
+SURE = ("orange_seal", "cost_bar")
+COVERED = ("orange_frozen", "cost_covered")
+MAIN = SURE + COVERED
 
 
 IDLE_AFTER_S = 1.0                  # 不在战斗这么久以后（菜单、编队、结算），时钟放慢
@@ -103,7 +109,7 @@ class Pictures:
             self._at.append(r.img_t)
             self._new_t = r.t
         r.same_s = r.t - self._new_t if r.img_t and self._new_t is not None else 0.0
-        if not (r.paused is True and r.in_battle and r.source == "orange_seal"):
+        if not (r.paused is True and r.in_battle and r.source in SURE):
             self._still = None
         elif self._still is None or self._still[0] != r.frame:
             self._still = (r.frame, r.t)
@@ -136,6 +142,53 @@ class Pictures:
         return gaps[len(gaps) // 2] <= self.FLOW_S
 
 
+NATIVE_SIZES = ((1920, 1080), (2560, 1440))
+
+
+def near_native(w, h):
+    """画面大小算哪一套配置：正好是，或者窗口边框吃掉了几个像素（1920 宽的屏幕上开 1920×1080 的窗口，画面是 1918×1080）。"""
+    return next((s for s in NATIVE_SIZES if 0 <= s[0] - w <= 4 and 0 <= s[1] - h <= 4), None)
+
+
+class NearNative:
+    """截图后端外面包一层：画面比标准大小窄一两个像素时，把费用尺要看的地方挪到界面实际画的位置（界面贴着边画：右边的跟着右边走，
+    中间的挪一半），费用尺看到的还是标准大小。只给没有印章条的关用（on）：费用条一帧走 5 个多像素，差一个没关系；印章条一帧
+    不到一个像素，差一个就错一帧，照旧当成分辨率不对。"""
+
+    def __init__(self, backend, size, native):
+        self.backend, self.size, self.native, self.on = backend, tuple(size), tuple(native), False
+        self._at = {}
+
+    def __getattr__(self, name):
+        return getattr(self.backend, name)
+
+    def _moved(self, r):
+        got = self._at.get(r)
+        if got is None:
+            (w, h), (nw, nh) = self.size, self.native
+            dx = (nw - w) * (0 if r.right < nw / 3 else 2 if r.x > nw * 2 / 3 else 1) // 2
+            got = self._at[r] = type(r)(r.x - dx, r.y - (nh - h if r.y > nh / 2 else 0), r.width, r.height)
+        return got
+
+    @property
+    def rois(self):
+        return self.backend.rois
+
+    @rois.setter
+    def rois(self, rows):
+        self.backend.rois = tuple(self._moved(r) for r in rows) if self.on else rows
+
+    def grab_frame(self):
+        image = self.backend.grab_frame()
+        if image is None or not self.on or (image.width, image.height) != self.size:
+            return image
+        from ark_costruler.core.color import extract_block, extract_row_rgb
+        from ark_costruler.types import Frame
+        return Frame(*self.native, image.timestamp_s, metadata=image.metadata,
+                     row_sampler=lambda r: extract_row_rgb(image, self._moved(r)),
+                     block_sampler=lambda r: extract_block(image, self._moved(r)))
+
+
 class SealClock:
     """后台线程跑队友的 RulerEngine。profile：auto / pc_1080p / pc_1440p；backend：auto / wgc / dxgi / bitblt。
     seal_bar：这一关有没有印章条（只有涤墨有）；没有就只读费用条，ui 是游戏的界面缩放（0.9 / 1.0，没有印章条时认不出来，要告诉它）。"""
@@ -161,17 +214,23 @@ class SealClock:
         """换了关卡或者界面缩放：时钟线程下一张图起照新的读。"""
         self._stage = (bool(seal_bar), ui)
 
-    def _window_profile(self):
-        """profile 是 auto、知道窗口时：按窗口客户区大小挑 pc_1440p / pc_1080p（和费用尺 _auto_select_pc_profile 一样的规则）。
-        费用尺自己挑时按标题找窗口，找不到日服窗口就退回看显示器分辨率；这里直接看窗口。挑不出来给 None，交给费用尺。"""
-        if self.profile_name.lower() != "auto" or not self.hwnd:
+    def _client_size(self):
+        """游戏画面（窗口客户区）多大；不知道窗口、读不到给 None。"""
+        if not self.hwnd:
             return None
         try:
             from arkautoplay.winapi import client_rect
-            size = tuple(client_rect(self.hwnd)[2:])
+            return tuple(client_rect(self.hwnd)[2:])
         except Exception:  # noqa: BLE001
             return None
-        return {(2560, 1440): "pc_1440p", (1920, 1080): "pc_1080p"}.get(size)
+
+    def _window_profile(self):
+        """profile 是 auto、知道窗口时：按窗口客户区大小挑 pc_1440p / pc_1080p（和费用尺 _auto_select_pc_profile 一样的规则）。
+        费用尺自己挑时按标题找窗口，找不到日服窗口就退回看显示器分辨率；这里直接看窗口。挑不出来给 None，交给费用尺。"""
+        size = self._client_size()
+        if self.profile_name.lower() != "auto" or not size:
+            return None
+        return {(2560, 1440): "pc_1440p", (1920, 1080): "pc_1080p"}.get(near_native(*size))
 
     def _build(self):
         from ark_costruler.capture.registry import create_backend
@@ -188,6 +247,9 @@ class SealClock:
         backend = create_backend(self.backend_name, profile=profile, **kwargs)
         backend.start()
         try:
+            size = self._client_size()
+            if size and near_native(*size) and size not in NATIVE_SIZES:
+                backend = NearNative(backend, size, near_native(*size))
             lut, alt = RulerEngine._load_profile_luts(profile)
             from ark_costruler.core.costbar import CostBarFallback
             # 左端那段淡色渐变（cost_bar_lead_px）由费用尺的时钟设到 costbar 上（费用尺 42d8c74），这里不另外校准
@@ -217,7 +279,9 @@ class SealClock:
         cue = _direction_cue_rois(profile) if rows else []
         base_rows = tuple(r for r in rows if r not in cue)
         cue_rows = tuple(r for r in rows if r in cue)
-        active = (None, True)                                 # 现在取的是哪几行：（耐久取样，要不要看涨落）
+        from ark_costruler.capture.registry import cost_clock_rois
+        cost_rows = tuple(cost_clock_rois(profile)) if rows else ()    # 没有印章条的关才取
+        active = (None, True, False)                          # 现在取的是哪几行：（耐久取样，要不要看涨落，是不是只读费用条）
         try:
             look = SpeedLook(profile)
         except Exception as e:  # noqa: BLE001                 # 看不了倍速键不影响读钟
@@ -237,12 +301,15 @@ class SealClock:
                 try:
                     if self._stage != stage:
                         stage = self._stage
+                        if isinstance(backend, NearNative):
+                            backend.on = not stage[0]
                         self.engine.clock.use_costbar_only(not stage[0], stage[1])
                     probe = self.life_probe
-                    want = (probe, bool(cue_rows) and self.engine.clock.wants_direction_cue)
+                    want = (probe, bool(cue_rows) and self.engine.clock.wants_direction_cue, not stage[0])
                     if rows and want != active:
                         # WGC 只取扫描线，在截图线程内切换。关掉检查点、认准涨落以后恢复原取样量。
-                        backend.rois = base_rows + (cue_rows if want[1] else ()) + (probe.rows if probe else ())
+                        backend.rois = (base_rows + (cue_rows if want[1] else ()) + (cost_rows if want[2] else ())
+                                        + (probe.rows if probe else ()))
                         active = want
                     lost = speed = None
                     if probe is None and look is None:
@@ -255,6 +322,8 @@ class SealClock:
                                 lost = probe.sample(image)
                             if look is not None and snap.reading.in_battle:
                                 speed = look.read(image, self.engine.clock.active_ui_scaler)
+                                if speed in (1, 2):
+                                    self.engine.clock.game_speed = speed   # 费用满着的时候没东西能数帧，只能按时间推
                 except Exception as e:  # noqa: BLE001
                     with self._lock:
                         self._latest = Reading(None, None, False, "error", t0, f"{type(e).__name__}: {e}")

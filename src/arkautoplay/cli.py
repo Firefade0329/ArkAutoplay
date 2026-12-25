@@ -18,6 +18,7 @@ from pathlib import Path
 from arkautoplay import __version__
 from arkautoplay import axis as AX
 from arkautoplay import camera as CAM
+from arkautoplay import clock as CK
 from arkautoplay import stages
 from arkautoplay.hud import ui_factor
 from arkautoplay.logtext import Detail
@@ -475,7 +476,6 @@ def game_ui(hwnd, server="auto"):
 
 
 def make_clock(kind, hwnd=None, fpd=None, log=print, level_id=stages.DIMO, ui=None):
-    from arkautoplay import clock as CK
     if kind == "http":
         return CK.HttpClock()
     return CK.SealClock(profile="auto", backend="auto", hwnd=hwnd, frames_per_dp=fpd, log=log,
@@ -506,7 +506,6 @@ def cmd_clock(a):
     return 0
 
 
-NATIVE_SIZES = ((1920, 1080), (2560, 1440))
 SELECT_CHOICES = ("touch", "mouse", "click")
 SELECT_HELP = ("技能 / 撤退前怎么选中单位：touch = 触摸注入，点暂停键—点单位—点暂停键一瞬间做完（默认，帧操小助手的做法）；"
                "mouse = 同样的意思用 ESC + 鼠标 + 暂停键；click = 暂停中直接用鼠标点——游戏目前不支持（暂停时点不中单位），"
@@ -806,9 +805,9 @@ def build_run(axis_path, mode, settings, log, status=None, stop_event=None, cloc
         if ui and abs(ui * 100 - settings.ui_percent) > 0.5:
             log(f"注意：游戏设置里界面缩放是 {ui * 100:.0f}%，填的是 {settings.ui_percent:g}%；按 {ui * 100:.0f}% 算")
             settings.ui_percent = round(ui * 100, 1)
-    if (w, h) not in NATIVE_SIZES:
-        log(f"注意：游戏画面是 {w}×{h}，不是 1920×1080 或 2560×1440。印章费用尺只有这两套配置，"
-            "时钟多半读不准（会退回费用条，要给 --fpd 每费帧数）。建议把游戏调成这两种分辨率之一")
+    if (w, h) not in CK.NATIVE_SIZES and (stages.has_seal_bar(ax.level_id) or not CK.near_native(w, h)):
+        log(f"注意：游戏画面是 {w}×{h}，不是 1920×1080 或 2560×1440。费用尺只有这两套配置，时钟读不准。"
+            "建议把游戏调成这两种分辨率之一" + ("；窗口的边框占掉了几个像素，改成全屏就好" if CK.near_native(w, h) else ""))
     try:
         ck = clock
         if ck is None:

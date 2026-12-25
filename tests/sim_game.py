@@ -123,6 +123,10 @@ class Game:
             ms += self.rng.uniform(*self.m["space"])
         return self.vt.now + ms / 1000
 
+    def _source(self, opening, _at, _t):
+        """涤墨：开局动画里印章条还没露出来，先按费用条估。没有印章条的关（m["cost"]）从第 0 帧起就数费用条。"""
+        return "cost_bar" if self.m.get("cost") else "costbar_fallback" if opening else "orange_seal"
+
     def latest(self):
         now = self.vt.now
         while self.cap_next <= now:
@@ -137,7 +141,7 @@ class Game:
             else:
                 f, p = self._frame_at(seen)
                 opening = seen < self.t0 + 2.5 + 1 / 30
-                self.last = Reading(int(f), p or (opening and f < 1), True, "costbar_fallback" if opening else "orange_seal", t,
+                self.last = Reading(int(f), p or (opening and f < 1), True, self._source(opening, seen, t), t,
                                     "seal_not_seen_yet" if opening else "synced_advance")
         return self.last
 
@@ -342,7 +346,7 @@ class LiveGame(Game):
             f, p = self._frame_at(at)
             opening = at < self.t0 + 2.5 + 1 / 30
             shift = self.m.get("shift", 0)                    # 时差调整（费用尺的计时平移）
-            self.last = Reading(int(f) + shift, p or (opening and f < 1), True, "costbar_fallback" if opening else "orange_seal", t,
+            self.last = Reading(int(f) + shift, p or (opening and f < 1), True, self._source(opening, at, t), t,
                                 "seal_not_seen_yet" if opening else "synced_advance", shift=shift)
             if self.m.get("button_covered") and self.view_at(at) == "menu":
                 self.last.paused = True

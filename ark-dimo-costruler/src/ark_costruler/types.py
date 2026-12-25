@@ -36,6 +36,8 @@ class ClockSource(str, Enum):
     ORANGE_SEAL = "orange_seal"
     ORANGE_FROZEN = "orange_frozen"
     COSTBAR_FALLBACK = "costbar_fallback"
+    COST_BAR = "cost_bar"  # stages without the seal bar: frames counted on the DP bar (core/cost_clock.py)
+    COST_COVERED = "cost_covered"  # same clock, but the DP bar cannot be read just now (or DP is full)
     IDLE = "idle"
 
 

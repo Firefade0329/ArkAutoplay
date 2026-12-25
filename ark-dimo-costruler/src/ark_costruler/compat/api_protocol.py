@@ -141,7 +141,7 @@ def _build_api_v2_snapshot_core(
         "captureFormat": "rgb",
         "captureTimestampNs": int(snap.timestamp_s * 1_000_000_000),
         "captureDurationUs": 0,
-        "cursorBlocked": reading.source == ClockSource.ORANGE_FROZEN,
+        "cursorBlocked": reading.source in (ClockSource.ORANGE_FROZEN, ClockSource.COST_COVERED),
         "displayMode": display_mode,
         "displayFrame": disp_frame,
         "displayTotal": disp_total,

@@ -16,6 +16,7 @@ from ark_costruler.capture.macos import ScreenCaptureKitBackend
 from ark_costruler.capture.pc import BitBltCaptureBackend, DxgiCaptureBackend, WgcCaptureBackend
 from ark_costruler.capture.replay import DirectoryReplayBackend, SyntheticSealReplayBackend
 from ark_costruler.config import ProfileConfig
+from ark_costruler.core.cost_clock import cost_rois
 from ark_costruler.core.direction_cue import cue_rois
 from ark_costruler.core.pause_button import glyph_rows
 from ark_costruler.types import PlatformKind, TargetInfo
@@ -41,6 +42,16 @@ def _direction_cue_rois(profile: ProfileConfig) -> list:
     alt = profile.alt_ui_scale
     if alt is not None:
         rois.extend(cue_rois(alt.seal_bar_roi, alt.direction_cue))
+    return rois
+
+
+def cost_clock_rois(profile: ProfileConfig) -> list:
+    """Scanlines of the DP-bar clock (stages without the seal bar), for every layout of the profile. Not copied by
+    default: the caller adds them to ``backend.rois`` when it tells the clock ``use_costbar_only``."""
+    w, h = profile.native_resolution.width, profile.native_resolution.height
+    rois = list(cost_rois(profile.cost_bar_roi, w, h, profile.capture.ui_scaler))
+    if profile.alt_ui_scale is not None:
+        rois.extend(cost_rois(profile.alt_ui_scale.cost_bar_roi, w, h, profile.alt_ui_scale.ui_scaler))
     return rois
 
 
