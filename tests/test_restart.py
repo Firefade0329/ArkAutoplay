@@ -60,6 +60,15 @@ class Restart(unittest.TestCase):
         self.assertEqual(self.steps, [(107, 71), (960, 504)])
         self.assertGreater(self.t.now - self.t_click, 5)
 
+    def test_pointer_leaves_the_centre_before_the_title(self):
+        moves = []
+        self.ex.inp.move.side_effect = lambda x, y: moves.append((x, y, self.t.now - self.t_click))
+        self.ex.grab = lambda: self.battle * (self.t_click is None or self.t.now < self.t_click + 0.2)
+        self.assertEqual(self.retry(self.ex), 2)
+        (x, y, late), = moves
+        self.assertEqual((x, y), (1916, 540))
+        self.assertTrue(0.2 <= late < 0.5, late)
+
     def test_confirmed_v_key_only_once(self):
         self.ex.info["menu_v"] = True
         self.retry(self.ex)
@@ -200,6 +209,51 @@ class KeyRestart(unittest.TestCase):
         self.assertEqual(gear[:2], (107, 71))
         self.assertEqual(centre[:2], (960, 504))
         self.assertAlmostEqual(centre[2] - gear[2], self.R.MENU_OPEN_S, delta=0.05)
+        self.assertTrue(self.ex.info["key_restart"]["clicked"])
+
+    def fade(self, black_after):
+        """点了中间以后过 black_after 秒画面全黑；moves 记下鼠标挪到哪、什么时候挪的。"""
+        moves = []
+        self.ex.inp.move.side_effect = lambda x, y: moves.append((x, y, self.t.now))
+        def grab():
+            clicks = [s for s in self.steps if not isinstance(s, str)]
+            return screenshot() * (len(clicks) < 2 or self.t.now < clicks[1][2] + black_after)
+        self.ex.grab = grab
+        return moves
+
+    def test_pointer_leaves_the_centre_once_the_screen_is_black(self):
+        """后期 2026-12-25：重开以后鼠标停在画面正中，挡住开场的关卡名。"""
+        moves = self.fade(0.3)
+        self.R.key_restart(self.ex)
+        (x, y, t), = moves
+        self.assertEqual((x, y), (1916, 540))
+        self.assertGreaterEqual(t - self.steps[-1][2], 0.3)   # 画面没黑以前不挪：那一下可能还没被游戏收到
+        self.assertLess(t - self.steps[-1][2], 0.5)           # 关卡名约 1.2 秒后出来
+        self.assertTrue(self.ex.info["key_restart"]["parked"])
+
+    def test_pointer_stays_when_the_screen_never_goes_black(self):
+        moves = self.fade(99)
+        self.R.key_restart(self.ex)
+        self.assertEqual(moves, [])
+        self.assertLess(self.t.now - self.steps[-1][2], self.R.PARK_S + 0.1)
+        self.assertEqual(self.ex.info["key_restart"]["clicked"], True)
+        self.assertEqual(self.ex.info["key_restart"]["parked"], False)
+
+    def test_failing_to_move_the_pointer_does_not_undo_the_restart(self):
+        for error in (Abort("急停", "user"), Abort("游戏窗口不在前台", "focus"), OSError("SendInput 失败")):
+            with self.subTest(error=error):
+                self.steps.clear()
+                self.fade(0)
+                self.ex.inp.move.side_effect = error
+                self.R.key_restart(self.ex)
+                self.assertTrue(self.ex.info["key_restart"]["clicked"])
+
+    def test_emergency_stop_after_the_click_moves_nothing(self):
+        moves = self.fade(0.3)
+        log = self.ex.log
+        self.ex.log = lambda m: (log(m), self.ex.stop_event.set() if "已点" in m else None)
+        self.R.key_restart(self.ex)
+        self.assertEqual(moves, [])
         self.assertTrue(self.ex.info["key_restart"]["clicked"])
 
     def test_already_paused_by_last_pause_is_not_pressed_again(self):

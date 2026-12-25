@@ -6,6 +6,22 @@ from arkautoplay.executor import OPENING_FRAMES
 from arkautoplay.inputs import Abort
 
 MENU_OPEN_S = 2.5   # Delete 重开：点齿轮后等这么久再点中间。真机按 V 后菜单 1～2 秒才出来（checkpoints.MENU_WAIT_S 的记录）
+PARK_S = 1.0        # 点完“重新开始”等画面变黑，最多这么久。录像里菜单 0.15 秒左右淡成全黑，黑 1 秒左右才出关卡名
+
+
+def park_pointer(ex):
+    """点完“重新开始”鼠标正停在画面正中，会挡住下一局开场的关卡名：画面一黑就挪到右边缘（没黑不挪，给 False，调用方再试）。
+    黑了说明那一下已经点中；挪早了，正好碰上游戏卡，那一下会算在新的位置上，重开就没点到。
+    只是为了好看：急停、切走、截不到图都只是不挪，不影响已经点成的重开。"""
+    try:
+        img = ex._shot()
+        if img is None or img[8::16, 8::16].max() > 16:
+            return False
+        h, w = img.shape[:2]
+        ex.inp.move(w - 4, h // 2)
+        return True
+    except Exception:  # noqa: BLE001              # 重开已经点成了，这一步出什么错都不能把它变成失败
+        return False
 
 
 def key_restart(ex, allowed=lambda: True, why="按了 Delete"):
@@ -59,6 +75,10 @@ def key_restart(ex, allowed=lambda: True, why="按了 Delete"):
         ex.inp.click(*checkpoints.restart_point(img, ui))
         detail["clicked"] = True
         ex.log("已点“重新开始”，等新的一局")
+        end, detail["parked"] = time.perf_counter() + PARK_S, False
+        while not detail["parked"] and not ex.stop_event.is_set() and time.perf_counter() < end:
+            time.sleep(0.05)
+            detail["parked"] = park_pointer(ex)
     finally:
         ex._final_release()
 
@@ -113,11 +133,14 @@ def perform(ex, allowed=lambda: True):
         checkpoints.click_restart(ex, ui, size, lambda: same_window() and allowed())
         detail["clicked"] = True
         ex.log("已点重新开始，等待确认新局")
+        end, detail["parked"] = time.perf_counter() + PARK_S, False
         watch = rounds.RoundWatch()
         deadline = time.perf_counter() + 60
         opening = False
         while time.perf_counter() < deadline:
             check()
+            if not detail["parked"] and time.perf_counter() < end:   # 边认新局边挪，不耽误认
+                detail["parked"] = park_pointer(ex)
             r = ex._read()
             if time.perf_counter() - r.t <= ex.s.fresh_s:
                 if not opening and watch.feed(r):
