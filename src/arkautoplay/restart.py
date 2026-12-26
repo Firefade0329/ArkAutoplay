@@ -40,6 +40,8 @@ def key_restart(ex, allowed=lambda: True, why="按了 Delete"):
 
     try:
         check()
+        if ex.info.get("stuck_inputs"):
+            raise Abort("上一操作的键或鼠标没有松开，请手动松开并核对画面，没有重开", "input")
         img = ex._shot()
         r, now = ex.clock.latest(), time.perf_counter()
         if img is None:

@@ -303,6 +303,12 @@ class KeyRestart(unittest.TestCase):
         self.R.key_restart(self.ex)
         self.assertEqual(len(self.steps), 2)
 
+    def test_no_new_input_if_the_drag_could_not_be_released(self):
+        self.ex.info["stuck_inputs"] = ["鼠标左键"]
+        with self.assertRaisesRegex(Abort, "松开"):
+            self.R.key_restart(self.ex)
+        self.assertEqual(self.steps, [])
+
     def test_not_in_battle_screen_clicks_nothing(self):
         self.button = "unknown"
         with self.assertRaises(Abort):
