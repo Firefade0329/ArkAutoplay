@@ -72,7 +72,7 @@ class BarTracker:
         self.support = support                                    # 助战干员（卡 id）：自己这边的召唤物不会排到它后面
         self.cards = list(cards)                                  # 开局卡栏，从左到右（游戏里看到的）
         self.tokens = dict(tokens or {})                          # 召唤物 / 关卡卡 id → {"owner": 主人 id（关卡卡为空）, "stock": n}
-        self.sorter = next((c for c in self.cards if c in ("凛御银灰", "char_1045_svash2")), None)
+        self.sorter = next((c for c in self.cards if c in ("凛御银灰", "凜御銀灰", "凛御銀灰", "凜御银灰", "char_1045_svash2")), None)
         if self.sorter and not any(v.get("owner") == self.sorter for v in self.tokens.values()):
             self.tokens.setdefault("风雪之眼", {"owner": self.sorter, "stock": 1})
         self.stock = {t: (0 if is_dig_card(t) else int(v.get("stock", 1))) for t, v in self.tokens.items()}

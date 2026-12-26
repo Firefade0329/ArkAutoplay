@@ -1447,6 +1447,16 @@ class Resort(unittest.TestCase):
         self.assertNotIn("#1 障碍物", lines[0])
         self.assertIn("重排", lines[0])
 
+    def test_traditional_spelling_still_tracks_the_deck_aura(self):
+        for name in ("凜御銀灰", "凛御銀灰", "凜御银灰"):
+            b = BarTracker([name, "障礙物"])
+            b.deploy(name, (1, 0))
+            self.assertTrue(b.reordered, name)
+            self.assertCountEqual(b.visible, ["风雪之眼", "障礙物"])
+            b = BarTracker([name, "障礙物"], {"風雪之眼": {"owner": name, "stock": 1}})
+            b.deploy(name, (1, 0))
+            self.assertCountEqual(b.visible, ["風雪之眼", "障礙物"])
+
     def test_no_reordering_for_an_ordinary_deployment_or_duplicate_token(self):
         b = BarTracker(self.ax.bar, {"眼": {"owner": "凛御银灰", "stock": 1}})
         b.deploy("甲", (1, 1))
