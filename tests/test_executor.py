@@ -1434,6 +1434,19 @@ class Resort(unittest.TestCase):
         with self.assertRaisesRegex(StepError, "卡位"):
             self.ex._find_card("障碍物", self.img)
 
+    def test_demo_does_not_draw_the_obstacle_in_its_opening_slot(self):
+        from arkautoplay.draw import demo
+        hud = Hud(1920, 1080, 90)
+        _, moves, lines = demo(self.img, self.ax, self.stage, hud, Names.default())
+        self.assertEqual([r["card_slot"] for r in moves], [11, None])
+        self.assertIn("重排", lines[-1])
+        self.ax.steps[-1].frame += 20
+        self.ax.steps[-1].slot = 11
+        _, moves, lines = demo(self.img, self.ax, self.stage, hud, Names.default(), first=1)
+        self.assertEqual(moves[0]["card_slot"], 12)
+        self.assertNotIn("#1 障碍物", lines[0])
+        self.assertIn("重排", lines[0])
+
     def test_no_reordering_for_an_ordinary_deployment_or_duplicate_token(self):
         b = BarTracker(self.ax.bar, {"眼": {"owner": "凛御银灰", "stock": 1}})
         b.deploy("甲", (1, 1))

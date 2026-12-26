@@ -114,7 +114,10 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
     lines = []
     cw = V.card_width(img, hud)
     vis = list(bar.visible)
-    lines.append("这时卡栏（记账，右数）：" + "  ".join(f"#{len(vis) - i} {names.display(c)}" for i, c in enumerate(vis)))
+    if bar.reordered:
+        lines.append("卡栏已经重排，卡位请看游戏画面。图上只按轴里写明的卡位画箭头。")
+    else:
+        lines.append("这时卡栏（记账，右数）：" + "  ".join(f"#{len(vis) - i} {names.display(c)}" for i, c in enumerate(vis)))
     for i in range(len(vis)):
         b = hud.card_box(i, cw)
         IO.rect(out, b[0], b[1], b[2], b[3], GRAY, 1)
@@ -136,7 +139,9 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
             u, v = pr.tile(s.col, s.row)
             rec = {"n": n, "frame": f, "step": s.text(names), "tile_label": team_label(s.col, s.row), "tile_px": [round(u), round(v)]}
             if s.op == "deploy":
-                slot = s.slot if s.slot is not None else bar.slot_of(s.card)   # 轴里写了卡位就画写的那张
+                slot = s.slot
+                if slot is None and not bar.reordered:
+                    slot = bar.slot_of(s.card)
                 rec["card_slot"] = None if slot is None else slot + 1
                 if slot is not None:
                     a = hud.card_center(slot, cw)
@@ -145,9 +150,11 @@ def demo(img, axis, stage, hud, names, first=0, count=3, side_pose=None):
                     IO.arrow(out, (a[0], a[1] - 30 * hud.s), (u, v), ORANGE, 2, 14)
                 IO.rect(out, u - 12, v - 12, u + 12, v + 12, WHITE, 2)
                 IO.text(out, u + 14, v - 7, f"{n} {team_label(s.col, s.row)}", WHITE, 2)
+                where = "卡栏已经重排，卡位请看画面" if bar.reordered else "记账没找到这张卡"
+                if slot is not None:
+                    where = f"卡在右数第 {slot + 1} 张" + ("（轴里写的卡位）" if s.slot is not None else "")
+                lines.append(f"  {n}. {s.text(names)}  ← {where}，格子表格写法 {team_label(s.col, s.row)}")
                 bar.deploy(s.card, (s.col, s.row), line=s.line, frame=f)
-                lines.append(f"  {n}. {s.text(names)}  ← 卡在右数第 {rec['card_slot']} 张{'（轴里写的卡位）' if s.slot is not None else ''}；"
-                             f"格子表格写法 {team_label(s.col, s.row)}")
             else:
                 IO.circle(out, u, v, 14, GREEN, 3)
                 k = sum(1 for r in recs if r["tile_label"] == rec["tile_label"])      # 同一格的标签往下错开
