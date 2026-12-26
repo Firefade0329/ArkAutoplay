@@ -145,6 +145,17 @@ class DryRun(unittest.TestCase):
             with self.assertRaisesRegex(StepError, "画面外"):
                 ex._written_slot(ax.steps[0], img)
 
+    def test_dry_run_uses_a_compressed_bar_for_names_and_written_slots(self):
+        # 7-18 全息，凛御银灰上场后多出风雪之眼，仍有 13 张。演练没有截图可量宽度。
+        text = ("关卡: 7-18\n卡栏: 甲 乙 凛御银灰 丙 丁 戊 己 庚 辛 壬 癸 子 障碍物\n"
+                "召唤: 障碍物=关卡:15\n60 部署 凛御银灰 B3 右\n同帧 部署 障碍物 B4 卡位13\n")
+        rep, _, _, _ = run(text, start_frame=60, paused=True)
+        self.assertEqual(rep["result"], "完成")
+        first, last = rep["groups"][0]["steps"]
+        self.assertEqual([s["card_at"][0] for s in (first, last)], [369, 74])
+        rep, _, _, _ = run(text.replace("卡位13", "卡位14"), start_frame=60, paused=True)
+        self.assertIn("画面外", rep["result"])
+
     def test_check_hints_when_slot_differs_from_bookkeeping(self):
         ax = make_axis("卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位1\n50 部署 可露希尔 D4 上 卡位1\n")
         errs, warns = check_axis(ax, load_stage(ax.level_id), Names.default())

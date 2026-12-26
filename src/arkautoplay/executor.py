@@ -1701,6 +1701,15 @@ class Executor:
             raise StepError(f"卡 {self._name(cid)}：截图没认出来，记账说在右数第 {exp + 1} 张，可那一格截图里像 "
                             f"{self._name(other)}（{sc:.2f}）——记账和卡栏对不上，不拖，停下（游戏留在暂停）")
 
+    def _dry_card_width(self):
+        """离线没有截图，卡栏摆不下时按记账张数平分。不靠写的卡位反推卡数。"""
+        n = self.bar.count
+        if self.grab is not None or not self.size or not n:
+            return None
+        hud = self._hud(*self.size)
+        lo, hi = hud.card_width_bounds_px()
+        return max(lo, hud.w / n) if n * hi > hud.w else None
+
     def _find_card(self, cid, img):
         # 关卡给的卡也会挪，风雪之眼还会插进来。逐次核对，不能用上次的顺序猜这一步。
         need_order = self.bar.reordered and (img is not None or self.grab is not None)
@@ -1746,8 +1755,8 @@ class Executor:
                 self.log(Detail(f"  卡 {self._name(cid)}：没有模板，{how}；用记账"))
             self._check_slot(img, cid, exp, cw)
             return exp, cw, "记账"
-        cw = V.card_width(img, self._hud(img.shape[1], img.shape[0])) if img is not None else None
-        return exp, cw, "记账"
+        cw = V.card_width(img, self._hud(img.shape[1], img.shape[0])) if img is not None else self._dry_card_width()
+        return exp, cw, "离线占位，重排后要看实际画面" if img is None and self.bar.reordered else "记账"
 
     def _written_slot(self, st, img):
         """这一步在轴里写了“卡位N”：就拖卡栏右数第 N 张，不找卡。写卡位是给“自动找卡会错”的时候用的，所以模板、记账
@@ -1759,11 +1768,11 @@ class Executor:
         if exp is not None and exp != slot:
             self.log(Detail(f"  卡 {self._name(st.card)}：轴里写的是卡位 {slot + 1}，记账算的是右数第 {exp + 1} 张；照轴里写的拖"))
         if img is None:
-            # 拿不到图时按默认卡宽推算，仍要检查落点，不能把卡点到窗口外。
             hud = self._hud(*self._wh())
-            if hud.card_center(slot)[0] < 0:
-                raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 按默认卡宽算在画面外，没按卡")
-            return slot, None, how
+            cw = self._dry_card_width()
+            if hud.card_center(slot, cw)[0] < 0:
+                raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 按估计卡宽算在画面外，没按卡")
+            return slot, cw, how
         h, w = img.shape[:2]
         hud = self._hud(w, h)
         cw = self.cards.width(img, hud, max(self.bar.count, slot + 1))   # 卡数只用来判断卡栏有没有被压窄（vision.CardBar.width）
