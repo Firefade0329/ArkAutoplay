@@ -406,6 +406,19 @@ class PanelKeyRestart(unittest.TestCase):
         self.assertEqual(rep["end"], "step")
         self.assertEqual(self.P._restarting(rep), "")
 
+    def test_losing_the_battle_clock_while_pausing_is_not_a_successful_restart(self):
+        rep, _ = self.run_with(Abort("时钟帧倒退了", "battle_over"))
+        self.assertNotIn(rep["end"], executor.GO_ON)
+        self.assertIn("重开没做完", rep["result"])
+
+    def test_failed_system_input_keeps_the_restart_report(self):
+        def fail(ex, allowed, why):
+            ex.info["key_restart"] = {"gear": True}
+            raise OSError("输入被拒")
+        rep, _ = self.run_with(fail)
+        self.assertEqual(rep["end"], "input")
+        self.assertEqual(rep["info"]["key_restart"], {"gear": True})
+
     def test_hint_names_delete_only_when_it_works(self):
         P = self.P.Panel
         ev = self.me.restart_event

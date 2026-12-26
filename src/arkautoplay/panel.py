@@ -1330,8 +1330,10 @@ class Panel:
         try:
             restart.key_restart(ex, lambda: g is not None and self.grant is g and self.ex is ex and not self._not_same(g), why)
             rep.update(end="battle_over", result=f"{why}，重开：已点“重新开始”，等新的一局")
-        except Abort as e:
-            rep.update(end=e.code or "step", result=f"{why}，重开没做完：{e}")
+        except (Abort, OSError) as e:
+            # 暂停确认也会读到时钟倒退、抛 battle_over。这时尚未点完重开，不能拿它续局。
+            code = e.code if isinstance(e, Abort) else "input"
+            rep.update(end=code if code in ("user", "focus", "input") else "step", result=f"{why}，重开没做完：{e}")
             ex.log(rep["result"])
         rep.setdefault("info", {})["key_restart"] = ex.info.get("key_restart")
         return rep
