@@ -34,10 +34,9 @@ def _pack():
 def resolve(name):
     """轴里写的关卡（1-7、main_01-07、level_main_01-07，不分大小写）→ 关卡 id。没有这一关、或者对到几张不同的图，给 ValueError。"""
     name = str(name or "").strip()
-    if (DATA / "stages" / f"{name}.json").is_file():
-        return name
     low = name.lower()
-    if low in _pack()["levels"]:
+    # Windows 上大写也能打开本地地图；轴、时钟和检查点必须拿到同一个规范 id。关卡名不当路径用。
+    if low == DIMO or low in _pack()["levels"]:
         return low
     got = _pack()["keys"].get(low)
     if isinstance(got, list):

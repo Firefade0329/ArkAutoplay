@@ -76,6 +76,14 @@ class StageData(unittest.TestCase):
         for level in ("level_weekly_killcost_4", "level_main_01-07", "level_crisis_v2_04-01", "", None):
             self.assertFalse(stages.has_seal_bar(level), level)
 
+    def test_our_local_map_keeps_the_same_clock_for_every_spelling(self):
+        for name in (stages.DIMO.upper(), stages.DIMO):
+            ax = self.load(f"关卡: {name}\n90 暂停\n")
+            self.assertEqual(ax.level_id, stages.DIMO)
+            self.assertEqual(stages.clock_cycle(ax.level_id), 1200)
+        with self.assertRaisesRegex(ValueError, "没有关卡"):
+            stages.resolve("./" + stages.DIMO)
+
 
 class CostBarOnly(unittest.TestCase):
     """真的费用尺时钟，画面是画出来的：上方一盏和印章条一样高的橙色灯（LS-4 录像里就有），右下角费用条每秒走满一次。"""
