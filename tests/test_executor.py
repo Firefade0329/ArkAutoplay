@@ -133,6 +133,18 @@ class DryRun(unittest.TestCase):
         self.assertEqual((slot, how), (1, "轴里写的卡位 2"))
         self.assertIsNotNone(cw)
 
+    def test_written_slot_thirteen_with_a_fractional_border(self):
+        from arkautoplay.executor import StepError
+        ax = make_axis("关卡: 7-18\n60 部署 障碍物 B3 卡位13\n")
+        ck = FakeClock()
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(simple=True))
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        with mock.patch.object(ex.cards, "width", return_value=147.72):
+            self.assertEqual(ex._written_slot(ax.steps[0], img)[0], 12)
+            ax.steps[0].slot = 13
+            with self.assertRaisesRegex(StepError, "画面外"):
+                ex._written_slot(ax.steps[0], img)
+
     def test_check_hints_when_slot_differs_from_bookkeeping(self):
         ax = make_axis("卡栏: 伊内丝 可露希尔\n40 部署 伊内丝 D5 右 卡位1\n50 部署 可露希尔 D4 上 卡位1\n")
         errs, warns = check_axis(ax, load_stage(ax.level_id), Names.default())

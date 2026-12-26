@@ -1747,7 +1747,7 @@ class Executor:
         h, w = img.shape[:2]
         hud = self._hud(w, h)
         cw = self.cards.width(img, hud, max(self.bar.count, slot + 1))   # 卡数只用来判断卡栏有没有被压窄（vision.CardBar.width）
-        if hud.w - (slot + 1) * cw < 0:
+        if hud.card_center(slot, cw)[0] < 0:                 # 和没有截图时一样，查实际按下的位置。卡栏铺满时左边框有取整误差
             raise StepError(f"第 {st.line} 行写的卡位 {slot + 1} 在画面外（卡宽 {cw:.0f} 像素，画面宽 {hud.w}）：卡位是从右数第几张，最右边那张是 1")
         if simple:
             return slot, cw, how
