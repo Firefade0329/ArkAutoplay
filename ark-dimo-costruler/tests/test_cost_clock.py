@@ -471,6 +471,23 @@ class SlowContracts(unittest.TestCase):
                 game.tick()
                 game.tick()
 
+    def test_two_frame_render_jitter_is_not_a_recovery_boost(self):
+        game, clock = Game(period_s=4), CostClock(ROI.width, LEAD, frames_per_dp=120)
+        for i in range(600):
+            t = i / 59                               # capture and render clocks drift through each other
+            while game.frame < int(t * 30) * 2:
+                game.tick()
+            got = clock.step(game.look(), t, running=True, speed=2)
+            self.assertEqual(clock.boost, 1.0, game.frame)
+        self.assertLessEqual(abs(got - game.frame), 2)
+        game.boost = 1.10
+        for i in range(600, 960):
+            t = i / 59
+            while game.frame < int(t * 30) * 2:
+                game.tick()
+            clock.step(game.look(), t, running=True, speed=2)
+        self.assertEqual(clock.boost, 1.10)
+
     def test_the_next_battle_is_looked_at_anew(self):
         clock, _ = self.play(4.0, 1, 0)
         clock.reset()

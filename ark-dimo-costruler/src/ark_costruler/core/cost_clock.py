@@ -449,7 +449,8 @@ class CostClock:
         unit = STEP * self.base * (NEGATIVE if self.negative else 1.0) * (self.width + self.lead) * fps
 
         def noise(x):
-            return 1 / max(1.0, at - x[1]) + 1 / max(1.0, (t - x[0]) * fps)
+            # At 2x a single 30 Hz render can span two logic frames. A shorter stretch can look like a +10% boost.
+            return 1 / max(1.0, at - x[1]) + speed / max(1.0, (t - x[0]) * fps)
 
         near = next((x for x in reversed(wall) if noise(x) <= WALL_NOISE), None)
         for start, room in ((near, WALL_NOISE + 0.01), (wall[0] if noise(wall[0]) <= WALL_FINE else None, 0.008)):
