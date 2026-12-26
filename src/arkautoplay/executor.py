@@ -874,7 +874,8 @@ class Executor:
                    and getattr(self, "_occl_still_at", None) == paused_at)      # 选中后印章条被挡住、费用条确认没走
         if paused_at is not None and (r.paused is False or r.frame != paused_at) and not occl_ok:
             seen = f"时钟读到第 {r.frame} 帧{'、在跑' if r.paused is False else ''}，原来停在第 {paused_at} 帧"
-            running = r.paused is False and r.source not in COVERED   # 印章条被挡住时“在跑”是看暂停图标猜的，不算数
+            # 遮住条时只凭图标猜“在跑”不算数。满费也用 cost_covered，但这时图标说在跑、估计帧也已走过暂停帧。
+            running = r.paused is False and (r.source not in COVERED or r.note == "dp_full" and r.frame > paused_at)
             if not self.s.simple or running:                  # 简易模式只放过“还停着、帧对不上”；游戏明确在跑时照样停：
                 raise Abort(f"{what}前游戏不在暂停（{seen}），不发输入，停下")   # 这时发操作帧全是乱的，选中还会把暂停按反（审计 C03）
             self.log(Detail(f"  简易模式：{what}前{seen}；只记一笔，照做"))

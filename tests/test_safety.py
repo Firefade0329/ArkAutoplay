@@ -397,6 +397,21 @@ class SimpleModeGate(unittest.TestCase):
             self.assertEqual(ex._gate("技能", paused_at=8).frame, 9)
         self.assertTrue(any("简易模式" in ln for ln in logs), logs)
 
+    def test_full_dp_running_past_the_pause_does_not_allow_another_toggle(self):
+        # 费用满了也是 cost_covered，图标说在跑、按时间推的帧也在涨，不能再按一次“继续”。
+        now = time.perf_counter()
+        reading = Reading(129, False, True, "cost_covered", now, "dp_full", flaky=True)
+        ex, fw, _ = self.simple_ex(StubClock(reading))
+        ex._cur = 123
+        with mock.patch.object(ex, "_settle", return_value=(129, "running")):
+            with self.assertRaisesRegex(inputs.Abort, "游戏不在暂停"):
+                ex._resume()
+        self.assertEqual(fw.sent, [])
+
+        ex, _, logs = self.simple_ex(StubClock(Reading(129, True, True, "cost_covered", now, "dp_full", flaky=True)))
+        self.assertEqual(ex._gate("继续", paused_at=128).frame, 129)
+        self.assertTrue(any("简易模式" in ln for ln in logs), logs)
+
     def test_resume_not_confirmed_keeps_going(self):
         """按了继续，时钟一直读成停着：普通模式停下，简易模式记一笔、接着等下一组。"""
         ex, fw = Gate.ex_with(self, LiveStub(100, True, "orange_seal"))
