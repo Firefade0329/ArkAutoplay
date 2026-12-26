@@ -47,9 +47,10 @@ class LossBadge:
         x0 = w // 2 + round(290 * k)
         self.rows = tuple(Rect(x0, int(y * k), round(70 * k), 1) for y in self.ROWS)
         self.hits, self._last = 0, (None, False)              # _last：上一次看的是哪张画面、像不像
+        self.first_frame = None                               # 连着看到红标的第一张图对应的轴上时钟读数
         self.lost = False                                     # 时钟线程写，执行器线程读
 
-    def sample(self, frame, drawn=None):
+    def sample(self, frame, drawn=None, at=None):
         """时钟的同一张画面，只读小块。切换 UI 缩放时上一张缓存可能没有这些行：不算。
         drawn：这张画面是什么时候画的（WGC 的 last_new_s）。游戏没画新的时截图给的还是上一张，同一张不算第二次（Dot 2026-12-25）。"""
         from ark_costruler.core.color import extract_row_rgb
@@ -61,6 +62,8 @@ class LossBadge:
             rows = [extract_row_rgb(frame, roi) for roi in self.rows]
             seen = all(len(row) == self.rows[0].width for row in rows) and self._badge(rows)
         self.hits, self._last = self.hits + 1 if seen else 0, (drawn, seen)
+        if self.hits == 1 and not self.lost:
+            self.first_frame = at
         if self.hits >= self.NEED:
             self.lost = True
         return seen
@@ -153,6 +156,7 @@ class Checkpoints:
             return
         final = group == self.last
         if final:
+            self.check()                                      # 最后一次读钟时可能才确认前一帧的红标
             self.stop()
         self.detail["reached"].append(dict(group=group, frame=frame))
         msg = f"第 {self.detail['attempt']} 局，已到第 {group} 组"
@@ -170,14 +174,19 @@ class Checkpoints:
             return
         if not self.probe.lost:
             return
+        at = self.probe.first_frame
+        if at is None:
+            at = self.ex.clock.latest().frame
+        if at is not None and at >= self.until:               # 已经到点，可能还在确认暂停，reached 尚未调用
+            self.stop()
+            return
         if not self.allowed():
             self.stop()
             self.ex.log("看到掉耐久，可许可已失效（窗口、前台或轴设置变了），不重开")
             return
-        r = self.ex.clock.latest()
-        self.detail["loss_at"] = r.frame
+        self.detail["loss_at"] = at
         self.stop()
-        raise Abort(f"掉耐久（时钟第 {r.frame} 帧）：重开这一关", "life_restart")
+        raise Abort(f"掉耐久（时钟第 {at} 帧）：重开这一关", "life_restart")
 
     def explains(self, wait_s=0.3):
         """时钟倒退停下时：是不是掉耐久闹的。掉耐久那一下上方整条闪红，碰上印章条走到底，时钟会错读一张

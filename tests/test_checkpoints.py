@@ -257,6 +257,33 @@ class GuardFlow(unittest.TestCase):
         self.assertIsNone(self.clock.life_probe)
         self.guard.check()
 
+    def test_badge_first_seen_at_the_last_target_does_not_throw_away_the_run(self):
+        # 第 2 组的轴帧 200，偏移 -2。步进已经到 198，执行器还在确认暂停、没发出到点通知。
+        self.assertEqual(self.guard.until, 198)
+        self.clock.latest = lambda: self.read(198)
+        self.lose()
+        self.ex._check_stop()
+        self.assertNotIn("loss_at", self.guard.detail)
+        self.guard.reached(2, 198)
+        self.assertEqual(len(self.logs), 1)
+
+    def test_badge_before_target_still_counts_if_the_executor_reads_it_late(self):
+        frame = Frame(width=1920, height=1080, timestamp_s=1.0, pixel_format="rgb", pixels=self.battle)
+        self.guard.probe.sample(frame, 1.0, 197)
+        self.guard.probe.sample(frame, 1.1, 198)
+        self.clock.latest = lambda: self.read(199)
+        with self.assertRaises(Abort) as result:
+            self.ex._check_stop()
+        self.assertEqual((result.exception.code, self.guard.detail["loss_at"]), ("life_restart", 197))
+
+    def test_reached_does_not_drop_an_already_confirmed_earlier_loss(self):
+        self.lose()
+        self.guard.probe.first_frame = 197
+        with self.assertRaises(Abort) as result:
+            self.guard.reached(2, 198)
+        self.assertEqual(result.exception.code, "life_restart")
+        self.assertEqual(self.logs, [])
+
     def test_notifications_do_not_pause_or_take_control(self):
         self.guard.reached(1, 98)
         self.assertIsNotNone(self.clock.life_probe)
@@ -419,6 +446,7 @@ class GuardFlow(unittest.TestCase):
         ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
         ck._run()
         self.assertEqual(observed, [True])
+        self.assertEqual(probe.first_frame, 50)
         self.assertIsNone(ck.latest().lost)
         self.assertEqual(backend.rois, (probe.rows[0],))
         backend.grab_frame.assert_called_once()
