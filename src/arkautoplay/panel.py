@@ -86,6 +86,8 @@ class Panel:
         self.restart_event = threading.Event()                # 实战里按 Delete：停下、重开这一关（用户 2026-12-23；restart.key_restart）
         self.hwnd = None
         self.picked = None                                    # 开着几个游戏时人选的窗口；None 是自动
+        self._picked_pid = None
+        self._window_choices = {}
         self.clock = None
         self.ex = None
         self.worker = None
@@ -430,9 +432,8 @@ class Panel:
     def _server_label(sid):
         return next((t for k, t in SERVER_CHOICES if k == sid), SERVER_CHOICES[0][1])
 
-    @staticmethod
-    def _windows():
-        """现在开着的游戏窗口：{选单里写的: hwnd}。"""
+    def _windows(self):
+        """展开时记下每一项对应的窗口。选中时别重新编号，期间可能有同名窗口开关。"""
         from arkautoplay import winapi
         out = {}
         for i, h in enumerate(winapi.game_windows(unity=True), 1):
@@ -440,7 +441,11 @@ class Panel:
                 w, hgt = winapi.client_rect(h)[2:]
             except OSError:
                 continue
-            out[f"{i}：{winapi.window_title(h)} {w}×{hgt}"] = h
+            pid = winapi.window_pid(h)
+            if pid is not None:
+                out[f"{i}：{winapi.window_title(h)} {w}×{hgt}"] = (h, pid)
+        self._window_choices = out
+        self.v_window.set(next((k for k, v in out.items() if v == (self.picked, self._picked_pid)), AUTO_WINDOW))
         return out
 
     def choose_window(self):
@@ -448,12 +453,16 @@ class Panel:
         from arkautoplay import winapi
         if self.worker is not None:
             self.log("正在跑，打完再换窗口")
-            self.v_window.set(next((k for k, h in self._windows().items() if h == self.picked), AUTO_WINDOW))
+            self._windows()
             return
-        self.picked = self._windows().get(self.v_window.get())
-        if self.picked is None:
-            self.v_window.set(AUTO_WINDOW)
-        else:
+        choice = self.v_window.get()
+        h, pid = self._window_choices.get(choice, (None, None))
+        if choice != AUTO_WINDOW and (h is None or winapi.window_pid(h) != pid):
+            self.log("选的游戏窗口已经关了，请重新选")
+            self._windows()
+            return
+        self.picked, self._picked_pid = h, pid
+        if self.picked is not None:
             winapi.bring_to_front(self.picked)
         self.connect()
 
@@ -461,9 +470,9 @@ class Panel:
         """人选了窗口就用它；它关了，或者没选，就自动找。"""
         from arkautoplay import winapi
         if self.picked is not None:
-            if winapi.window_pid(self.picked) is not None:
+            if winapi.window_pid(self.picked) == self._picked_pid:
                 return self.picked
-            self.picked = None
+            self.picked = self._picked_pid = None
             self.v_window.set(AUTO_WINDOW)
         return winapi.find_game_window(unity=unity)
 

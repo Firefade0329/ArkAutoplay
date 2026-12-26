@@ -944,6 +944,30 @@ class NextRound(unittest.TestCase):
             self.p.choose_window()
             self.assertIsNone(self.p.picked)
 
+    def test_window_number_refers_to_the_list_that_was_opened(self):
+        """同名同尺寸多开，下拉框展开后第一个窗口关掉，第二项仍应选中原来的第二个。"""
+        from arkautoplay import winapi
+        alive, front = {11: 111, 22: 222, 33: 333}, []
+        with self.mock.patch.object(winapi, "game_windows", lambda unity=False: sorted(alive)), \
+                self.mock.patch.object(winapi, "find_game_window", lambda unity=False: min(alive)), \
+                self.mock.patch.object(winapi, "client_rect", lambda h: (0, 0, 1920, 1080)), \
+                self.mock.patch.object(winapi, "window_title", lambda h: "明日方舟"), \
+                self.mock.patch.object(winapi, "window_pid", alive.get), \
+                self.mock.patch.object(winapi, "bring_to_front", front.append):
+            second = list(self.p._windows())[1]
+            del alive[11]
+            self.p.v_window.set(second)
+            self.p.choose_window()
+            self.assertEqual((front, self.p._find_game()), ([22], 22))
+            alive[22] = 444                              # 同一个窗口句柄被新进程重用
+            self.p._find_game()
+            self.assertIsNone(self.p.picked)
+            second = list(self.p._windows())[1]
+            alive[33] = 555
+            self.p.v_window.set(second)
+            self.p.choose_window()
+            self.assertEqual(front, [22])                # 没切到已被替换的那个游戏
+
     def test_the_clock_is_told_which_stage_the_axis_is_for(self):
         """换成别的关的轴：时钟不看印章条、照游戏设置里的界面缩放读，读不到用选单里填的；换回涤墨照旧。"""
         from arkautoplay import cli
