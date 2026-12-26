@@ -1090,6 +1090,18 @@ class NextRound(unittest.TestCase):
         self.assertEqual(calls, [True, False])
         self.assertFalse(self.p.menu.shown)                             # 实战中选单收起
 
+    def test_delete_bound_to_a_menu_key_does_not_restart(self):
+        from arkautoplay import cli, gamesettings as G
+        g = G._blank("cn", "测试")
+        g.update(source={k: "游戏" for k in g["keys"]}, keys_from_game=True,
+                 all_keys=G.all_key_names('{"normalBattle":{"battleLeftPopup":{"keyId":"keyDelete"}}}'))
+        self.assertIn("delete", g["all_keys"].values())
+        cli._apply_game_keys(self.p._settings(), g, lambda *_: None, self.info)
+        self.play()
+        self.assertIsNotNone(self.p.grant)
+        self.assertIsNone(getattr(self.p.ex, "restart_event", None))
+        self.assertIn("不会重开", self.log())
+
     def test_delete_gives_the_round_up_and_the_next_one_starts_by_itself(self):
         """打到一半按 Delete：重开点到了就等新的一局、自动从第 1 组打；没点成就标红，要人再点 Auto。"""
         from types import SimpleNamespace

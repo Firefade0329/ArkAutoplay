@@ -1282,7 +1282,7 @@ class Panel:
         self.restart_event.clear()
         if mode == "live":
             busy = {k for k in ((self._keys_of(ex) or {}).get("keys") or {}).values() if isinstance(k, str)}
-            if RESTART_KEY in busy | {s.stop_key.lower(), s.pause_key, s.unpause_key, s.skill_key, s.retreat_key}:
+            if ex.info.get("delete_bound") or RESTART_KEY in busy | {s.stop_key.lower(), s.pause_key, s.unpause_key, s.skill_key, s.retreat_key}:
                 runlog(f"{RESTART_KEY.capitalize()} 是急停键或游戏里用到的键：这一局按 {RESTART_KEY.capitalize()} 不会重开")
             else:
                 ex.restart_event = self.restart_event

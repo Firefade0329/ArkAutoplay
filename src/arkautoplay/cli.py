@@ -667,6 +667,8 @@ def _apply_game_keys(settings, g, log, info):
     if info is not None:
         info["game_settings"] = {"server": g["server"], "keys": k, "source": g.get("source"), "fps": g["fps"],
                                  "vsync": g["vsync"]}
+        if "delete" in g.get("all_keys", {}).values():         # 面板重开也要避开菜单键等绑定，不用把整份键位写进日志
+            info["delete_bound"] = True
         if settings.again:
             menu = {name: key for name, key in g.get("all_keys", {}).items() if "battleLeftPopup" in name}
             info["menu_v"] = (menu.get("battleLeftPopup") == "v" and set(menu.values()) == {"v"}
