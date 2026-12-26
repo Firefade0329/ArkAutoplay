@@ -1481,6 +1481,12 @@ class Resort(unittest.TestCase):
         self.assertNotIn("#1 障碍物", lines[0])
         self.assertIn("重排", lines[0])
 
+    def test_eye_listed_in_the_opening_bar_cannot_precede_its_owner(self):
+        # 轴把召唤物误写进开局卡栏，只有记账补出的主人，轴里没有对应的“召唤”行。
+        ax = make_axis("关卡: 7-18\n卡栏: 凛御银灰 风雪之眼 障碍物\n60 部署 风雪之眼 B3\n")
+        errors, _ = check_axis(ax, self.stage, Names.default())
+        self.assertTrue(any("主人 凛御银灰" in message for message in errors), errors)
+
     def test_traditional_spelling_still_tracks_the_deck_aura(self):
         for name in ("凜御銀灰", "凛御銀灰", "凜御银灰"):
             b = BarTracker([name, "障礙物"])

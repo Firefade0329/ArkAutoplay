@@ -165,7 +165,7 @@ def check_axis(ax, stage, names, trace=None, simple=False):
                     if bar.on_field(s.card):
                         warns.append(f"{where}：按记账 {names.display(s.card)} 还在场上，没写撤退；当它被打倒回了卡栏（实战按截图找卡）")
                     elif bar.owner_missing(s.card):
-                        owner = names.display(ax.tokens[s.card]["owner"])
+                        owner = names.display(bar.tokens[s.card]["owner"])   # 风雪之眼的主人可能是记账时补的
                         errs.append(f"{where}：{names.display(s.card)} 的主人 {owner} 在这之前没上过场，卡栏上不会有这张卡")
                     elif is_dig_card(s.card):
                         warns.append(f"{where}：按记账前面没有书刀挖出 {names.display(s.card)}（挖出哪个字看书刀放在哪一格），"
