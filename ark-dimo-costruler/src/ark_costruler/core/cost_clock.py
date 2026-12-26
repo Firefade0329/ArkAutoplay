@@ -311,8 +311,7 @@ class CostClock:
         whole = seen.px and seen.px < self.width - 4
         # A 30 Hz game at 2x shows two frames at once. Measure from the first copy of the picture, not the
         # duplicate just before the next jump. Do not count time spent paused, in slow motion or in a hitch.
-        if (self._last and whole and running and self._last[1] == seen.px
-                and (negative or speed == 2 and t - self._last[0] < 1.5 / RUN_FPS)):
+        if self._last and whole and running and self._last[1] == seen.px and (negative or speed == 2):
             return
         last, self._last = self._last, (t, seen.px) if whole else None
         if last is None or not whole or t - last[0] > 0.1:

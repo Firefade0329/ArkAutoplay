@@ -471,6 +471,20 @@ class SlowContracts(unittest.TestCase):
                 game.tick()
                 game.tick()
 
+    def test_three_copies_of_a_render_do_not_shorten_the_opening(self):
+        # Still 30 renders and 60 looks per second. A look close to the next render can fall on either side.
+        for period in (4, 3, 2, 1):
+            game, clock = Game(period_s=period), CostClock(ROI.width, LEAD, frames_per_dp=None)
+            i = 0
+            for copies in (2, 2, 2, 1, 3) * 16:
+                for _ in range(copies):
+                    got = clock.step(game.look(), i / 60, running=True, speed=2)
+                    i += 1
+                game.tick()
+                game.tick()
+            self.assertEqual(clock.frames_per_dp, period * 30)
+            self.assertAlmostEqual(got, game.frame - 2, delta=2)
+
     def test_two_frame_render_jitter_is_not_a_recovery_boost(self):
         game, clock = Game(period_s=4), CostClock(ROI.width, LEAD, frames_per_dp=120)
         for i in range(600):
