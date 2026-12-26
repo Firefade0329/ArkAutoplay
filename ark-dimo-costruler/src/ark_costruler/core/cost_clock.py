@@ -529,6 +529,7 @@ class CostClock:
         stands at an empty bar for more than a second, and it cannot begin less than ``QUICKEST_RESTART_S`` after
         the last one was on screen.
         """
+        self._t = None                                       # even at MAX the first look back must not include menu time
         quick = gone_s < QUICKEST_RESTART_S
         if seen.px == 0 and not quick and back_s >= EMPTY_BAR_S:
             return False                                     # callers need what is left of the opening
@@ -541,7 +542,7 @@ class CostClock:
         for n in range(ahead + 1):
             p, laps = self._walk(n, 0, self.negative)
             if abs(self._off(p, bare)) <= FIT_PX and (quick or (seen.px >= 4 if laps else self._same_number(seen))):
-                self._due, self._most, self._t = float(n), float(n), None
+                self._due = self._most = float(n)
                 return True
         if seen.px == 0 and not quick and not any(self._walk(n, 0, self.negative)[1] for n in range(ahead + 1)):
             return False

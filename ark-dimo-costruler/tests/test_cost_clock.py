@@ -573,6 +573,21 @@ class WholeClock(unittest.TestCase):
         self.assertEqual((self.clock.cost.frames_per_dp, got[-1].is_flaky), (120, False))
         self.assertLessEqual(abs(got[-1].total_frame - game.frame), 1)
 
+    def test_time_in_a_menu_at_max_dp_is_not_playing_time(self):
+        full = CostLook(True, True, None, None, False, (True,))
+        for speed in (1, 2):
+            self.setUp()
+            game = Game()
+            self.opening(game)
+            self.show(game.look, 3, tick=game.tick)
+            self.clock.game_speed = speed
+            before = self.show(full, 1)[-1].total_frame
+            self.assertEqual(self.show(EMPTY_LOOK, 4, battle=False)[-1].source, ClockSource.IDLE)
+            after = self.show(full, 1)
+            self.assertEqual(after[0].total_frame, before)
+            self.assertAlmostEqual(after[-1].total_frame, before + 30 * speed, delta=1)
+            self.assertTrue(after[-1].is_flaky)
+
     def test_a_menu_keeps_the_count_and_a_new_battle_starts_over(self):
         for run in (100, 119, 120, 121, 135, 148, 500):      # wherever in the point the menu opens
             self.setUp()
