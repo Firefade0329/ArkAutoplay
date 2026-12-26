@@ -457,6 +457,20 @@ class SlowContracts(unittest.TestCase):
                         self.assertEqual(clock.frames_per_dp, want, (speed, how, seed))
                         self.assertLessEqual(max(abs(a - b) for a, b in out if a >= 24), 2, (want, speed, how, seed))
 
+    def test_two_logic_frames_per_render_at_double_speed(self):
+        """A 30 Hz game at 2x renders two steps together. Capture still samples the screen at 60 Hz."""
+        for period in (2, 3, 4, 1):
+            game, clock = Game(period_s=period), CostClock(ROI.width, LEAD, frames_per_dp=None)
+            for i in range(200):
+                for j in range(2):
+                    got = clock.step(game.look(), (2 * i + j) / 60, running=True, speed=2)
+                if i == 40:
+                    self.assertEqual(clock.frames_per_dp, period * 30)
+                if i >= 40 and 5 < game.look().px < 155:
+                    self.assertLessEqual(abs(game.frame - got), 2, (period, game.frame, got))
+                game.tick()
+                game.tick()
+
     def test_the_next_battle_is_looked_at_anew(self):
         clock, _ = self.play(4.0, 1, 0)
         clock.reset()

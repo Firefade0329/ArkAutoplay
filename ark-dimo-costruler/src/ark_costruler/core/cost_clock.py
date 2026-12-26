@@ -263,7 +263,7 @@ class CostClock:
         self._number = seen.number
         negative = self.negative if seen.negative is None else seen.negative
         if self._opening:
-            self._find_base(seen, negative, t, speed)
+            self._find_base(seen, negative, t, speed, running)
         most = min(2 + ceil(self._most), 400)
         found = self._count(seen, negative, most)
         if found is None and most <= 8:
@@ -294,10 +294,14 @@ class CostClock:
                 self._due = 0.0                              # a single step out of a pause owes nothing to the one before
         return self.frame
 
-    def _find_base(self, seen: CostLook, negative: bool, t: float, speed: int | None) -> None:
-        """The opening: how far does one frame move the bar? Looks are hardly ever more than a frame apart, so every step
-        that is seen is one frame, however long the game takes for it. Until some are seen it counts as plain recovery."""
+    def _find_base(self, seen: CostLook, negative: bool, t: float, speed: int | None, running: bool | None) -> None:
+        """The opening: how far does one frame move the bar? Until some jumps are seen it counts as plain recovery."""
         whole = seen.px and seen.px < self.width - 4 and not negative
+        # A 30 Hz game at 2x shows two frames at once. Measure from the first copy of the picture, not the
+        # duplicate just before the next jump. Do not count time spent paused, in slow motion or in a hitch.
+        if (self._last and whole and running and speed == 2 and self._last[1] == seen.px
+                and t - self._last[0] < 1.5 / RUN_FPS):
+            return
         last, self._last = self._last, (t, seen.px) if whole else None
         if last is None or not whole or seen.px <= last[1] or t - last[0] > 0.1:
             return
@@ -307,7 +311,9 @@ class CostClock:
         if jumps[1] < OPEN_JUMPS:
             return
         full = STEP * (self.width + self.lead)
-        base = min(BASES, key=lambda b: abs(log(jumps[0] / jumps[1] / (full * b))))
+        # At 2x a half-pixel of rounding in the first few jumps can make us overcount and then jump backwards.
+        distance = jumps[0] + (SLACK_PX if speed == 2 else 0)
+        base = min(BASES, key=lambda b: abs(log(distance / jumps[1] / (full * b))))
         if base != self.base:
             self.base, self.shift, self._learn = base, OPEN_SHIFT, 0
             self.frame = int(round((seen.px + self.lead - OPEN_SHIFT) / (full * base)))
