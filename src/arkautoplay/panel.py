@@ -466,7 +466,7 @@ class Panel:
             winapi.bring_to_front(self.picked)
         self.connect()
 
-    def _find_game(self, unity=False):
+    def _find_game(self):
         """人选了窗口就用它；它关了，或者没选，就自动找。"""
         from arkautoplay import winapi
         if self.picked is not None:
@@ -474,7 +474,7 @@ class Panel:
                 return self.picked
             self.picked = self._picked_pid = None
             self.v_window.set(AUTO_WINDOW)
-        return winapi.find_game_window(unity=unity)
+        return winapi.find_game_window(unity=True)            # 和下拉框一样，只连游戏，不选标题里有游戏名的网页
 
     def _clock_stage(self):
         """现在这条轴的关卡该怎么读钟：(有没有印章条, 界面缩放)。没载入轴当涤墨。涤墨的界面缩放由时钟自己认；
@@ -645,7 +645,7 @@ class Panel:
             return
         self._next_follow = now + FOLLOW_S
         from arkautoplay import winapi
-        game = self._find_game(unity=True)                    # 只跟游戏窗口：标题带“明日方舟”的网页开开关关不用理
+        game = self._find_game()
         gone = self.hwnd is not None and winapi.window_pid(self.hwnd) is None
         if game != self.hwnd and (game is not None or gone):
             self.connect()

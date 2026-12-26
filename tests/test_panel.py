@@ -7,6 +7,41 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 
+class WindowTargets(unittest.TestCase):
+    """只走连接和重连逻辑。不开窗口、不启动时钟，游戏列表、进程、尺寸都用假的。"""
+
+    def setUp(self):
+        from unittest import mock
+        from arkautoplay import clock, panel, winapi
+        p = self.p = panel.Panel.__new__(panel.Panel)
+        p.picked = p.hwnd = 22
+        p._picked_pid = 222
+        p.grant = p.worker = None
+        p.starting, p._next_follow = False, 0
+        p.log, p.v_window, p._changed_game = mock.Mock(), mock.Mock(), mock.Mock()
+        p._clock_stage = lambda: (False, 0.9)
+        self.old = p.clock = mock.Mock(error=None)
+        self.old._thread.is_alive.return_value = True
+        self.new = self.enterContext(mock.patch.object(clock, "SealClock"))
+        self.ids = {}
+        self.enterContext(mock.patch.object(winapi, "window_pid", self.ids.get))
+        self.enterContext(mock.patch.object(winapi, "client_rect", return_value=(0, 0, 1920, 1080)))
+        self.enterContext(mock.patch.object(winapi, "game_windows", lambda titles, unity: list(self.ids) + ([] if unity else [99])))
+
+    def test_losing_the_game_does_not_select_a_browser_with_the_same_title(self):
+        from arkautoplay import cli
+        self.p._follow_game()
+        self.old.stop.assert_called_once()
+        self.assertIsNone(self.p.hwnd)
+        self.assertIsNone(self.p.clock)
+        self.new.assert_not_called()
+        with self.assertRaisesRegex(SystemExit, "没找到游戏窗口"):
+            cli._find_window()
+        self.ids[33] = 333
+        self.p.connect()
+        self.assertEqual((self.p.hwnd, cli._find_window()), (33, 33))
+
+
 class PanelDry(unittest.TestCase):
     def setUp(self):
         import os

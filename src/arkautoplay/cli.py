@@ -442,7 +442,7 @@ def cmd_calib_side(a):
 
 def _find_window():
     from arkautoplay import winapi
-    hwnd = winapi.find_game_window()
+    hwnd = winapi.find_game_window(unity=True)
     if not hwnd:
         raise SystemExit("没找到游戏窗口（标题含“明日方舟”“Arknights”或“アークナイツ”）。先打开游戏。")
     return hwnd
