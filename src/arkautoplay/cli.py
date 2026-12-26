@@ -146,7 +146,7 @@ def check_axis(ax, stage, names, trace=None, simple=False):
                 errs.append(f"{where}：格子 ({s.col},{s.row}) 在地图外（{stage.width}×{stage.height}）")
                 continue
             bar.at(s.frame)
-            if s.op == "deploy" and trace is not None:
+            if s.op == "deploy" and trace is not None and not bar.reordered:
                 trace[s.line] = (bar.slot_of(s.card), list(bar.visible))
             if s.op == "deploy":
                 if simple:
@@ -156,7 +156,7 @@ def check_axis(ax, stage, names, trace=None, simple=False):
                     errs.append(f"{where}：{names.display(s.card)} 不在“卡栏:”也不在“召唤:”里")
                 elif s.slot is not None:                         # 写了卡位：实战照它拖，这里只说记账算的和它一不一样
                     exp = bar.slot_of(s.card)
-                    if exp != s.slot:
+                    if exp != s.slot and not bar.reordered:
                         vis = " ".join(names.display(c) for c in bar.visible) or "空"
                         seen = "这时卡栏上没有这张卡" if exp is None else f"它在右数第 {exp + 1} 张"
                         warns.append(f"{where}：轴里写的是卡位 {s.slot + 1}，按记账{seen}（记账的卡栏，左→右：{vis}）；"
@@ -198,6 +198,8 @@ def check_axis(ax, stage, names, trace=None, simple=False):
         elif without_d and not with_d:
             warns.append(f"{names.display(card)}：这张卡不在客户端数据表里，不知道部署后游戏要不要选朝向，轴里一次都没写朝向"
                          f"（如第 {without_d[0]} 行）。确认游戏里放下就是朝左再跑；要选朝向的话，游戏会停在选朝向")
+    if bar.reordered and not simple:
+        warns.append("凛御银灰上场后卡栏按当前费用重排，离线不能推算后续卡位。实战从开局学模板，认不准的步请写卡位N")
     return errs, warns
 
 

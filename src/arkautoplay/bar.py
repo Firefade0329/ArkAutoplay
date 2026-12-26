@@ -11,7 +11,8 @@
 - 屏幕上从左往右只摆可见的卡（`UICardList._RefreshCardList`，`HorizontalLayoutGroup` 可见槽 0 在最左）。
   不显示：剩 0 张、已在场（状态 USING）、召唤物的主人不在场（`Deck.Card.get_isHiddenByCardState`、
   `Deck.TokenCard` 的覆写）。冷却中、还有张数的卡照样显示。召唤物卡出现时就在它排序后的位置。
-- 平时不重排：只有挂着卡组光环、费用又变了才按费用重排（`Deck.OnCardCostChanged`），这套编队在引擎回放里没触发。
+- 平时不重排。凛御银灰的卡组光环会让卡栏按当前费用重排，关卡卡也一起排（国服 2.8.01，7-18 录像）。
+  费用会随部署、天赋而变，不能从开局顺序算出新位置。实战用截图核对当前顺序，离线只记有哪些卡。
 - 例（7457 轴，引擎回放）：439 帧放下可露希尔后：指挥中心 → 望 → 凯尔希·思衡托 → 真言 → 酒神 → 书刀；
   2370 帧：棋子 → 财字 → 书刀（冷却中）。
 - 录像核对（2026-12-08，攻略组七人 920 的通关录像和未剪辑的试打录像，编队多一个麦哲伦）：
@@ -71,6 +72,9 @@ class BarTracker:
         self.support = support                                    # 助战干员（卡 id）：自己这边的召唤物不会排到它后面
         self.cards = list(cards)                                  # 开局卡栏，从左到右（游戏里看到的）
         self.tokens = dict(tokens or {})                          # 召唤物 / 关卡卡 id → {"owner": 主人 id（关卡卡为空）, "stock": n}
+        self.sorter = next((c for c in self.cards if c in ("凛御银灰", "char_1045_svash2")), None)
+        if self.sorter and not any(v.get("owner") == self.sorter for v in self.tokens.values()):
+            self.tokens.setdefault("风雪之眼", {"owner": self.sorter, "stock": 1})
         self.stock = {t: (0 if is_dig_card(t) else int(v.get("stock", 1))) for t, v in self.tokens.items()}
         self.on_tile = {}
         self.deployed = set()                                     # 部署过的卡（判断召唤物的主人上没上过场）
@@ -85,6 +89,19 @@ class BarTracker:
     # —— 顺序 ——
     def is_level(self, c):
         return c.startswith("trap_") or (c in self.tokens and not self.tokens[c].get("owner"))
+
+    @property
+    def reordered(self):
+        # 撤退以后也不会恢复开局顺序。7-18 录像里障碍物仍在左边。
+        return self.sorter in self.deployed
+
+    def follow_order(self, order):
+        """只换可见卡之间的顺序，保留暂时不在卡栏里的卡。"""
+        shown = set(self.visible)
+        if len(shown) != len(order) or shown != set(order) or UNKNOWN in shown:
+            return
+        it = iter(order)
+        self.deck = [next(it) if c in shown else c for c in self.deck]
 
     def _deck_order(self):
         """开局排序后的牌组（见文件开头）。"""
@@ -153,6 +170,7 @@ class BarTracker:
 
     def copy(self):
         b = BarTracker(self.cards, self.tokens, support=self.support)
+        b.deck = list(self.deck)
         b.stock, b.on_tile, b.deployed = dict(self.stock), dict(self.on_tile), set(self.deployed)
         b.unknown, b.grant_at = self.unknown, dict(self.grant_at)
         b.now, b.digs = self.now, list(self.digs)

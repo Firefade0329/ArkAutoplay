@@ -1366,6 +1366,94 @@ class Cards(unittest.TestCase):
         self.assertIn("t", cb.templates)
 
 
+class Resort(unittest.TestCase):
+    def setUp(self):
+        self.ax = make_axis("关卡: 7-18\n卡栏: 甲 乙 凛御银灰 丙 丁 戊 己 庚 辛 壬 癸 子 障碍物\n"
+                            "召唤: 障碍物=关卡:15\n60 部署 凛御银灰 B3 右\n同帧 部署 障碍物 B4\n")
+        ck = FakeClock()
+        self.stage = load_stage(self.ax.level_id)
+        self.ex = Executor(self.ax, self.stage, ck, NullInput(ck), lambda: self.img,
+                           Settings(), Names.default(), lambda *_: None, size=(1920, 1080))
+        self.cw = 1920 / 13
+        self.enterContext(mock.patch.object(V, "card_width", return_value=self.cw))
+        rng = np.random.default_rng(718)
+        self.faces = {c: rng.integers(0, 255, (106, 110, 3), dtype=np.uint8) for c in self.ax.bar + ["风雪之眼"]}
+        self.img = self.paint(self.ax.bar)
+        self.order = "甲 障碍物 乙 丙 丁 风雪之眼 戊 己 庚 辛 壬 癸 子".split()
+
+    def paint(self, cards):
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        for i, c in enumerate(cards):
+            x = round((i + 0.5) * self.cw)
+            if c in self.faces:
+                img[949:1055, x-55:x+55] = self.faces[c]
+        return img
+
+    def test_the_current_bar_decides_both_the_obstacle_and_the_new_token(self):
+        ex = self.ex
+        ex._learn_cards()
+        self.assertEqual(ex.bar.visible, self.ax.bar)
+        ex.bar.deploy("凛御银灰", (2, 1))
+        self.assertEqual(ex.bar.count, 13)              # 本人已部署，风雪之眼进卡栏
+        # 同一次暂停里障碍物最左，走起来又换到第二张。技能、费用变化后不能沿用上一次的顺序。
+        for front in (["障碍物", "甲"], ["甲", "障碍物"]):
+            order = front + self.order[2:]
+            img = self.paint(order)
+            self.assertEqual(ex._find_card("障碍物", img)[0], 12 - front.index("障碍物"))
+            self.assertEqual(ex.bar.visible, order)
+            self.assertEqual(ex.bar.copy().visible, order)
+        self.assertEqual(ex._find_card("风雪之眼", img)[0], 7)
+        ex.bar.retreat((2, 1))
+        back = "甲 障碍物 乙 凛御银灰 丙 丁 戊 己 庚 辛 壬 癸 子".split()
+        self.assertEqual(ex._find_card("丙", self.paint(back))[0], 8)
+        self.assertEqual(ex.bar.visible, back)
+
+    def test_no_old_slot_when_two_cards_cannot_be_told_apart(self):
+        from arkautoplay.executor import StepError
+        self.ex._learn_cards()
+        self.ex.bar.deploy("凛御银灰", (2, 1))
+        img = self.paint([None if c == "乙" else c for c in self.order])
+        with self.assertRaisesRegex(StepError, "卡位"):
+            self.ex._find_card("乙", img)
+        self.assertEqual(self.ex._find_card("丙", img)[0], 9)   # 仍能认出的卡不受影响
+        self.ax.steps[-1].slot = 11
+        self.assertEqual(self.ex._written_slot(self.ax.steps[-1], img)[0], 11)
+
+    def test_dim_background_is_not_an_extra_card(self):
+        cards = self.ex.cards
+        cards.learn(self.img, Hud(1920, 1080, 90), self.ax.bar)
+        # 记账的卡栏外只剩很淡的明暗变化。归一化以前就应当排除。
+        self.assertEqual(cards.best_at(self.img // 16, Hud(1920, 1080, 90), 0, self.cw), (None, -1.0))
+
+    def test_starting_midway_cannot_label_a_sorted_bar_from_the_opening(self):
+        from arkautoplay.executor import StepError
+        self.ex.bar.deploy("凛御银灰", (2, 1))
+        self.img = self.paint(self.order)
+        self.ex._learn_cards()
+        self.assertEqual(len(self.ex.cards.templates), 0)
+        with self.assertRaisesRegex(StepError, "卡位"):
+            self.ex._find_card("障碍物", self.img)
+
+    def test_no_reordering_for_an_ordinary_deployment_or_duplicate_token(self):
+        b = BarTracker(self.ax.bar, {"眼": {"owner": "凛御银灰", "stock": 1}})
+        b.deploy("甲", (1, 1))
+        self.assertEqual(b.visible, self.ax.bar[1:])
+        b.deploy("凛御银灰", (2, 1))
+        self.assertEqual(b.count, 12)
+        self.assertIn("眼", b.visible)
+        b = BarTracker(["char_1045_svash2", "trap_001_crate"])
+        b.deploy("char_1045_svash2", (2, 1))
+        self.assertEqual(b.count, 2)
+        from arkautoplay.names import TOKEN_OWNERS
+        for skill in (1, 2, 3):
+            self.assertEqual(TOKEN_OWNERS[f"token_10057_svash2_eagle{skill}"], "char_1045_svash2")
+        trace = {}
+        errors, warnings = check_axis(self.ax, self.stage, Names.default(), trace)
+        self.assertFalse(errors)
+        self.assertTrue(any("重排" in w for w in warnings))
+        self.assertNotIn(self.ax.steps[-1].line, trace)
+
+
 class Opening(FakeClock):
     """假的开局：前 bar 帧只有费用条可读，然后印章条露出来。seal=None：印章条一直不露。"""
     bar, seal = 1, 1

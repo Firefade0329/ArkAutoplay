@@ -15,7 +15,8 @@ BUILTIN_ALIASES = {"凯尔希": "char_1052_kalts2", "思衡托": "char_1052_kalt
 
 
 TOKEN_OWNERS = {"token_10066_closur_ourbase": "char_4228_closur", "token_10064_wang_stone1": "char_2027_wang",
-                "token_10005_mgllan_drone1": "char_248_mgllan"}     # 召唤物 → 主人（转换器写草稿用）
+                "token_10005_mgllan_drone1": "char_248_mgllan",
+                **{f"token_10057_svash2_eagle{i}": "char_1045_svash2" for i in (1, 2, 3)}}  # 召唤物 → 主人（转换器写草稿用）
 
 
 class Names:

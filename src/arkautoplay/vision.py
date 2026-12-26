@@ -213,7 +213,8 @@ class CardBar:
         v = sub.reshape(16, dy, 16, dx, 3).mean(axis=(1, 3, 4)).ravel()
         v -= v.mean()
         n = np.linalg.norm(v)
-        return v / n if n > 1e-6 else None
+        # 7-18 卡栏左边的暗底归一化后也有 0.75 像障碍物。分块灰度标准差不足 5 的不拿来认卡。
+        return v / n if n >= 16 * 5 else None
 
     def width(self, img, hud, n=None):
         """这次用的卡宽。n = 现在卡栏上有几张卡（不知道给 None）。开局量出的是上限宽（卡没被压窄）、现在的卡按上限宽
@@ -286,6 +287,31 @@ class CardBar:
             if s > best[1]:
                 best = (k, s)
         return best
+
+    def visible_order(self, img, hud, cards, threshold):
+        """重排后按当前截图对齐整栏。每张只出现一次，最多留一张没有模板的新卡或被挡住的卡。"""
+        n = len(cards)
+        cw = self.width(img, hud, n)
+        left = set(cards)
+        if n < 2 or len(left) != n or self.best_at(img, hud, n, cw)[1] >= threshold:
+            return None
+        order = []
+        for slot in reversed(range(n)):
+            name, score = self.best_at(img, hud, slot, cw)
+            if name is None:                             # 这个位置连头像区都没取到，不能当成新卡
+                return None
+            if score < threshold:
+                order.append(None)
+            elif name not in left:
+                return None
+            else:
+                left.remove(name)
+                order.append(name)
+        if len(left) > 1:
+            return None
+        if left:
+            order[order.index(None)] = left.pop()
+        return order
 
     def locate(self, img, hud, cid, threshold=0.6, n=None):
         """(右数第几张, 相似度, 卡宽)；没认到给 (None, 最高分, 卡宽)。n = 记账的卡数：给了就只找到记账最左再往左两格

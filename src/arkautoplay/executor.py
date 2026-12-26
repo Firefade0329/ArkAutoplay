@@ -1633,7 +1633,7 @@ class Executor:
             return
         h, w = img.shape[:2]
         hud = self._hud(w, h)
-        names = [] if self.s.simple else list(self.bar.visible)   # 简易模式只量卡宽，不学模板
+        names = [] if self.s.simple or self.bar.reordered else list(self.bar.visible)
         cw = self.cards.learn(img, hud, names)
         lo, hi = hud.card_width_bounds_px()
         if not lo - 2 <= cw <= hi + 2:
@@ -1641,6 +1641,9 @@ class Executor:
         self.learned = True
         if self.s.simple:
             self.log(Detail(f"量了卡宽：{cw:.1f} 像素（简易模式：照轴里写的卡位拖，不认卡）"))
+            return
+        if self.bar.reordered:
+            self.log("凛御银灰已上过场，不能用开局卡序给现在的卡认名字。没有模板的步请写卡位")
             return
         dup = []
         ids = list(self.cards.templates)
@@ -1696,16 +1699,30 @@ class Executor:
                             f"{self._name(other)}（{sc:.2f}）——记账和卡栏对不上，不拖，停下（游戏留在暂停）")
 
     def _find_card(self, cid, img):
+        # 关卡给的卡也会挪，风雪之眼还会插进来。逐次核对，不能用上次的顺序猜这一步。
+        need_order = self.bar.reordered and (img is not None or self.grab is not None)
+        if need_order and img is not None and self.cards.templates:
+            h, w = img.shape[:2]
+            order = self.cards.visible_order(img, self._hud(w, h), self.bar.visible, self.s.card_threshold)
+            if order:
+                if order != self.bar.visible:
+                    self.bar.follow_order(order)
+                    self.log(Detail("  按截图更新重排后的卡栏：" + " ".join(self._name(c) for c in order)))
+                need_order = cid not in order or order != self.bar.visible
         exp = self.bar.slot_of(cid)
         if exp is None and self.bar.on_field(cid):
             exp = self.bar.slot_if_returned(cid)
-        if img is not None and cid in self.cards.templates:
+        known = img is not None and cid in self.cards.templates
+        if known:
             h, w = img.shape[:2]
             slot, score, cw = self.cards.locate(img, self._hud(w, h), cid, self.s.card_threshold, n=self.bar.count)
             if slot is not None:
                 if exp is not None and exp != slot:
                     self.log(Detail(f"  卡 {self._name(cid)}：模板认在右数第 {slot + 1} 张（记账是第 {exp + 1} 张），按模板"))
                 return slot, cw, f"模板 {score:.2f}"
+        if need_order:
+            raise StepError(f"凛御银灰上场后卡栏重排，无法确认 {self._name(cid)} 的位置，请写卡位N")
+        if known:
             self.log(Detail(f"  卡 {self._name(cid)}：模板没认到（最高 {score if score is None else round(score, 2)}），用记账"))
             self._check_slot(img, cid, exp, cw)
             return exp, cw, "记账"
@@ -1735,7 +1752,7 @@ class Executor:
         slot = st.slot
         how = f"轴里写的卡位 {slot + 1}"
         simple = self.s.simple                                # 简易模式：不拿记账、模板和它比，连提示都不出
-        exp = None if simple else self.bar.slot_of(st.card)
+        exp = None if simple or self.bar.reordered else self.bar.slot_of(st.card)
         if exp is not None and exp != slot:
             self.log(Detail(f"  卡 {self._name(st.card)}：轴里写的是卡位 {slot + 1}，记账算的是右数第 {exp + 1} 张；照轴里写的拖"))
         if img is None:
