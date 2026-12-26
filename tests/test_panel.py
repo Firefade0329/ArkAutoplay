@@ -679,6 +679,19 @@ class NextRound(unittest.TestCase):
         self.assertNotIn("要把这次的日志发回来", self.log())
         self.assertIsNotNone(self.p.grant)
 
+    def test_default_key_fallback_is_not_restart_permission(self):
+        from arkautoplay import cli, gamesettings as G
+        g = G._blank("cn", "测试")                 # 区服存在，没读到按键设置，三键用默认
+        for partial in (False, True):
+            if partial:
+                g["source"]["pauseBattle"] = "游戏"
+                g["keys_from_game"] = True
+            self.info = {}
+            cli._apply_game_keys(self.p._settings(), g, lambda *_: None, self.info)
+            self.play()
+            self.assertIsNone(self.p.grant)
+            self.assertIn("没读到", self.p.v_auto.get())
+
     def test_keys_must_be_the_ones_the_player_confirmed(self):
         self.info = {}                                        # 没读到游戏设置、用的默认键：这一局照打，不自动接下一局
         self.play()

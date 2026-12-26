@@ -1216,7 +1216,9 @@ class Panel:
     @staticmethod
     def _keys_of(ex):
         g = (getattr(ex, "info", None) or {}).get("game_settings")
-        return {"server": g.get("server"), "keys": g.get("keys")} if g else None
+        if not g or any((g.get("source") or {}).get(f) == "默认" for _, f in gamesettings.USED):
+            return None                                       # 没读到也有一份填好默认值的设置，不能据此自动重开
+        return {"server": g.get("server"), "keys": g.get("keys")}
 
     def _launch(self, mode, s, ax, path, keys=None):
         """开始跑（人点的和自动接上的都走这里）。成了给空串，没成给原因。keys：自动接上时游戏键位要和人确认那时候一样。"""
