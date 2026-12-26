@@ -531,11 +531,13 @@ class CostClock:
         """
         self._t = None                                       # even at MAX the first look back must not include menu time
         quick = gone_s < QUICKEST_RESTART_S
+        if seen.px is None and not seen.full:
+            return True if quick else None                   # covered: no evidence of a new battle, even after half a second
         if seen.px == 0 and not quick and back_s >= EMPTY_BAR_S:
             return False                                     # callers need what is left of the opening
         repaid = self.negative and seen.negative is False
         if seen.px is None or (seen.negative and not self.negative) or self.full:
-            if seen.full and self.full:
+            if seen.full and (self.full or quick):
                 return True
             return None if back_s < 0.5 else quick and self.full
         bare = replace(seen, started=None)

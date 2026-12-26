@@ -272,7 +272,8 @@ class OrangeClock:
                 return ClockReading(None, ClockSource.IDLE, is_paused=state.is_paused, note="out_of_battle")
         if self.cost is not None and not self._was_in_battle:
             goes_on = self.cost.goes_on(seen, self._cost_gone_s, self._cost_back_s)
-            self._cost_back_s += dt_s
+            # A visible number alone does not show how long the bar has stood empty.
+            self._cost_back_s = self._cost_back_s + dt_s if seen.px is not None or seen.full else 0.0
             if goes_on is None:
                 return ClockReading(None, ClockSource.IDLE, is_paused=state.is_paused, note="dp_panel_returning")
             if goes_on:

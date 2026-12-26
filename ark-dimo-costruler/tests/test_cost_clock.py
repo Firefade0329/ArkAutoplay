@@ -573,6 +573,42 @@ class WholeClock(unittest.TestCase):
         self.assertEqual((self.clock.cost.frames_per_dp, got[-1].is_flaky), (120, False))
         self.assertLessEqual(abs(got[-1].total_frame - game.frame), 1)
 
+    def test_digits_can_come_back_before_the_bar_is_visible(self):
+        for gap in (1.5, 5.0):
+            self.setUp()
+            game = Game()
+            self.opening(game)
+            self.show(game.look, 3.3, tick=game.tick)
+            self.show(EMPTY_LOOK, gap, battle=False)
+            covered = CostLook(True, False, None, None, False, game.look().number)
+            self.show(covered, 0.6, paused=True)
+            back = self.show(game.look, 0.4, paused=True)
+            self.assertEqual(back[-1].total_frame, game.frame, gap)
+            self.assertNotEqual(back[-1].note, "joined_midway")
+            self.show(EMPTY_LOOK, 5, battle=False)
+            self.show(covered, 0.6)
+            new = self.show(Game().look, 1.5)
+            self.assertEqual(new[-1].total_frame, 0)
+            self.assertGreaterEqual(sum(r.total_frame == 0 for r in new) / 60, 1.25)
+
+    def test_covered_after_a_menu_does_not_count_as_standing_at_zero(self):
+        game = Game()
+        self.opening(game)
+        self.show(game.look, 4, tick=game.tick)
+        self.show(EMPTY_LOOK, 5, battle=False)
+        self.show(CostLook(True, number=game.look().number), 0.6, paused=True)
+        self.assertEqual(game.look().px, 0)
+        back = self.show(game.look, 0.4, tick=game.tick)
+        self.assertEqual(back[-1].total_frame, game.frame - 1)
+
+    def test_reaching_max_as_a_short_menu_closes(self):
+        game = Game()
+        self.opening(game)
+        self.show(game.look, 4, tick=game.tick)
+        self.show(EMPTY_LOOK, 1.5, battle=False)
+        full = self.show(CostLook(True, full=True), 0.6, paused=True)
+        self.assertEqual((full[-1].total_frame, full[-1].note), (120, "dp_full"))
+
     def test_time_in_a_menu_at_max_dp_is_not_playing_time(self):
         full = CostLook(True, True, None, None, False, (True,))
         for speed in (1, 2):
