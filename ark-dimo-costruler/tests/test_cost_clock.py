@@ -680,6 +680,29 @@ class WholeClock(unittest.TestCase):
         got = self.show(game.look, 1, tick=game.tick)
         self.assertEqual({(r.is_flaky, r.note) for r in got}, {(True, "joined_midway")})
 
+    def test_a_short_stall_at_zero_is_not_yet_a_confirmed_opening(self):
+        game = Game()
+        self.show(EMPTY_LOOK, 1.0, battle=False)
+        self.t += 0.8                                        # no pictures: not time seen at zero
+        waiting = self.show(game.look, 0.25)
+        self.assertEqual({r.note for r in waiting}, {"checking_opening"})
+        moving = self.show(game.look, 0.1, tick=game.tick)
+        self.assertEqual(moving[-1].note, "joined_midway")
+        fresh = self.opening(Game())
+        self.assertEqual((fresh[0].note, fresh[-1].note), ("checking_opening", ""))
+
+    def test_time_with_no_view_of_the_empty_bar_is_not_an_opening(self):
+        for covered in (True, False):
+            self.setUp()
+            game = Game()
+            self.show(game.look, 0.1)
+            if covered:
+                self.show(CostLook(True), 0.6)
+            else:
+                self.t += 0.6
+            back = self.show(game.look, 0.2, tick=game.tick)
+            self.assertEqual(back[-1].note, "joined_midway", covered)
+
     def test_joining_on_an_empty_bar_is_no_opening(self):
         for paused in (False, True):
             self.setUp()

@@ -644,7 +644,9 @@ class Executor:
                     if seen is None or moved and (r.paused is True or not 0 < moved <= (r.t - seen.t) * 30 * self.s.max_clock_speed + 2):
                         since = r.t
                     seen = r
-                if not (r.source == "fake" or self.s.again or r.t - since >= (LOCK_STILL_S if r.paused is True else LOCK_RUN_S)):
+                # 空费用条是否真是开局要看 0.5 秒，比运行中锁定时钟久。不能抢在 joined_midway 之前开打。
+                if r.note == "checking_opening" or not (
+                        r.source == "fake" or self.s.again or r.t - since >= (LOCK_STILL_S if r.paused is True else LOCK_RUN_S)):
                     time.sleep(0.01)
                     continue
                 if r.note == "joined_midway":                 # 费用条一秒一格、每格一样：读数总在头 30 帧，看着像刚开局

@@ -173,7 +173,7 @@ class CostClock:
         self.negative = False
         self.from_start = False
         self.joined: bool | None = None                      # True: not seen from its beginning (None: cannot say yet)
-        self._stood = 0.0                                    # how long it has stood at frame 0
+        self._stood: float | None = None                     # time since the first picture at frame 0
         self._number: tuple[bool, ...] = ()
         self._due = self._most = 0.0                         # frames since the last one counted: by real time, at most
         self._rate = 0.0                                     # frames a second at the last look
@@ -368,12 +368,16 @@ class CostClock:
     def watch_opening(self, dt: float, running: bool | None) -> None:
         """Was the empty bar the count started from the beginning of the battle? There it stands for more than a second
         (without a pause button); in the middle of a battle it is just the first frame or two of a DP."""
-        if self.joined is None and self.frame is not None:
-            if self.frame == 0 and running is not False:
-                self._stood += dt
-            else:
-                self.joined = self._stood < OPENING_STAND_S
-                self.exact = self.exact and not self.joined
+        if self.joined is not None or self.frame is None:
+            return
+        if self.frame != 0 or running is False:
+            self.joined, self.exact = True, False
+        elif self.covered:
+            self._stood = None
+        else:
+            self._stood = 0.0 if self._stood is None or dt >= OPENING_STAND_S else self._stood + dt
+            if self._stood >= OPENING_STAND_S:
+                self.joined = False
 
     def _count(self, seen: CostLook, negative: bool, most: int):
         """The frame count that puts the bar where the picture has it: (frames, progress, laps), or None."""

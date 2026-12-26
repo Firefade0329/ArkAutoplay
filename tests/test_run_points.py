@@ -98,6 +98,24 @@ class RunPoints(unittest.TestCase):
         self.assertEqual((rep["end"], rep["groups"]), ("missed", []), rep["result"])
         self.assertIn("半路接上", rep["result"])
 
+    def test_wait_for_an_empty_cost_bar_to_be_identified_before_locking(self):
+        # 启动时正好在一费开头，画面卡住约 0.25 秒，比运行中锁定读数的 0.1 秒长。
+        latest = self.game.latest
+        start = self.game.t0 + 1.3
+
+        def read():
+            r = latest()
+            if r.frame is None:
+                return r
+            joined = r.t >= start
+            return replace(r, paused=False if not joined else r.paused, source="cost_bar", flaky=joined,
+                           note="joined_midway" if joined else "checking_opening")
+
+        self.game.latest = read
+        rep = self.play(count=1)
+        self.assertEqual((rep["end"], rep["groups"]), ("missed", []), rep["result"])
+        self.assertEqual(len(self.game.hist), 1)
+
     def test_frames_taken_from_real_time_are_said_once(self):
         latest = self.game.latest
 

@@ -293,7 +293,8 @@ class OrangeClock:
             in_battle=True,
             is_flaky=not cost.exact,
             costbar_px=seen.px,
-            note="joined_midway" if cost.joined else "dp_full" if cost.full else "" if cost.exact
+            note="checking_opening" if cost.joined is None else "joined_midway" if cost.joined
+            else "dp_full" if cost.full else "" if cost.exact
             else "estimated_since_dp_full" if cost.was_full else "estimated_boost" if cost.blurred else "estimated",
         )
 
