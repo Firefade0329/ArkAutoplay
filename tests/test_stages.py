@@ -84,6 +84,22 @@ class StageData(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "没有关卡"):
             stages.resolve("./" + stages.DIMO)
 
+    def test_counting_rows_from_top_uses_the_final_map_height(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        from arkautoplay import cli
+        text = "格子写法: 从上数\n卡栏: 桃金娘\n90 拿取 B4\n120 部署 桃金娘 B4 右\n130 暂停\n"
+        with tempfile.TemporaryDirectory() as d:
+            src, dest = Path(d) / "in.txt", Path(d) / "out.txt"
+            src.write_text(text, encoding="utf-8")
+            with redirect_stdout(StringIO()):
+                cli.main(["convert", str(src), "--level", "1-7", "-o", str(dest)])
+            for ax in (AX.load(dest), self.load(text + "关卡: 1-7\n"), self.load("关卡: 1-7\n" + text)):
+                self.assertEqual(ax.level_id, "level_main_01-07")
+                self.assertEqual([s.row for s in ax.steps], [5, 5, None])   # 全图 7 行，B 从上数第 2 行
+            self.assertEqual(self.load(text.replace("从上数", "默认") + "关卡: 1-7\n").steps[1].row, 1)
+
 
 class CostBarOnly(unittest.TestCase):
     """真的费用尺时钟，画面是画出来的：上方一盏和印章条一样高的橙色灯（LS-4 录像里就有），右下角费用条每秒走满一次。"""

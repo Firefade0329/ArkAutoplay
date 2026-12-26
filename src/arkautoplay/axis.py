@@ -137,6 +137,15 @@ class Axis:
     kind: str = ""                                 # 引擎 JSON：plan（计划表）/ trace（执行报告）
     diagnostics: list = field(default_factory=list)  # 读引擎 JSON 时给人看的说明（没转进轴的操作等）
 
+    def set_level(self, level_id):
+        """关卡写在步骤后面、或 convert --level 换了关卡：按新图高度换算已经从上数过的行。"""
+        if self.steps and "从上数" in self.grid:
+            delta = _stage_height(level_id) - _stage_height(self.level_id)
+            for step in self.steps:
+                if step.row is not None:
+                    step.row += delta
+        self.level_id = level_id
+
     def groups(self):
         """同一帧的步骤合成一组（一次暂停里按文件顺序做完）。"""
         out = []
@@ -296,7 +305,7 @@ def _header(line, ax, names):
     if key == "关卡":
         from arkautoplay import stages
         try:
-            ax.level_id = stages.resolve(val)
+            ax.set_level(stages.resolve(val))
         except ValueError as e:
             raise AxisError(str(e)) from None
     elif key == "卡栏":

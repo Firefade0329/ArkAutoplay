@@ -285,7 +285,7 @@ def cmd_convert(a):
     names = Names.default()
     ax = AX.load(a.src, names)
     if a.level:
-        ax.level_id = load_stage(a.level).level_id
+        ax.set_level(load_stage(a.level).level_id)
     if getattr(a, "support", None):
         ax.support = names.resolve(a.support)
     dropped = {}                                               # 游戏不让选朝向的卡：丢掉写了的朝向
