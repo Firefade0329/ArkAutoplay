@@ -101,7 +101,7 @@ def _put(img, x, y, col):
 
 def dot(img, x, y, col, r=1):
     xi, yi = int(round(x)), int(round(y))
-    img[max(0, yi - r):yi + r + 1, max(0, xi - r):xi + r + 1] = col
+    img[max(0, yi - r):max(0, yi + r + 1), max(0, xi - r):max(0, xi + r + 1)] = col     # 画面外的点不画（负的终点会从另一头切）
 
 
 def line(img, a, b, col, width=1):

@@ -171,5 +171,17 @@ class CostBarOnly(unittest.TestCase):
         self.assertTrue(self.read(ck, range(40, 60))[-1][1].startswith("orange"))
 
 
+class Overlay(unittest.TestCase):
+    def test_tiles_outside_the_picture_do_not_paint_it_over(self):
+        """1-7 最下面一行伸到画面外：以前画面外的点从另一头切，下半截涂成一片紫（2026-12-26）。"""
+        from arkautoplay import draw
+        from arkautoplay.cli import load_stage
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        draw.grid_overlay(img, load_stage("1-7"), labels=False)
+        lit = (img.max(axis=2) > 0).mean()
+        self.assertGreater(lit, 0.005)
+        self.assertLess(lit, 0.03)
+
+
 if __name__ == "__main__":
     unittest.main()
