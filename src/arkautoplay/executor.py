@@ -1896,6 +1896,8 @@ class Executor:
     # —— 单步 ——
     def _deploy(self, st, rec):
         img = self._shot()
+        if img is None and self.grab is not None:
+            raise StepError("部署前没截到卡栏，无法核对卡宽，没按卡")
         w, h = self._wh()
         hud = self._hud(w, h)
         self.bar.at(self._cur)

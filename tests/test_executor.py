@@ -1427,6 +1427,21 @@ class Resort(unittest.TestCase):
         self.assertEqual(ex._find_card("丙", self.paint(back))[0], 8)
         self.assertEqual(ex.bar.visible, back)
 
+    def test_no_deployment_at_the_default_width_when_the_capture_fails(self):
+        from arkautoplay.executor import StepError
+        ex = self.ex
+        ex.grab = lambda: None
+        ex.clock = FakeClock(start_frame=60, paused=True)
+        ex.inp = NullInput(ex.clock)
+        ex._cur = 60
+        ex._sleep = lambda ms: None
+        ex._fast_ready = True
+        for slot in (None, 10):
+            self.ax.steps[0].slot = slot
+            with self.assertRaisesRegex(StepError, "没截到卡栏"):
+                ex._deploy(self.ax.steps[0], {})
+            self.assertEqual(ex.inp.records, [])
+
     def test_no_old_slot_when_two_cards_cannot_be_told_apart(self):
         from arkautoplay.executor import StepError
         self.ex._learn_cards()
