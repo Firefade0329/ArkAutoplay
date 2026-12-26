@@ -615,6 +615,20 @@ class WholeClock(unittest.TestCase):
         back = self.show(game.look, 0.4, tick=game.tick)
         self.assertEqual(back[-1].total_frame, game.frame - 1)
 
+    def test_the_old_paused_frame_is_not_republished_as_the_menu_fades(self):
+        # 1-7: the digits reappeared one picture before the bar, which had moved from 940 to 943.
+        game = Game()
+        self.opening(game)
+        self.show(game.look, 941 / 30, tick=game.tick)
+        self.assertEqual(self.clock.latest_frame, 940)
+        self.show(EMPTY_LOOK, 1.25, battle=False)
+        game.tick()
+        game.tick()
+        first = self.show(CostLook(True, number=game.look().number), 1 / 60, paused=True)[0]
+        self.assertEqual((first.total_frame, first.in_battle), (None, False))
+        back = self.show(game.look, 1 / 60, paused=True)[0]
+        self.assertEqual(back.total_frame, 943)
+
     def test_reaching_max_as_a_short_menu_closes(self):
         game = Game()
         self.opening(game)
