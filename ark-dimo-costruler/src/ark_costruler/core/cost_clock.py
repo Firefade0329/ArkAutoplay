@@ -533,18 +533,32 @@ class CostClock:
         quick = gone_s < QUICKEST_RESTART_S
         if seen.px == 0 and not quick and back_s >= EMPTY_BAR_S:
             return False                                     # callers need what is left of the opening
-        if seen.px is None or bool(seen.negative) != self.negative or self.full:
+        repaid = self.negative and seen.negative is False
+        if seen.px is None or (seen.negative and not self.negative) or self.full:
             if seen.full and self.full:
                 return True
             return None if back_s < 0.5 else quick and self.full
         bare = replace(seen, started=None)
         ahead = 10 + int(back_s * RUN_FPS * 1.25)
-        for n in range(ahead + 1):
-            p, laps = self._walk(n, 0, self.negative)
-            if abs(self._off(p, bare)) <= FIT_PX and (quick or (seen.px >= 4 if laps else self._same_number(seen))):
+        # A sign change from -1 to 0 is possible during the fade. The steps up to the wrap still count at
+        # half speed. Confirm the position on the far side before committing them, just as for an ordinary wrap.
+        debt, start = 0, self.p
+        if repaid:
+            step = STEP * self.base * self._pace_of(True)
+            debt = max(1, ceil((READY - self.p - SLACK_PX / (self.width + self.lead)) / step))
+            start = max(0.0, self.p + debt * step - 1.0)
+        p, wrapped = start, repaid
+        step = STEP * self.base * self._pace_of(self.negative and not repaid)
+        for n in range(ahead + 1 - debt):
+            if n:
+                p, lap = self._forward(p, step)
+                wrapped = wrapped or lap
+            if abs(self._off(p, bare)) <= FIT_PX and (quick or (seen.px >= 4 if wrapped else self._same_number(seen))):
+                if repaid:
+                    self._take(debt, start, 1, CostLook(True, px=0), False)
                 self._due = self._most = float(n)
                 return True
-        if seen.px == 0 and not quick and not any(self._walk(n, 0, self.negative)[1] for n in range(ahead + 1)):
+        if seen.px == 0 and not quick and not wrapped:
             return False
         return None if back_s < 0.5 else False
 

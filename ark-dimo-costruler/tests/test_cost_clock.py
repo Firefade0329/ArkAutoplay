@@ -588,6 +588,33 @@ class WholeClock(unittest.TestCase):
             self.assertAlmostEqual(after[-1].total_frame, before + 30 * speed, delta=1)
             self.assertTrue(after[-1].is_flaky)
 
+    def test_debt_repaid_while_the_menu_fades_in_is_the_same_battle(self):
+        for period in (1, 2, 3, 4):
+            for gap in (1.5, 5.0):
+                self.setUp()
+                game = Game(period_s=period)
+                self.opening(game)
+                self.show(game.look, period, tick=game.tick)
+                game.cost = -1
+                self.show(game.look, 2 * period - 2 / 30, tick=game.tick)
+                self.assertEqual(game.cost, -1)
+                self.show(EMPTY_LOOK, gap, battle=False)
+                for _ in range(4):                       # the last point came in during the fade
+                    game.tick()
+                self.assertEqual(game.cost, 0)
+                back = self.show(game.look, 1, tick=game.tick)
+                self.assertAlmostEqual(back[-1].total_frame, game.frame - 1, delta=1)
+                self.assertNotEqual(back[-1].note, "joined_midway")
+
+    def test_real_restart_from_debt_near_the_end_of_a_point(self):
+        game = Game()
+        self.opening(game)
+        self.show(game.look, 1, tick=game.tick)
+        game.cost = -1
+        self.show(game.look, 1.9, tick=game.tick)
+        fresh = self.opening(Game())
+        self.assertGreaterEqual(sum(r.total_frame == 0 for r in fresh) / 60, 1.25)
+
     def test_a_menu_keeps_the_count_and_a_new_battle_starts_over(self):
         for run in (100, 119, 120, 121, 135, 148, 500):      # wherever in the point the menu opens
             self.setUp()
