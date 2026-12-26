@@ -15,7 +15,7 @@ class WindowTargets(unittest.TestCase):
         from arkautoplay import clock, panel, winapi
         p = self.p = panel.Panel.__new__(panel.Panel)
         p.picked = p.hwnd = 22
-        p._picked_pid = 222
+        p._picked_pid = p._connected_pid = 222
         p.grant = p.worker = None
         p.starting, p._next_follow = False, 0
         p.log, p.v_window, p._changed_game = mock.Mock(), mock.Mock(), mock.Mock()
@@ -23,6 +23,8 @@ class WindowTargets(unittest.TestCase):
         self.old = p.clock = mock.Mock(error=None)
         self.old._thread.is_alive.return_value = True
         self.new = self.enterContext(mock.patch.object(clock, "SealClock"))
+        self.new.return_value.error = None
+        self.new.return_value._thread.is_alive.return_value = True
         self.ids = {}
         self.enterContext(mock.patch.object(winapi, "window_pid", self.ids.get))
         self.enterContext(mock.patch.object(winapi, "client_rect", return_value=(0, 0, 1920, 1080)))
@@ -40,6 +42,19 @@ class WindowTargets(unittest.TestCase):
         self.ids[33] = 333
         self.p.connect()
         self.assertEqual((self.p.hwnd, cli._find_window()), (33, 33))
+
+    def test_reused_handle_cannot_keep_the_previous_process_clock(self):
+        self.ids[22] = 222
+        self.p._follow_game()
+        self.new.assert_not_called()
+        self.p._next_follow = 0
+        self.ids[22] = 333
+        self.p._follow_game()
+        self.old.stop.assert_called_once()
+        self.p._changed_game.assert_called_once()
+        self.assertEqual((self.p.hwnd, self.p._connected_pid), (22, 333))
+        self.p.connect()
+        self.new.assert_called_once()
 
 
 class PanelDry(unittest.TestCase):

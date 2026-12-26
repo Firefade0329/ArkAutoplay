@@ -85,6 +85,7 @@ class Panel:
         self.stop_event = threading.Event()
         self.restart_event = threading.Event()                # 实战里按 Delete：停下、重开这一关（用户 2026-12-23；restart.key_restart）
         self.hwnd = None
+        self._connected_pid = None                            # 当前时钟连的是哪个进程，自动选窗也要记
         self.picked = None                                    # 开着几个游戏时人选的窗口；None 是自动
         self._picked_pid = None
         self._window_choices = {}
@@ -608,7 +609,8 @@ class Panel:
                 self.hwnd, self.clock = None, None
             return
         alive = self.clock is not None and self.clock.error is None and self.clock._thread is not None and self.clock._thread.is_alive()
-        if hwnd == self.hwnd and alive:
+        pid = winapi.window_pid(hwnd)
+        if hwnd == self.hwnd and pid == self._connected_pid and alive:
             return
         if self.worker is not None:
             self.log("正在跑，不重连时钟")
@@ -624,7 +626,7 @@ class Panel:
             self.log(f"连接失败：{e}")
             self.hwnd, self.clock = None, None
             return
-        self.hwnd = hwnd
+        self.hwnd, self._connected_pid = hwnd, pid
         self.log(f"找到游戏窗口：画面 {w}×{h}")
         seal_bar, ui = self._clock_stage()
         self.clock = SealClock(hwnd=hwnd, log=self.log, seal_bar=seal_bar, ui=ui)
@@ -632,6 +634,7 @@ class Panel:
 
     def _changed_game(self):
         """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
+        self._connected_pid = None
         self.track = FrameTrack(self.track.cycle)
         self._revoke("换了游戏窗口或者时钟重新连过")
         if self.watch is not None:
@@ -646,8 +649,9 @@ class Panel:
         self._next_follow = now + FOLLOW_S
         from arkautoplay import winapi
         game = self._find_game()
-        gone = self.hwnd is not None and winapi.window_pid(self.hwnd) is None
-        if game != self.hwnd and (game is not None or gone):
+        pid = winapi.window_pid(self.hwnd) if self.hwnd is not None else None
+        gone = self.hwnd is not None and (pid is None or self._connected_pid not in (None, pid))
+        if gone or (game is not None and game != self.hwnd):
             self.connect()
 
     def poll(self):
