@@ -1294,6 +1294,18 @@ class SideShift(unittest.TestCase):
 
 
 class Cards(unittest.TestCase):
+    def test_leftmost_card_is_visible_even_if_its_border_rounds_off_screen(self):
+        # 7-18，13 张卡量到 147.72 像素，最左边框算在 x=-0.36，头像其实整个在画面里。
+        hud, cw = Hud(1920, 1080, 90), 147.72
+        a = np.zeros((1080, 1920, 3), np.uint8)
+        a[988:1020, 56:78] = 210
+        cards = V.CardBar()
+        with mock.patch.object(V, "card_width", return_value=cw):
+            cards.learn(a, hud, ["障碍物"] + list(range(12)))
+            self.assertEqual(cards.locate(a, hud, "障碍物", n=13)[0], 12)
+            self.assertEqual(cards.best_at(a, hud, 12, cw)[0], "障碍物")
+            self.assertEqual(cards.best_at(a, hud, 13, cw), (None, -1.0))
+
     def test_learn_and_find_new_card(self):
         rng = np.random.default_rng(1)
         hud = Hud(1920, 1080, 90)

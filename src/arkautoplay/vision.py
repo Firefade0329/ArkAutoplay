@@ -228,7 +228,7 @@ class CardBar:
         cw = cw or self.width(img, hud, n)
         out = []
         for s in range(max_slots):
-            if hud.w - (s + 1) * cw < 0:
+            if hud.w - (s + 0.5) * cw < 0:                  # 边框可能差不到一像素；头像区是否完整由 card_patch 查
                 break
             p = card_patch(img, hud, s, cw)
             out.append(float(np.dot(t, p)) if p is not None else -1.0)
@@ -257,7 +257,7 @@ class CardBar:
 
     def best_at(self, img, hud, slot, cw, exclude=None):
         """右数第 slot 张最像哪张已知卡：(卡 id, 相似度)；没有模板或这一格出了画面给 (None, -1)。"""
-        p = card_patch(img, hud, slot, cw) if hud.w - (slot + 1) * cw >= 0 else None
+        p = card_patch(img, hud, slot, cw)
         if p is None:
             return None, -1.0
         best = (None, -1.0)
