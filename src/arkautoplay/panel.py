@@ -903,6 +903,16 @@ class Panel:
             return "游戏窗口变了"
         if winapi.foreground() != g.hwnd:
             return "开局的时候游戏不在前台"
+        if g.waiting_since is None:                          # 正在重开。等新局时由 _next_round 核对要跑的那份轴
+            import hashlib
+            try:
+                size = self.ex.info.get("window")
+                if size and winapi.client_rect(g.hwnd)[2:] != tuple(size):
+                    return "游戏画面大小变了"
+                if hashlib.sha256(Path(g.axis_path).read_bytes()).hexdigest() != g.sha:
+                    return "轴文件改过了"
+            except OSError:
+                return "无法核对游戏窗口或轴文件"
         return ""
 
     def _next_round(self, g):
@@ -1253,7 +1263,6 @@ class Panel:
                 raise SystemExit("游戏里的键位和确认的时候不一样了")
             if mode == "live" and s.checkpoints:
                 from arkautoplay import winapi
-                import hashlib
                 if self._keys_of(ex) is None or winapi.window_pid(self.hwnd) is None or not ax.sha256:
                     raise SystemExit("不能确认游戏窗口、键位或轴，无法开启掉耐久重开")
                 if ex.size not in ((1920, 1080), (2560, 1440)) or s.ui_percent not in (90, 100):
@@ -1261,12 +1270,8 @@ class Panel:
 
                 def allowed():
                     g = self.grant
-                    if self.ex is not ex or g is None or g.waiting_since is not None or self._not_same(g):
-                        return False
-                    try:
-                        return g.sha == ax.sha256 == hashlib.sha256(Path(path).read_bytes()).hexdigest()
-                    except OSError:
-                        return False
+                    return (self.ex is ex and g is not None and g.waiting_since is None
+                            and g.sha == ax.sha256 and not self._not_same(g))
 
                 if s.again:
                     self.grant.attempts += 1

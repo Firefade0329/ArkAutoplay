@@ -643,6 +643,28 @@ class NextRound(unittest.TestCase):
             self.assertEqual(len(self.started), 1, name)
             self.started.clear()
 
+    def test_restart_permission_is_checked_again_before_clicking_centre(self):
+        from arkautoplay import restart, winapi
+        from arkautoplay.inputs import Abort
+        self.info["window"] = [1920, 1080]
+        self.play()
+        self.p.grant.waiting_since = None
+        self.p.ex.log = lambda *_: None
+        size = [1920, 1080]
+        original = self.axis.read_text(encoding="utf-8")
+        with self.mock.patch.object(winapi, "client_rect", lambda h: (0, 0, *size)):
+            for end, change in (("key_restart", lambda: size.__setitem__(0, 1600)),
+                                ("life_restart", lambda: self.axis.write_text(original + "\n", encoding="utf-8"))):
+                size[0] = 1920
+                def click(ex, allowed, why):
+                    self.assertTrue(allowed())
+                    change()                                  # 齿轮点完，等菜单时改了窗口大小或轴
+                    if not allowed():
+                        raise Abort("许可失效", "step")
+                with self.subTest(end=end), self.mock.patch.object(restart, "key_restart", click):
+                    rep = self.p._key_restart({"end": end, "info": self.p.ex.info})
+                    self.assertEqual(rep["end"], "step")
+
     def test_edited_axis_needs_a_new_start(self):
         self.play()
         self.axis.write_text(self.axis.read_text(encoding="utf-8") + "\n", encoding="utf-8")
