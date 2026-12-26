@@ -126,6 +126,8 @@ class RunPoints(unittest.TestCase):
         rep = self.play(count=1)
         self.assertEqual(rep["result"], "完成")
         self.assertEqual(sum("按时间推的" in str(x) for x in self.logs), 1)
+        self.assertTrue(any("回费速度" in str(x) for x in self.logs))
+        self.assertFalse(any("整格费用（30 帧）" in str(x) for x in self.logs))
         self.assertEqual(rep["info"]["estimated_at"], 41)
 
     def test_an_operator_that_speeds_up_a_slow_contract_is_said_once(self):
