@@ -485,6 +485,17 @@ class SlowContracts(unittest.TestCase):
             self.assertEqual(clock.frames_per_dp, period * 30)
             self.assertAlmostEqual(got, game.frame - 2, delta=2)
 
+    def test_an_old_picture_seen_again_does_not_make_a_plain_stage_slow(self):
+        # 2x at 144 fps: a look just before the next render gets the old picture again; three looks later it has caught up.
+        for late in range(1, 9):
+            game, clock, went = Game(), CostClock(ROI.width, LEAD, frames_per_dp=None), []
+            for i in range(120):
+                went.append(clock.step(game.look(), i / 60, running=True, speed=2))
+                self.assertLessEqual(abs(went[-1] - game.frame), 1, (late, went))
+                for _ in range(0 if i == late else 2 if i == late + 3 else 1):
+                    game.tick()
+            self.assertEqual((went, clock.frames_per_dp), (sorted(went), 30), late)
+
     def test_two_frame_render_jitter_is_not_a_recovery_boost(self):
         game, clock = Game(period_s=4), CostClock(ROI.width, LEAD, frames_per_dp=120)
         for i in range(600):

@@ -332,7 +332,15 @@ class CostClock:
         # Below zero even a whole frame can be invisible (0.7 px at 120 frames per DP). Include the time
         # between jumps, allowing one render of uncertainty at the endpoints.
         frames = max(jumps[1], self._debt_time - (speed or 1))
-        base = min(BASES, key=lambda b: abs(log(distance / frames / (full * b))))
+
+        def nearest(n):
+            return min(BASES, key=lambda b: abs(log(distance / n / (full * b))))
+
+        base = nearest(frames)
+        # Between two renders a look can catch the old picture once more: at 2x that is a frame too many, and three jumps
+        # of plain recovery look slowed down. A stage that really is slow is still slow with that frame taken off.
+        if speed == 2 and not negative and self.base == 1.0 and base < 1.0 and nearest(frames - 1) == 1.0:
+            base = 1.0
         # Rounded endpoints can differ by one pixel. Below zero one step can also round away entirely.
         # Changing back and forth on that evidence would make the clock go backwards in a running battle.
         expected = full * self.base * max(jumps[1], self._debt_time)
