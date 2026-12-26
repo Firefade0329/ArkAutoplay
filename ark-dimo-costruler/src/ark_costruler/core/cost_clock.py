@@ -48,6 +48,7 @@ SLOW_FPS = 6.0              # and at 0.2x: a unit or card is picked up, which al
 SAME_NUMBER = 0.12          # share of the number's scanline that may differ when a menu closes again
 OPENING_STAND_S = 0.5       # a battle stands at frame 0 for longer than this while it opens (recorded: 1.55 s)
 QUICKEST_RESTART_S = 3.0    # leaving a battle and starting the next one takes at least 4.5 s off the battle screen
+EMPTY_BAR_S = 0.2           # an empty bar standing still this long is no battle that runs on (at most four frames look empty)
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +407,8 @@ class CostClock:
         the last one was on screen.
         """
         quick = gone_s < QUICKEST_RESTART_S
+        if seen.px == 0 and not quick and back_s >= EMPTY_BAR_S:
+            return False                                     # callers need what is left of the opening
         if seen.px is None or bool(seen.negative) != self.negative or self.full:
             if seen.full and self.full:
                 return True

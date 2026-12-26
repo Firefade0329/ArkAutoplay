@@ -412,7 +412,8 @@ class WholeClock(unittest.TestCase):
             fresh = Game()
             got = self.opening(fresh)
             self.assertEqual(got[-1].total_frame, 0, run)
-            self.assertGreaterEqual(sum(r.total_frame == 0 for r in got) / 60, 0.95, run)   # callers wait for a steady frame 0
+            # callers wait for 0.8 s of frame 0 and then have to be ready before the first frame (0.1 s to spare on 2026-12-26)
+            self.assertGreaterEqual(sum(r.total_frame == 0 for r in got) / 60, 1.25, run)
             got = self.show(fresh.look, 3, tick=fresh.tick)
             self.assertEqual((got[-1].total_frame, got[-1].is_flaky), (89, False), run)
 
