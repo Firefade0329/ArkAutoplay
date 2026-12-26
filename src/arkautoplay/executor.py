@@ -312,7 +312,7 @@ class Executor:
         self.report_path = report_path
         self.info = dict(info or {})
         self.bar = BarTracker(axis.bar, axis.tokens, axis.steps, support=getattr(axis, "support", None))
-        self.cards = V.CardBar()
+        self.cards = V.CardBar(fixed_portrait=not has_seal_bar(axis.level_id))
         self.learned = False
         self.occupied = set()
         self.gap = max(self.s.step_gap_ms, self.s.min_gap_ms)

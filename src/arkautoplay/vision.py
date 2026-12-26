@@ -191,11 +191,29 @@ def card_patch(img, hud, slot, cw):
 class CardBar:
     """卡栏识别：开局（暂停时）按“卡栏:”那一行的顺序给每个卡位截一个模板；之后按模板找卡在第几位。"""
 
-    def __init__(self):
+    def __init__(self, *, fixed_portrait=False):
+        self.fixed_portrait = fixed_portrait
         self.templates = {}
         self.cw = None                # 开局学模板时量的卡宽
         self.cw_full = False          # 开局卡宽是不是上限（卡没被压窄）
         self.n_learned = 0
+
+    def _patch(self, img, hud, slot, cw):
+        if not self.fixed_portrait:                          # 涤墨沿用原来的取样方式，兼容分段存档的模板
+            return card_patch(img, hud, slot, cw)
+        # 7-18 录像：卡栏从 13 张减到 12 张，边框变宽，头像只移动不拉伸。
+        # 取卡心固定大小的区域，每个小块求平均，减小框线取整一两个像素的影响。
+        x, y = hud.card_center(slot, cw)
+        dx = int(hud.card_width_bounds_px()[0] / 16)
+        dy = int((hud.h - y) / 16)
+        x, y = round(x), round(y + 9 * hud.k)               # 往下避开头像上部的红色标志（7-18、1-7）
+        if min(dx, dy) < 1 or x < 8 * dx or x + 8 * dx > hud.w:
+            return None
+        sub = img[y - 8 * dy:y + 8 * dy, x - 8 * dx:x + 8 * dx, :3]
+        v = sub.reshape(16, dy, 16, dx, 3).mean(axis=(1, 3, 4)).ravel()
+        v -= v.mean()
+        n = np.linalg.norm(v)
+        return v / n if n > 1e-6 else None
 
     def width(self, img, hud, n=None):
         """这次用的卡宽。n = 现在卡栏上有几张卡（不知道给 None）。开局量出的是上限宽（卡没被压窄）、现在的卡按上限宽
@@ -216,7 +234,7 @@ class CardBar:
         hi = hud.card_width_bounds_px()[1]
         self.cw, self.n_learned, self.cw_full = cw, n, abs(cw - hi) <= 0.03 * hi
         for i, cid in enumerate(cards_left_to_right):
-            p = card_patch(img, hud, n - 1 - i, cw)
+            p = self._patch(img, hud, n - 1 - i, cw)
             if p is not None:
                 self.templates[cid] = p
         return cw
@@ -228,9 +246,9 @@ class CardBar:
         cw = cw or self.width(img, hud, n)
         out = []
         for s in range(max_slots):
-            if hud.w - (s + 0.5) * cw < 0:                  # 边框可能差不到一像素；头像区是否完整由 card_patch 查
+            if hud.w - (s + 0.5) * cw < 0:                  # 边框可能差不到一像素；头像区是否完整由 _patch 查
                 break
-            p = card_patch(img, hud, s, cw)
+            p = self._patch(img, hud, s, cw)
             out.append(float(np.dot(t, p)) if p is not None else -1.0)
         return cw, out
 
@@ -240,7 +258,7 @@ class CardBar:
         cw = self.width(img, hud, n_visible)
         unknown = []
         for s in range(n_visible):
-            p = card_patch(img, hud, s, cw)
+            p = self._patch(img, hud, s, cw)
             if p is None:
                 continue
             best = max((float(np.dot(t, p)) for t in self.templates.values()), default=-1.0)
@@ -257,7 +275,7 @@ class CardBar:
 
     def best_at(self, img, hud, slot, cw, exclude=None):
         """右数第 slot 张最像哪张已知卡：(卡 id, 相似度)；没有模板或这一格出了画面给 (None, -1)。"""
-        p = card_patch(img, hud, slot, cw)
+        p = self._patch(img, hud, slot, cw)
         if p is None:
             return None, -1.0
         best = (None, -1.0)

@@ -1294,6 +1294,28 @@ class SideShift(unittest.TestCase):
 
 
 class Cards(unittest.TestCase):
+    def test_compressed_bar_widens_but_portraits_do_not_stretch(self):
+        ax = make_axis("关卡: 7-18\n卡栏: 甲 乙 丙 丁 戊 己 庚 辛 壬 癸 子 丑 障碍物\n60 部署 甲 B3 右\n")
+        ck, hud = FakeClock(), Hud(1920, 1080, 90)
+        ex = Executor(ax, load_stage(ax.level_id), ck, NullInput(ck), None, Settings(), Names.default(), lambda *_: None)
+        rng = np.random.default_rng(18)
+        faces = {c: rng.integers(0, 255, (132, 110, 3), dtype=np.uint8) for c in ax.bar}
+
+        def paint(cards, width):
+            img = np.zeros((1080, 1920, 3), np.uint8)
+            for slot, c in enumerate(reversed(cards)):
+                x = round(hud.card_center(slot, width)[0])
+                img[934:1066, x-55:x+55] = faces[c]
+            return img
+
+        after = ["障碍物"] + ax.bar[1:-1]
+        with mock.patch.object(V, "card_width", return_value=1920/13):
+            ex.cards.learn(paint(ax.bar, 1920/13), hud, ax.bar)
+        with mock.patch.object(V, "card_width", return_value=160.0):
+            image = paint(after, 160.0)
+            for i, card in enumerate(reversed(after)):
+                self.assertEqual(ex.cards.locate(image, hud, card, n=12)[0], i, card)
+
     def test_leftmost_card_is_visible_even_if_its_border_rounds_off_screen(self):
         # 7-18，13 张卡量到 147.72 像素，最左边框算在 x=-0.36，头像其实整个在画面里。
         hud, cw = Hud(1920, 1080, 90), 147.72
