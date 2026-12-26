@@ -85,8 +85,10 @@ def probe(img, hud):
     px, py = hud.pause_button
     IO.circle(out, px, py, 26 * hud.k, YELLOW, 2)
     n = 0
-    while hud.w - (n + 1) * cw >= 0 and n < 14:
+    while n < 14:
         b = hud.card_box(n, cw)
+        if b[0] < 0:                                    # 按实际画框的整数像素判断，左边框 −0.36 仍画在 0
+            break
         IO.rect(out, b[0], b[1], b[2], b[3], GRAY, 1)
         IO.text(out, b[0] + 4, b[1] + 4, f"#{n + 1}", WHITE, 1)
         n += 1

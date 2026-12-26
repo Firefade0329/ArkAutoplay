@@ -1306,6 +1306,14 @@ class SideShift(unittest.TestCase):
 
 
 class Cards(unittest.TestCase):
+    def test_probe_labels_the_leftmost_card_on_a_full_bar(self):
+        from arkautoplay import draw
+        img = np.zeros((1080, 1920, 3), np.uint8)
+        with mock.patch.object(V, "card_width", return_value=147.72), mock.patch.object(draw.IO, "text") as label:
+            draw.probe(img, Hud(1920, 1080, 90))
+        slots = [c.args[3] for c in label.call_args_list if c.args[3].startswith("#")]
+        self.assertEqual(slots, [f"#{i}" for i in range(1, 14)])
+
     def test_compressed_bar_widens_but_portraits_do_not_stretch(self):
         ax = make_axis("关卡: 7-18\n卡栏: 甲 乙 丙 丁 戊 己 庚 辛 壬 癸 子 丑 障碍物\n60 部署 甲 B3 右\n")
         ck, hud = FakeClock(), Hud(1920, 1080, 90)
