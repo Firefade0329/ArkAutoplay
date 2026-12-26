@@ -39,7 +39,7 @@ MINUS_RUN = 26.0            # the minus sign is 31 wide; no digit has a horizont
 LEAD_LEFT = 13              # pixels left of the ROI that are read as well (the faint first frame of a DP)
 
 FIT_PX = 1.9                # a frame count fits when the bar is this close to where it puts it; when two fit
-TIME_COST = 0.35            # (below zero a step is only 2.8 px), a frame off from real time costs this share of a step
+TIME_COST_PX = 2.0          # (below zero a step is only 2.8 px), a frame off from real time counts like this many pixels
 CLEAR_STEP_PX = 2.5         # a step this long is told by the bar alone; shorter ones (slow contracts) say nothing about speed
 SLACK_PX = 0.5              # differences up to this are pixel rounding
 BOOSTS = (1.0, 1.15, 1.13, 1.10)   # speeds seen in the client's data; tried when the one learned so far does not fit
@@ -163,6 +163,7 @@ class CostClock:
         self._stood = 0.0                                    # how long it has stood at frame 0
         self._number: tuple[bool, ...] = ()
         self._due = self._most = 0.0                         # frames since the last one counted: by real time, at most
+        self._rate = 0.0                                     # frames a second at the last look
         self._hidden = True                                  # the bar was empty in the last picture
         self._shown = True                                   # what the pause button showed last
         self._misfit = 0
@@ -221,10 +222,13 @@ class CostClock:
             return self._start(seen)
         if running is not None:
             self._shown = running
+        rate = 0.0
         if running or running is None and seen.hud:          # with the DP panel gone as well it is a menu: time stands still
             self._most += min(dt, 1.0) * (RUN_FPS if running else SLOW_FPS) * 1.25
             if self._shown:                                  # picked up during a pause: most likely still paused
-                self._due += min(dt, 1.0) * (self._fps if running else SLOW_FPS)
+                rate = self._fps if running else SLOW_FPS
+        self._due += min(dt, 1.0) * (self._rate + rate) / 2  # the speed changed somewhere between the two pictures
+        self._rate = rate
         if not seen.hud or (seen.px is None and not seen.full):
             self.covered = True
             return self.frame
@@ -290,7 +294,7 @@ class CostClock:
         """The frame count that puts the bar where the picture has it: (frames, progress, laps), or None."""
         best, fits = None, []
         step = self._step_px(negative)
-        cost = (TIME_COST if step >= CLEAR_STEP_PX else 0.05) * step
+        cost = TIME_COST_PX if step >= CLEAR_STEP_PX else 0.05 * step
         turn = 1.0 / (STEP * self.base * self._pace_of(negative))
         furthest = self._due + 0.75 * turn                   # nearly a whole turn is a step back
         fit = FIT_PX + (1.5 if self._hidden else 0.0)        # the first frames of a DP cannot be told apart
@@ -339,7 +343,8 @@ class CostClock:
         self.p, self.negative = p, negative
         self._hidden = seen.px == 0
         self.covered, self._misfit, self._most = False, 0, 0.0
-        self._due = max(-0.5, min(1.0, self._due - n))
+        # less than a frame is left over; compared with whole counts that is half a frame below to half a frame above
+        self._due = max(-0.5, min(0.5, self._due - n))
         if n and 4 <= (seen.px or 0) <= self.width - 4 and self._step_px(False) / self.boost >= CLEAR_STEP_PX:
             self._learn_boost(seen)
 

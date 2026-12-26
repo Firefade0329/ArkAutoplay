@@ -6,12 +6,16 @@
 the looks of consecutive pictures: [pictures, hud, full, px, started, negative, button, speed, number], ``strips`` the
 raw scanlines of single pictures. Independent of the bar, frames have to follow real time while the speed button and
 the pause button say the game runs: 30 a second at 1x, 60 at 2x.
+
+``data/cost_clock_live_battle_1080p.json.gz`` is stage 1-7 again (2026-12-26, same PC), recorded while the clock ran next
+to the game, all of it at 1x: the clock on the live picture ended two frames ahead of the same clock on the recording.
 """
 
 from __future__ import annotations
 
 import gzip
 import json
+import random
 import unittest
 from pathlib import Path
 from statistics import median
@@ -23,28 +27,46 @@ from ark_costruler.core.cost_clock import EMPTY_LOOK, STEP, CostClock, CostLook,
 from ark_costruler.types import ClockSource, Frame
 
 DATA = Path(__file__).parent / "data" / "cost_clock_two_battles_1080p.json.gz"
+LIVE = Path(__file__).parent / "data" / "cost_clock_live_battle_1080p.json.gz"
 PROFILE = resolve_profile("pc_1080p", None)
 ROI, LEAD = PROFILE.cost_bar_roi, PROFILE.cost_bar_lead_px
 
 
-def load():
-    return json.loads(gzip.decompress(DATA.read_bytes()))
+def load(path=DATA):
+    return json.loads(gzip.decompress(path.read_bytes()))
 
 
-def replay(name, *, tell_speed=True):
-    """Feed one battle; return (clock, [(t, frame, button, speed, exact, look)])."""
-    battle = load()["battles"][name]
-    clock, t, out = CostClock(ROI.width, LEAD), battle["t0"], []
+def pictures(name):
+    """[(t, look, button, speed)] of one recorded battle, 60 pictures a second."""
+    battle = {**load()["battles"], **load(LIVE)["battles"]}[name]
+    t, out = battle["t0"], []
     for count, hud, full, px, started, negative, button, speed, number in battle["runs"]:
         seen = CostLook(bool(hud), bool(full), px, None if started is None else bool(started),
                         None if negative is None else bool(negative), tuple(c == "1" for c in bin(int(number, 16))[3:]) if number else ())
         for _ in range(count):
-            running = None if button is None else bool(button)
-            frame = clock.step(seen, t, running=running, speed=speed or None if tell_speed else None)
-            clock.watch_opening(1 / 60, running)
-            out.append((t, frame, button, speed, clock.exact, seen))
+            out.append((t, seen, button, speed))
             t += 1 / 60
+    return out
+
+
+def replay(name, *, tell_speed=True):
+    """Feed one battle; return (clock, [(t, frame, button, speed, exact, look)])."""
+    clock, out = CostClock(ROI.width, LEAD), []
+    for t, seen, button, speed in pictures(name):
+        running = None if button is None else bool(button)
+        frame = clock.step(seen, t, running=running, speed=speed or None if tell_speed else None)
+        clock.watch_opening(1 / 60, running)
+        out.append((t, frame, button, speed, clock.exact, seen))
     return clock, out
+
+
+def look_times(seed, t0, t1):
+    """When the clock thread looks at the screen: about 60 times a second, a little late every time, now and then a lot."""
+    rnd = random.Random(seed)
+    t = t0 + rnd.random() / 60
+    while t < t1:
+        yield t
+        t += 1 / 60 + abs(rnd.gauss(0, 0.0008)) + (rnd.uniform(0.01, 0.04) if rnd.random() < 0.004 else 0.0)
 
 
 def stretches(out):
@@ -64,7 +86,7 @@ def stretches(out):
 
 class RecordedBattles(unittest.TestCase):
     def test_frames_follow_real_time_wherever_the_buttons_show_it(self):
-        for name, least in (("1-7", 40), ("7-18", 50)):
+        for name, least in (("1-7", 40), ("7-18", 50), ("1-7 again", 40)):
             _clock, out = replay(name)
             found = stretches(out)
             self.assertGreaterEqual(len(found), least, name)
@@ -74,7 +96,7 @@ class RecordedBattles(unittest.TestCase):
     def test_no_frame_is_slipped_at_1x(self):
         """Against real time the count may not shift by a frame anywhere inside a stretch at 1x (two pictures a frame).
         At 2x a recording at 60 fps cannot show this: pictures repeat and skip by themselves."""
-        for name, least in (("1-7", 1200), ("7-18", 2000)):
+        for name, least in (("1-7", 1200), ("7-18", 2000), ("1-7 again", 3400)):
             out, i, seen, bad = replay(name)[1], 0, 0, []
             while i < len(out):
                 j = i
@@ -90,6 +112,21 @@ class RecordedBattles(unittest.TestCase):
                 i = max(j, i + 1)
             self.assertEqual(bad, [], name)
             self.assertGreater(seen, least, name)
+
+    def test_looking_off_the_beat_of_the_pictures_counts_the_same(self):
+        """The recording has two pictures a frame, evenly; live the clock looks a little earlier or later each time. DP coming
+        back from below zero just as a point fills shows nothing of the step: the live clock counted 2 frames for 1 there."""
+        for name, last in (("1-7 again", 3682), ("1-7", 3227), ("7-18", 4340)):
+            shown = pictures(name)
+            stop = next((i for i, x in enumerate(shown) if x[1].full), len(shown))
+            for seed in range(1, 6):
+                clock, i = CostClock(ROI.width, LEAD), 0
+                for t in look_times(seed, shown[0][0], shown[stop - 1][0] + 1 / 60):
+                    while i + 1 < stop and shown[i + 1][0] + 0.003 <= t:
+                        i += 1
+                    clock.step(shown[i][1], t, running=None if shown[i][2] is None else bool(shown[i][2]), speed=shown[i][3] or None)
+                self.assertLessEqual(last - 1, clock.frame, (name, seed))
+                self.assertLessEqual(clock.frame, last, (name, seed))
 
     def test_every_frame_is_exact_until_dp_is_full(self):
         for name, at_full in (("1-7", 3227), ("7-18", 4340)):
@@ -228,6 +265,33 @@ class ClientRules(unittest.TestCase):
                     t += 1 / 60
                     clock.step(game.look(), t, running=False)
                 self.assertLessEqual(abs(clock.frame - game.frame), 0 if game.look().px or game.look().started is not None else 1, (cost, boost, game.frame))
+
+    def test_units_deployed_in_a_pause_add_no_frames(self):
+        """The way the axis runner plays: pause, pick up a card (bar covered), DP goes below zero, go on; looked at off the beat."""
+        for boost in (1.0, 1.15):
+            wrong = []
+            for seed in range(8):
+                rnd = random.Random(seed)
+                game, clock = Game(), CostClock(ROI.width, LEAD)
+                due, pause, phase, last = 100, 0.0, 0.0, 0.0
+                for t in look_times(seed, 0.0, 45.0):
+                    if t > 1.6 and pause <= 0:
+                        phase += (t - last) * 30
+                    pause -= t - last
+                    last = t
+                    while phase >= 1 and pause <= 0:
+                        phase -= 1
+                        game.tick()
+                        if game.frame == due:
+                            due, pause = due + rnd.randint(60, 160), 1.0
+                    if 0.2 < pause < 0.5:                    # the card is over the bar
+                        clock.step(CostLook(True, False, None, None, game.cost < 0, ()), t, running=None)
+                        continue
+                    if 0 < pause <= 0.2 and game.cost >= 0:
+                        game.cost, game.boost = game.cost - 20, boost
+                    clock.step(game.look(), t, running=pause <= 0 if t > 1.6 else None)
+                wrong.append(clock.frame - game.frame)
+            self.assertEqual(wrong, [0] * 8, boost)
 
     def test_a_covered_bar_is_counted_over(self):
         """Covered for more than a turn, only real time says how many turns it were: right, but no longer sure."""
