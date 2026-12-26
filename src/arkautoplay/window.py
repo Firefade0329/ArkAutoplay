@@ -32,7 +32,8 @@ ALPHA = 0.85
 UP_TIME = "#ffd166"                                         # 接下来那一组的剩余时间（用户 2026-12-22 要醒目）
 ACT_COLORS = {"deploy": CYAN, "skill": AMBER, "retreat": RED_TEXT, "pause": PAUSE_ACT, "take": DIM, "": WHITE}
 # 圆点：读数来源 → 颜色（费用尺悬浮窗徽章框的颜色；不稳 flaky 优先标红）
-DOT_COLORS = {"orange_seal": CYAN, "orange_frozen": AMBER, "costbar_fallback": AMBER, "fake": CYAN}
+DOT_COLORS = {"orange_seal": CYAN, "cost_bar": CYAN, "orange_frozen": AMBER, "cost_covered": AMBER,
+              "costbar_fallback": AMBER, "fake": CYAN}
 # Auto 按钮：状态 → (字, 字色, 底色, 框色)。字固定写 Auto，只换颜色（用户 2026-12-22）；红底的两种靠状态行分：
 # red 会等下一局，error 不打了
 AUTO_LOOK = {"off": ("Auto", GREY, BG, "#4a5563"), "on": ("Auto", BG, CYAN, CYAN), "warn": ("Auto", BG, AMBER, AMBER),

@@ -965,6 +965,13 @@ class NextRound(unittest.TestCase):
         self.p._poll()
         self.assertIn("这一关没有印章条", self.log())
 
+    def test_cost_clock_dot_distinguishes_read_covered_and_estimated(self):
+        from arkautoplay import window as W
+        for source, flaky, color in (("cost_bar", False, W.CYAN), ("cost_covered", False, W.AMBER),
+                                     ("cost_bar", True, W.RED), ("cost_covered", True, W.RED)):
+            r = self.Reading(200, True, True, source, time.perf_counter(), flaky=flaky)
+            self.assertEqual(self.p._view(r)["dot"], color, source)
+
     def test_stale_clock_is_not_shown_as_reliable(self):
         """截图停更（游戏最小化了）时时钟还给旧帧：圆点灰，列表不写还有多久，不能标成可靠的青色。"""
         from arkautoplay import window as W
