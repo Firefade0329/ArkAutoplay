@@ -617,6 +617,18 @@ class NextRound(unittest.TestCase):
         self.assertIsNone(self.p.grant)
 
     # —— A03：换了窗口、时钟
+    def test_switching_game_while_the_confirmation_is_open_does_not_launch(self):
+        for attr in ("pid", "hwnd"):
+            self.p.hwnd, self.pid = 1, 500
+            target = self if attr == "pid" else self.p
+            with self.mock.patch.object(self.P.messagebox, "askyesno",
+                                        lambda *_: setattr(target, attr, 777) or True):
+                self.play()
+            self.assertEqual(self.started, [], attr)
+            self.assertIsNone(self.p.grant)
+            self.assertEqual(self.front, [])
+            self.assertIn("确认期间游戏窗口变了", self.log())
+
     def test_another_window_or_clock_needs_a_new_start(self):
         def swap_clock():
             from types import SimpleNamespace

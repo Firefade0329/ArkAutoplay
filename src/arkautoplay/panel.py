@@ -1194,12 +1194,20 @@ class Panel:
                 notice += f"· 时差调过 {self._shift():+d} 帧，照调过的时间打\n"
             self.menu.show(False)                             # 确认框只锁得住小窗，锁不住选单：开着的话框还没关就能点离线演练、改设置
             key = self.stop_key.upper()
+            from arkautoplay import winapi
+            target = self.hwnd, winapi.window_pid(self.hwnd)
             # 用户 2026-12-22 定的精简版；“可以在编队界面点开始”写在使用手册里
             if not messagebox.askyesno("ArkAutoplay 实战", "开始对游戏发键鼠。\n\n"
                                        "· 先把小窗放到不挡画面的地方，开始后就不能移动、调整\n"
                                        f"· 停止：按 {key}，或把鼠标甩到左上角\n"
                                        "· 别点别的窗口，游戏不在前台会自动停\n"
                                        "· 打完会自动接下一局，换关前先停\n" + notice + "\n继续？"):
+                return
+            # 确认框打开时 Tk 仍可能轮询并跟到另一个游戏，窗口也可能被关掉后重用。
+            if self.hwnd is None or (self.hwnd, winapi.window_pid(self.hwnd)) != target:
+                why = "确认期间游戏窗口变了，请核对后再点 Auto"
+                self.log(why)
+                self._set_auto("error", why)
                 return
         self.stop_event.clear()                               # 急停信号只在这里清：人刚刚点了“开始”
         self.starting = mode == "live"
