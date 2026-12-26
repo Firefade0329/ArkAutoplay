@@ -254,7 +254,9 @@ class SealClock:
             from ark_costruler.core.costbar import CostBarFallback
             # 左端那段淡色渐变（cost_bar_lead_px）由费用尺的时钟设到 costbar 上（费用尺 42d8c74），这里不另外校准
             costbar = CostBarFallback(profile.cost_bar_roi, frames_per_dp=int(self.frames_per_dp or 30))
-            engine = RulerEngine(profile=profile, backend=backend, clock=OrangeClock(profile, lut=lut, alt_lut=alt, costbar=costbar))
+            clock = OrangeClock(profile, lut=lut, alt_lut=alt, costbar=costbar)
+            clock.cost_frames_per_dp = int(self.frames_per_dp) if self.frames_per_dp else None   # 没写明：每局开头自己认
+            engine = RulerEngine(profile=profile, backend=backend, clock=clock)
         except Exception:
             try:
                 backend.stop()                                # 已经开了的截图后端要关掉（审计 F18）
@@ -294,6 +296,7 @@ class SealClock:
             else:
                 look = None
         idle_since = None                                     # 从什么时候起不在战斗：在菜单里慢点看，省占用
+        said = 30                                             # 说过的每费帧数
         stage = (True, None)                                  # 费用尺现在照哪种关卡读
         try:
             while not self._stop.is_set():
@@ -332,6 +335,10 @@ class SealClock:
                     time.sleep(0.2)
                     continue
                 if snap is not None:
+                    cost = getattr(self.engine.clock, "cost", None)
+                    if not self.frames_per_dp and cost is not None and cost.frames_per_dp not in (None, said):
+                        said = cost.frames_per_dp
+                        self.log(f"时钟：这一局 {said} 帧回 1 费" + ("（回费减慢了）" if said > 30 else ""))
                     r = snap.reading
                     src = getattr(r.source, "value", str(r.source))
                     frame = snap.adjusted_total_frame if src != "idle" else None

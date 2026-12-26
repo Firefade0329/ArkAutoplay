@@ -460,7 +460,7 @@ class SpeedFromTheClock(unittest.TestCase):
 class ClockThread(unittest.TestCase):
     """SealClock 的后台线程，截图和费用尺是假的。"""
 
-    def run_clock(self, snaps, hz=None, ck=None, at={}, backend=None):
+    def run_clock(self, snaps, hz=None, ck=None, at={}, backend=None, cost=None):
         """snaps：每次截图费用尺给的 (来源, 帧, 停着)。at：第几次截图时做什么。返回 (每次截图的时刻, 时钟, 告诉费用尺的关卡)。"""
         import time
 
@@ -483,7 +483,7 @@ class ClockThread(unittest.TestCase):
             return SimpleNamespace(reading=SimpleNamespace(source=src, in_battle=src != "idle", is_paused=paused, note="", total_frame=frame),
                                    adjusted_total_frame=frame)
         backend.grab_frame.side_effect, engine.step_frame.side_effect = grab, step
-        engine.clock.active_ui_scaler = 0.9
+        engine.clock.active_ui_scaler, engine.clock.cost = 0.9, cost
         engine.needs_direction_rows = False
         ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
         with mock.patch.object(C.SpeedLook, "read", lambda _s, _f, scale: 2 if scale == 0.9 else None):
@@ -502,6 +502,19 @@ class ClockThread(unittest.TestCase):
                               at={3: lambda: ck.set_stage(False, 1.0), 6: lambda: ck.set_stage(True)})[2]
         self.assertEqual(told, [(True, 1.0), (False, None)])
         self.assertEqual(self.run_clock([("orange_seal", 1, False)] * 3, hz=1000)[2], [])      # 涤墨：什么都不用说
+
+    def test_a_slow_contract_is_said_once(self):
+        """没写明每费几帧时，费用尺认出来是多少，日志说一次；平常的 30 不说，写明了也不说。"""
+        cost = SimpleNamespace(frames_per_dp=None)
+
+        def is_now(n):
+            return lambda: setattr(cost, "frames_per_dp", n)
+        for given, want in ((None, ["时钟：这一局 120 帧回 1 费（回费减慢了）", "时钟：这一局 30 帧回 1 费"]), (120, [])):
+            said = []
+            ck = C.SealClock(log=lambda m: said.append(str(m)), seal_bar=False, ui=0.9, frames_per_dp=given)
+            self.run_clock([("cost_bar", 1, False)] * 12, hz=1000, ck=ck, cost=cost,
+                           at={2: is_now(30), 4: is_now(120), 7: is_now(None), 8: is_now(120), 10: is_now(30)})
+            self.assertEqual((ck.error, [m for m in said if "回 1 费" in m]), (None, want))
 
     def test_the_cost_rows_are_captured_only_without_a_seal_bar(self):
         from ark_costruler.capture.registry import cost_clock_rois

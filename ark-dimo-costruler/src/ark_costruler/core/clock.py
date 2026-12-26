@@ -98,6 +98,7 @@ class OrangeClock:
         self._alt_switch_hits: int = 0
         self.seal_bar: bool = True  # False: the stage has no seal bar (use_costbar_only)
         self.cost: CostClock | None = None  # counts the frames then
+        self.cost_frames_per_dp: int | None = None  # None: that clock finds out at the opening of every battle
         self.game_speed: int | None = None  # 1 / 2 as last read by the caller; only used while DP is full
         self.active_seal_roi: Rect = profile.seal_bar_roi
         self.active_cost_roi: Rect = profile.cost_bar_roi
@@ -279,7 +280,7 @@ class OrangeClock:
             else:
                 self.cost.reset()
         if self.cost is None:
-            self.cost = CostClock(self.active_cost_roi.width, self.costbar.lead_px, frames_per_dp=self.costbar.frames_per_dp)
+            self.cost = CostClock(self.active_cost_roi.width, self.costbar.lead_px, frames_per_dp=self.cost_frames_per_dp)
         self._was_in_battle = True
         cost = self.cost
         self.latest_frame = cost.step(seen, frame.timestamp_s, running=running, speed=self.game_speed)
@@ -292,7 +293,7 @@ class OrangeClock:
             is_flaky=not cost.exact,
             costbar_px=seen.px,
             note="joined_midway" if cost.joined else "dp_full" if cost.full else "" if cost.exact
-            else "estimated_since_dp_full" if cost.was_full else "estimated",
+            else "estimated_since_dp_full" if cost.was_full else "estimated_boost" if cost.blurred else "estimated",
         )
 
     def install_lut(self, lut: SealBarLUT) -> None:

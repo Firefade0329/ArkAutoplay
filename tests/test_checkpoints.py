@@ -415,6 +415,7 @@ class GuardFlow(unittest.TestCase):
         engine.step_frame.side_effect = step
         engine.tick.side_effect = done
         backend.grab_frame.return_value = Frame(width=1920, height=1080, timestamp_s=1.0, pixel_format="rgb", pixels=self.battle)
+        engine.clock.cost = None
         ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
         ck._run()
         self.assertEqual(observed, [True])
@@ -441,6 +442,7 @@ class GuardFlow(unittest.TestCase):
             engine = mock.Mock()
             engine.step_frame.return_value = SimpleNamespace(adjusted_total_frame=50, reading=SimpleNamespace(
                 source="orange_seal", in_battle=False, is_paused=False, note=""))
+            engine.clock.cost = None
             ck._build = lambda: (resolve_profile("pc_1080p", None), backend, engine)
             ck._run()
             self.assertEqual((ck.error, probe.lost), (None, lost))

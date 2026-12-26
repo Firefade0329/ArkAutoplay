@@ -110,6 +110,18 @@ class RunPoints(unittest.TestCase):
         self.assertEqual(sum("按时间推的" in str(x) for x in self.logs), 1)
         self.assertEqual(rep["info"]["estimated_at"], 41)
 
+    def test_an_operator_that_speeds_up_a_slow_contract_is_said_once(self):
+        latest = self.game.latest
+
+        def read():
+            r = latest()
+            return replace(r, source="cost_bar", note="estimated_boost", flaky=True) if r.frame and r.frame > 40 else replace(r, source="cost_bar")
+        self.game.latest = read
+        rep = self.play(count=1)
+        self.assertEqual((rep["result"], rep["info"]["boost_at"]), ("完成", 41))
+        self.assertEqual(sum("忍冬加速" in str(x) for x in self.logs), 1)
+        self.assertNotIn("estimated_at", rep["info"])
+
     def test_stop_then_resume_does_the_untouched_group_once(self):
         first = self.play(stop_at=2)
         self.assertEqual(first["end"], "checkpoint")

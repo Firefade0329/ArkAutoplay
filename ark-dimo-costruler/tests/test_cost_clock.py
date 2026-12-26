@@ -9,6 +9,10 @@ the pause button say the game runs: 30 a second at 1x, 60 at 2x.
 
 ``data/cost_clock_live_battle_1080p.json.gz`` is stage 1-7 again (2026-12-26, same PC), recorded while the clock ran next
 to the game, all of it at 1x: the clock on the live picture ended two frames ahead of the same clock on the recording.
+
+``data/cost_clock_slow_contract_1080p.json.gz`` is H5-1 with the tag "natural DP recovery -75%" (2026-12-26, same PC): 120
+frames a point, Closure below zero, Vulpisfoglia for part of it. ``frames`` holds the frame of every picture, worked out over
+the whole recording at once: there a frame puts the bar at floor(progress * 168.25 - 6.58), to the pixel.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from ark_costruler.types import ClockSource, Frame
 
 DATA = Path(__file__).parent / "data" / "cost_clock_two_battles_1080p.json.gz"
 LIVE = Path(__file__).parent / "data" / "cost_clock_live_battle_1080p.json.gz"
+SLOW = Path(__file__).parent / "data" / "cost_clock_slow_contract_1080p.json.gz"
 PROFILE = resolve_profile("pc_1080p", None)
 ROI, LEAD = PROFILE.cost_bar_roi, PROFILE.cost_bar_lead_px
 
@@ -38,7 +43,7 @@ def load(path=DATA):
 
 def pictures(name):
     """[(t, look, button, speed)] of one recorded battle, 60 pictures a second."""
-    battle = {**load()["battles"], **load(LIVE)["battles"]}[name]
+    battle = {**load()["battles"], **load(LIVE)["battles"], **load(SLOW)["battles"]}[name]
     t, out = battle["t0"], []
     for count, hud, full, px, started, negative, button, speed, number in battle["runs"]:
         seen = CostLook(bool(hud), bool(full), px, None if started is None else bool(started),
@@ -49,9 +54,9 @@ def pictures(name):
     return out
 
 
-def replay(name, *, tell_speed=True):
+def replay(name, *, tell_speed=True, frames_per_dp=30):
     """Feed one battle; return (clock, [(t, frame, button, speed, exact, look)])."""
-    clock, out = CostClock(ROI.width, LEAD), []
+    clock, out = CostClock(ROI.width, LEAD, frames_per_dp=frames_per_dp), []
     for t, seen, button, speed in pictures(name):
         running = None if button is None else bool(button)
         frame = clock.step(seen, t, running=running, speed=speed or None if tell_speed else None)
@@ -359,6 +364,113 @@ class ClientRules(unittest.TestCase):
         self.assertAlmostEqual(clock.frame, at + 39, delta=1)
 
 
+class SlowContracts(unittest.TestCase):
+    """Contracts and tags that slow natural recovery down: 60, 90 or 120 frames a point, found out by the clock itself."""
+
+    def recording(self, frames_per_dp=None):
+        clock, out = replay("H5-1", frames_per_dp=frames_per_dp)
+        truth = [f for n, f in load(SLOW)["battles"]["H5-1"]["frames"] for _ in range(n)]
+        self.assertEqual(len(out), len(truth))
+        return clock, [(want, got[1] - want, got[4]) for want, got in zip(truth, out)]
+
+    def test_the_recorded_contract_with_closure_below_zero(self):
+        clock, off = self.recording()
+        self.assertEqual(clock.frames_per_dp, 120)
+        before = [(want, d, exact) for want, d, exact in off if 10 <= want < 420]      # known from frame 9; Vulpisfoglia comes at 425
+        self.assertGreater(sum(abs(d) <= 1 for _, d, _ in before) / len(before), 0.98)
+        self.assertLessEqual(max(abs(d) for _, d, _ in before), 2)
+        self.assertTrue(all(exact for *_, exact in before))
+
+    def test_a_faster_recovery_on_top_of_it_is_noticed_and_said(self):
+        clock, off = self.recording()
+        self.assertLessEqual(max(abs(d) for want, d, _ in off if want >= 10), 12)      # was 160 at the end
+        self.assertEqual((clock.boost, clock.blurred, clock.exact), (1.0, True, False))   # she left at frame 1768
+        gone = [d for want, d, _ in off if want > 1850]
+        self.assertLessEqual(max(gone) - min(gone), 4)                                 # nothing adds up without her
+
+    def boosted(self, boost, *, slow_motion=False):
+        """A quarter of the recovery with a boost from frame 60 on, at 1x; (clock, the boosts it went through)."""
+        game, clock, t, went = Game(period_s=4.0), CostClock(ROI.width, LEAD, frames_per_dp=None), 0.0, []
+        while game.frame < 1500:
+            crawl = slow_motion and game.frame > 700 and game.frame % 50 < 3    # a unit is clicked: the button still shows
+            for _ in range(10 if crawl else 2):
+                t += 1 / 60
+                clock.step(game.look(), t, running=True, speed=1)
+                if not went or went[-1] != clock.boost:
+                    went.append(clock.boost)
+            game.tick()
+            if game.frame == 60:
+                game.boost = boost
+        return clock, went
+
+    def test_which_boost_it_is(self):
+        for boost in (1.10, 1.13, 1.15):
+            self.assertEqual(self.boosted(boost)[0].boost, boost)
+
+    def test_slow_motion_is_not_taken_for_an_operator_that_left(self):
+        self.assertEqual(self.boosted(1.15, slow_motion=True)[1][-1], 1.15)
+        self.assertNotIn(1.0, self.boosted(1.15, slow_motion=True)[1][1:])
+
+    def test_battles_without_a_contract_are_counted_as_before(self):
+        for name in (*load()["battles"], *load(LIVE)["battles"]):
+            clock, found = replay(name, frames_per_dp=None)
+            self.assertEqual(clock.frames_per_dp, 30, name)
+            self.assertEqual([r[1] for r in found], [r[1] for r in replay(name)[1]], name)
+
+    def play(self, period_s, speed, seed, *, step_from=None, hitch=None, looks=1.0):
+        """An opening looked at 57 times a second, off the beat. (clock, [(frame, counted)])"""
+        rnd, game = random.Random(seed), Game(period_s=period_s)
+        clock, t, out = CostClock(ROI.width, LEAD, frames_per_dp=None), 0.0, []
+
+        def see(running):
+            out.append((game.frame, clock.step(game.look(), t, running=running, speed=speed if running is not None else None)))
+            clock.watch_opening(1 / 60, running)
+
+        for _ in range(90):
+            t += 1 / 60
+            see(None)
+        button, due = t + rnd.uniform(1, 3) / 30 / speed, t
+        while game.frame < 240:
+            t += rnd.uniform(0.0155, 0.0185) * looks
+            if step_from is not None and game.frame >= step_from:
+                step_from = None
+                for _ in range(5):                           # paused, one frame at a time
+                    for _ in range(6):
+                        t += 1 / 60
+                        see(False)
+                    game.tick()
+                due = t + 1 / 30 / speed
+            if hitch and game.frame >= hitch[0]:
+                due, hitch = due + hitch[1], None
+            while due <= t:
+                game.tick()
+                due += 1 / 30 / speed
+            see(True if t >= button else None)
+        return clock, out
+
+    def test_every_recovery_speed_is_found_at_the_opening(self):
+        for period_s, want in ((1.0, 30), (2.0, 60), (3.0, 90), (4.0, 120)):
+            for speed in (1, 2):
+                for how in ({}, {"step_from": 3}, {"step_from": 7}, {"hitch": (4, 0.3)}, {"hitch": (10, 0.1)}, {"looks": 2.0}):
+                    for seed in range(4):
+                        clock, out = self.play(period_s, speed, seed, **how)
+                        self.assertEqual(clock.frames_per_dp, want, (speed, how, seed))
+                        self.assertLessEqual(max(abs(a - b) for a, b in out if a >= 24), 2, (want, speed, how, seed))
+
+    def test_the_next_battle_is_looked_at_anew(self):
+        clock, _ = self.play(4.0, 1, 0)
+        clock.reset()
+        self.assertIsNone(clock.frames_per_dp)
+        game, t = Game(), 100.0
+        for i in range(400):
+            t += 1 / 60
+            got = clock.step(game.look(), t, running=None if i < 90 else True)
+            self.assertEqual(got, game.frame)
+            if i >= 90 and i % 2:
+                game.tick()
+        self.assertEqual(clock.frames_per_dp, 30)
+
+
 class WholeClock(unittest.TestCase):
     """OrangeClock told that the stage has no seal bar: battle on and off, menu, new battle."""
 
@@ -394,6 +506,13 @@ class WholeClock(unittest.TestCase):
         self.assertEqual((got[-1].total_frame, got[-1].source, got[-1].in_battle), (119, ClockSource.COST_BAR, True))
         got = self.show(CostLook(True, False, None, None, False, ()), 0.2)
         self.assertEqual({(r.total_frame, r.source) for r in got}, {(119, ClockSource.COST_COVERED)})
+
+    def test_a_slow_contract_needs_no_setting(self):
+        game = Game(period_s=4.0)
+        self.opening(game)
+        got = self.show(game.look, 20, tick=game.tick)
+        self.assertEqual((self.clock.cost.frames_per_dp, got[-1].is_flaky), (120, False))
+        self.assertLessEqual(abs(got[-1].total_frame - game.frame), 1)
 
     def test_a_menu_keeps_the_count_and_a_new_battle_starts_over(self):
         for run in (100, 119, 120, 121, 135, 148, 500):      # wherever in the point the menu opens

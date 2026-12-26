@@ -7,6 +7,7 @@ the bar shows the elapsed share of the period. What changes the speed, and what 
 - plain: 5.61 px a frame, 30 frames a DP, one frame more about every eleventh DP (fixed-point rounding);
 - DP below zero (Closure): half speed;
 - an operator on the field with "natural DP recovery +x%" (Vulpisfoglia 10/13/15%): x% faster; both multiply;
+- contracts and tags leave a half, a third or a quarter of it; how much is read from the first steps of the bar;
 - DP at the maximum: the bar turns grey with "MAX" on it, the timer is cleared and stands still;
 - the direction wheel dims bar and number to about 60%; the pause menu hides both behind a blur.
 
@@ -21,7 +22,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from math import ceil
+from math import ceil, log
 
 from ark_costruler.core.color import PixelStrip, extract_row_rgb
 from ark_costruler.core.pause_button import ui_unit
@@ -43,6 +44,12 @@ TIME_COST_PX = 2.0          # (below zero a step is only 2.8 px), a frame off fr
 CLEAR_STEP_PX = 2.5         # a step this long is told by the bar alone; shorter ones (slow contracts) say nothing about speed
 SLACK_PX = 0.5              # differences up to this are pixel rounding
 BOOSTS = (1.0, 1.15, 1.13, 1.10)   # speeds seen in the client's data; tried when the one learned so far does not fit
+BASES = (1.0, 1 / 2, 1 / 3, 1 / 4)  # recovery left by contracts and tags: none, -50%, -2/3, -75%
+OPEN_SHIFT = -1.1           # in the first point the bar ends this far from where it should (-0.8 recorded, -1.4 live)
+OPEN_JUMPS = 3              # the size of a frame's step is believed after this many steps ...
+OPEN_PX = 60                # ... and settled when they add up to this many pixels
+WALL_NOISE = 0.07           # bar against real time: a pixel and a frame may be this large a share of the stretch
+WALL_FINE = 0.012           # and to tell one operator's boost from another's
 RUN_FPS = 60.0              # logic frames per second at 2x
 SLOW_FPS = 6.0              # and at 0.2x: a unit or card is picked up, which also hides the pause button
 SAME_NUMBER = 0.12          # share of the number's scanline that may differ when a menu closes again
@@ -145,15 +152,20 @@ def _bar(row, white) -> tuple[int | None, bool, bool | None]:
 class CostClock:
     """Counts logic frames from the DP bar. ``step`` takes one look; ``frame`` is the count since the battle began."""
 
-    def __init__(self, width: int, lead: float, *, frames_per_dp: int = 30) -> None:
+    def __init__(self, width: int, lead: float, *, frames_per_dp: int | None = 30) -> None:
+        """``frames_per_dp``: None finds out from the first half second of every battle (30, 60, 90 or 120)."""
         self.width, self.lead = width, float(lead)
-        self.base = 30.0 / max(1, frames_per_dp)
+        self.find_base = frames_per_dp is None
+        self.base = 30.0 / max(1, frames_per_dp or 30)
         self.shift = 0.0                                     # how far this window's bar sits from where it should
         self.reset()
 
     def reset(self) -> None:
+        if self.find_base:
+            self.base = 1.0
         self.frame: int | None = None
         self.exact = True                                    # False: some frames were taken from real time
+        self.blurred = False                                 # an operator's boost came on top of a slow contract
         self.covered = False                                 # the bar could not be read just now
         self.full = self.was_full = False
         self.p = 0.0                                         # elapsed share of the period
@@ -173,6 +185,17 @@ class CostClock:
         self._pace: deque[tuple[float, int]] = deque(maxlen=90)
         self._fps = 30.0
         self._t: float | None = None                         # time of the last look
+        self._opening = self.find_base                       # still finding out how fast DP recovers here
+        self._jumps = [0, 0.0]                               # steps of the bar seen while finding out: pixels, frames
+        self._last: tuple[float, int] | None = None          # (time, px) of the look before
+        self._wall: deque[tuple[float, float]] = deque(maxlen=400)   # (time, bar) of a stretch at a known speed
+        self._laps = 0
+        self._wall_key = None
+
+    @property
+    def frames_per_dp(self) -> int | None:
+        """Plain recovery here: 30, or 60, 90, 120 where a contract slows it down. None: not known yet."""
+        return None if self.frame is None or self._opening else int(round(30 / self.base))
 
     # -- geometry
     def _px(self, p: float) -> float:
@@ -239,6 +262,8 @@ class CostClock:
             self._leave_max()
         self._number = seen.number
         negative = self.negative if seen.negative is None else seen.negative
+        if self._opening:
+            self._find_base(seen, negative, t, speed)
         most = min(2 + ceil(self._most), 400)
         found = self._count(seen, negative, most)
         if found is None and most <= 8:
@@ -262,11 +287,34 @@ class CostClock:
             (t0, f0), (t1, f1) = self._pace[0], self._pace[-1]
             if t1 - t0 > 0.2:
                 self._fps = 60.0 if (f1 - f0) / (t1 - t0) > 45.0 else 30.0
+            self._against_the_wall(seen, t, speed)
         else:
             self._pace.clear()
             if running is False:
                 self._due = 0.0                              # a single step out of a pause owes nothing to the one before
         return self.frame
+
+    def _find_base(self, seen: CostLook, negative: bool, t: float, speed: int | None) -> None:
+        """The opening: how far does one frame move the bar? Looks are hardly ever more than a frame apart, so every step
+        that is seen is one frame, however long the game takes for it. Until some are seen it counts as plain recovery."""
+        whole = seen.px and seen.px < self.width - 4 and not negative
+        last, self._last = self._last, (t, seen.px) if whole else None
+        if last is None or not whole or seen.px <= last[1] or t - last[0] > 0.1:
+            return
+        jumps = self._jumps
+        jumps[0] += seen.px - last[1]
+        jumps[1] += max(1.0, (t - last[0]) * 30.0 * (speed or 1))
+        if jumps[1] < OPEN_JUMPS:
+            return
+        full = STEP * (self.width + self.lead)
+        base = min(BASES, key=lambda b: abs(log(jumps[0] / jumps[1] / (full * b))))
+        if base != self.base:
+            self.base, self.shift, self._learn = base, OPEN_SHIFT, 0
+            self.frame = int(round((seen.px + self.lead - OPEN_SHIFT) / (full * base)))
+            self.p, self._due, self._most, self._misfit = self.frame * STEP * base, 0.0, 0.0, 0
+            self._hidden = False
+            self._trail.clear()
+        self._opening = jumps[0] < OPEN_PX
 
     def _start(self, seen: CostLook) -> int | None:
         if not seen.hud or seen.px is None:
@@ -341,6 +389,7 @@ class CostClock:
         if negative != self.negative or n > 8:
             self._trail.clear()                              # another speed, or a stretch nobody saw
         self.frame += n
+        self._laps += laps
         self.p, self.negative = p, negative
         self._hidden = seen.px == 0
         self.covered, self._misfit, self._most = False, 0, 0.0
@@ -374,6 +423,43 @@ class CostClock:
             whole = speed(self._trail[0])
             known = min(BOOSTS, key=lambda v: abs(v - whole))
             self.boost = known if abs(known - whole) < 0.012 * known else whole
+
+    def _against_the_wall(self, seen: CostLook, t: float, speed: int | None) -> None:
+        """Slow contracts: a frame moves the bar by a pixel or two, so the bar alone cannot tell more frames from longer
+        ones. Real time can, over a straight stretch at a known speed. It takes a second or so to notice that an operator
+        that speeds recovery up came or went; the few frames that costs are not made up for."""
+        wall, key = self._wall, (speed, self.negative)
+        if not speed or self._step_px(False) / self.boost >= CLEAR_STEP_PX:
+            wall.clear()
+            return
+        if not 4 <= seen.px <= self.width - 4:
+            return                                           # between two points the bar hides a few frames
+        at = seen.px + self._laps * (self.width + self.lead)
+        if wall and (key != self._wall_key or at < wall[-1][1] or t - wall[-1][0] > 0.5):
+            wall.clear()
+        self._wall_key = key
+        wall.append((t, at))
+        fps = 30.0 * speed
+        unit = STEP * self.base * (NEGATIVE if self.negative else 1.0) * (self.width + self.lead) * fps
+
+        def noise(x):
+            return 1 / max(1.0, at - x[1]) + 1 / max(1.0, (t - x[0]) * fps)
+
+        near = next((x for x in reversed(wall) if noise(x) <= WALL_NOISE), None)
+        for start, room in ((near, WALL_NOISE + 0.01), (wall[0] if noise(wall[0]) <= WALL_FINE else None, 0.008)):
+            if start is None:
+                continue
+            t0, x0 = start
+            pace = (at - x0) / (t - t0)                      # pixels a second
+            known = min(BOOSTS, key=lambda v: abs(v - pace / unit))
+            if known == self.boost or abs(pace / unit / self.boost - 1) < room or abs(pace / unit - known) > 0.05:
+                continue
+            if any(abs(x0 + pace * (a - t0) - b) > 2.0 for a, b in wall if a >= t0):
+                continue                                     # not straight: slow motion or a hitch in between
+            self.boost = known
+            self.blurred, self.exact = True, False           # noticed a moment late
+            wall.clear()
+            return
 
     # -- DP at the maximum
     def _at_max(self, dt: float, running: bool | None, speed: int | None, seen: CostLook) -> int:

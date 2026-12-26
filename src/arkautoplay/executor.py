@@ -448,6 +448,9 @@ class Executor:
             if r.flaky and r.source == "cost_bar" and r.note == "estimated" and "estimated_at" not in self.info:
                 self.info["estimated_at"] = r.frame
                 self.log(f"注意：费用条被挡住太久，走了几格是按时间推的（到第 {r.frame} 帧）：这一局后面的帧可能差整格费用（30 帧）")
+            if r.flaky and r.source == "cost_bar" and r.note == "estimated_boost" and "boost_at" not in self.info:
+                self.info["boost_at"] = r.frame
+                self.log(f"注意：回费减慢的合约里又有忍冬加速（第 {r.frame} 帧认出来的）：这一局后面的帧可能差十来帧")
         return r
 
     @property
