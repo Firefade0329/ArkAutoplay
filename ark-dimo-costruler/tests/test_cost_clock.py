@@ -488,6 +488,34 @@ class SlowContracts(unittest.TestCase):
             clock.step(game.look(), t, running=True, speed=2)
         self.assertEqual(clock.boost, 1.10)
 
+    def test_early_debt_does_not_restart_the_count_when_the_debt_is_paid(self):
+        """A deployment in the opening pause can put DP below zero before three jumps have been seen."""
+        for period in (4, 3, 2, 1):
+            for speed in (1, 2):
+                game, clock = Game(period_s=period), CostClock(ROI.width, LEAD, frames_per_dp=None)
+                t, prev = 0.0, 0
+                for _ in range(90):
+                    t += 1 / 60
+                    clock.step(game.look(), t, running=None)
+                for f in range(620):
+                    if f == 6:
+                        for i in range(60):
+                            if i == 30:
+                                game.cost = -2
+                            t += 1 / 60
+                            clock.step(game.look(), t, running=False, speed=speed)
+                    for _ in range(2 // speed):
+                        t += 1 / 60
+                        got = clock.step(game.look(), t, running=True, speed=speed)
+                        self.assertGreaterEqual(got, prev - 1, (period, speed, f))
+                        prev = got
+                    if f == 80:
+                        self.assertEqual(clock.frames_per_dp, period * 30, (period, speed))
+                    if f > 80 and 6 <= game.look().px <= 155:
+                        self.assertLessEqual(abs(f - got), 3, (period, speed, f))
+                    game.tick()
+                self.assertGreaterEqual(game.cost, 0)
+
     def test_the_next_battle_is_looked_at_anew(self):
         clock, _ = self.play(4.0, 1, 0)
         clock.reset()

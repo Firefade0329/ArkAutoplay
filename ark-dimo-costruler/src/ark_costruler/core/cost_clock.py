@@ -187,6 +187,8 @@ class CostClock:
         self._t: float | None = None                         # time of the last look
         self._opening = self.find_base                       # still finding out how fast DP recovers here
         self._jumps = [0, 0.0]                               # steps of the bar seen while finding out: pixels, frames
+        self._debt_at: float | None = None                   # position before the opening deployment, in pixels
+        self._debt_time = 0.0                                # time at half recovery, in logic frames
         self._last: tuple[float, int] | None = None          # (time, px) of the look before
         self._wall: deque[tuple[float, float]] = deque(maxlen=400)   # (time, bar) of a stretch at a known speed
         self._laps = 0
@@ -296,28 +298,56 @@ class CostClock:
 
     def _find_base(self, seen: CostLook, negative: bool, t: float, speed: int | None, running: bool | None) -> None:
         """The opening: how far does one frame move the bar? Until some jumps are seen it counts as plain recovery."""
-        whole = seen.px and seen.px < self.width - 4 and not negative
+        # A deployment before the first few jumps can put DP below zero. Waiting for it to go positive again
+        # would set the frame from the bar after several turns, losing all the turns already counted.
+        if negative != (self._debt_at is not None):
+            if not negative and self._jumps[1] >= OPEN_JUMPS:
+                self._opening = False                         # debt paid unusually early: keep the rate just learned
+                return
+            self._debt_at = (seen.px + self.lead - OPEN_SHIFT if seen.px else self.lead / 2) if negative else None
+            self._last = None
+            self._jumps = [0, 0.0]
+            self._debt_time = 0.0
+        whole = seen.px and seen.px < self.width - 4
         # A 30 Hz game at 2x shows two frames at once. Measure from the first copy of the picture, not the
         # duplicate just before the next jump. Do not count time spent paused, in slow motion or in a hitch.
-        if (self._last and whole and running and speed == 2 and self._last[1] == seen.px
-                and t - self._last[0] < 1.5 / RUN_FPS):
+        if (self._last and whole and running and self._last[1] == seen.px
+                and (negative or speed == 2 and t - self._last[0] < 1.5 / RUN_FPS)):
             return
         last, self._last = self._last, (t, seen.px) if whole else None
-        if last is None or not whole or seen.px <= last[1] or t - last[0] > 0.1:
+        if last is None or not whole or t - last[0] > 0.1:
+            return
+        elapsed = (t - last[0]) * 30.0 * (speed or 1)
+        if seen.px <= last[1]:
             return
         jumps = self._jumps
-        jumps[0] += seen.px - last[1]
-        jumps[1] += max(1.0, (t - last[0]) * 30.0 * (speed or 1))
+        jumps[0] += (seen.px - last[1]) * (2 if negative else 1)
+        jumps[1] += 1 if negative else max(1.0, elapsed)
+        if negative:
+            self._debt_time += elapsed if running else 1
         if jumps[1] < OPEN_JUMPS:
             return
         full = STEP * (self.width + self.lead)
         # At 2x a half-pixel of rounding in the first few jumps can make us overcount and then jump backwards.
-        distance = jumps[0] + (SLACK_PX if speed == 2 else 0)
-        base = min(BASES, key=lambda b: abs(log(distance / jumps[1] / (full * b))))
+        distance = jumps[0] + (SLACK_PX if speed == 2 or negative else 0)
+        # Below zero even a whole frame can be invisible (0.7 px at 120 frames per DP). Include the time
+        # between jumps, allowing one render of uncertainty at the endpoints.
+        frames = max(jumps[1], self._debt_time - (speed or 1))
+        base = min(BASES, key=lambda b: abs(log(distance / frames / (full * b))))
+        # Rounded endpoints can differ by one pixel. Below zero one step can also round away entirely.
+        # Changing back and forth on that evidence would make the clock go backwards in a running battle.
+        expected = full * self.base * max(jumps[1], self._debt_time)
+        if base > self.base and jumps[0] <= expected + (2 * (1 + SLACK_PX) if negative else 1):
+            base = self.base
         if base != self.base:
             self.base, self.shift, self._learn = base, OPEN_SHIFT, 0
-            self.frame = int(round((seen.px + self.lead - OPEN_SHIFT) / (full * base)))
-            self.p, self._due, self._most, self._misfit = self.frame * STEP * base, 0.0, 0.0, 0
+            progress = seen.px + self.lead - OPEN_SHIFT
+            steps = 2 * progress - self._debt_at if negative else progress
+            if negative and self._debt_at < self.lead:
+                self.exact = False                           # change of sign before the first readable position
+            self.frame = int(round(steps / (full * base)))
+            self.p = progress / (self.width + self.lead) if negative else self.frame * STEP * base
+            self._due, self._most, self._misfit = 0.0, 0.0, 0
             self._hidden = False
             self._trail.clear()
         self._opening = jumps[0] < OPEN_PX
