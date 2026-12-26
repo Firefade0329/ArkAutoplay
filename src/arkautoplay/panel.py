@@ -633,6 +633,8 @@ class Panel:
         """换了游戏窗口或者时钟：以前看到的都不算数，许可作废。"""
         self.track = FrameTrack(self.track.cycle)
         self._revoke("换了游戏窗口或者时钟重新连过")
+        if self.watch is not None:
+            self._new_watch()                                 # 报轴另记圈数和报过的组，不能从上一个窗口接着算
 
     def _follow_game(self):
         """默认就在报轴，没有“开始”可点：先开程序后开游戏、游戏重开过，都要自己连上。窗口没变就什么都不做（时钟坏了也不在这里反复重连）。

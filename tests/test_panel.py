@@ -968,6 +968,20 @@ class NextRound(unittest.TestCase):
             self.p.choose_window()
             self.assertEqual(front, [22])                # 没切到已被替换的那个游戏
 
+    def test_switching_games_does_not_add_the_previous_windows_laps(self):
+        self.p.check_axis()
+        self.p.v_beep.set(False)
+
+        def feed(t, f):
+            return self.p.watch.feed(self.Reading(f, True, True, "orange_seal", t))[0]
+
+        feed(100, 1210)
+        self.assertEqual(feed(101, 1210), 1210)
+        self.p._changed_game()
+        feed(102, 20)
+        feed(102.1, 20)
+        self.assertEqual(feed(103, 20), 20)
+
     def test_the_clock_is_told_which_stage_the_axis_is_for(self):
         """换成别的关的轴：时钟不看印章条、照游戏设置里的界面缩放读，读不到用选单里填的；换回涤墨照旧。"""
         from arkautoplay import cli
