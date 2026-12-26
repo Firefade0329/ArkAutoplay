@@ -293,6 +293,23 @@ class ClientRules(unittest.TestCase):
                 wrong.append(clock.frame - game.frame)
             self.assertEqual(wrong, [0] * 8, boost)
 
+    def test_an_opening_that_fades_in_is_still_the_opening(self):
+        """While the screen fades in, the faint pixels left of the bar say neither yes nor no for a few pictures (recorded
+        2026-12-26, 0.2 s in). No time goes by before the pause button is there: that is still frame 0 of a battle seen whole."""
+        for at in (6, 12, 30, 60):
+            game, clock, got = Game(), CostClock(ROI.width, LEAD), []
+            unsure = CostLook(True, False, 0, None, False, game.look().number)
+            for i in range(93):                              # 1.55 s at frame 0, no pause button yet
+                got.append(clock.step(unsure if at <= i < at + 4 else game.look(), i / 60, running=None))
+                clock.watch_opening(1 / 60, None)
+            self.assertEqual(set(got), {0}, at)
+            for i in range(93, 213):
+                game.tick() if i % 2 else None
+                running = True if game.frame > 1 else None
+                got.append(clock.step(game.look(), i / 60, running=running))
+                clock.watch_opening(1 / 60, running)
+            self.assertEqual((got[-1], game.frame, clock.exact, clock.joined), (60, 60, True, False), at)
+
     def test_a_covered_bar_is_counted_over(self):
         """Covered for more than a turn, only real time says how many turns it were: right, but no longer sure."""
         for gap, sure in ((3, True), (20, True), (47, False), (95, False)):

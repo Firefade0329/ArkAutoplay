@@ -1027,7 +1027,7 @@ class Panel:
             self.log(f"轴 {Path(p).name}：{len(ax.steps)} 步 / {len(ax.groups())} 组，卡栏 {' '.join(names.display(c) for c in ax.bar)}")
             if not stages.has_seal_bar(ax.level_id):
                 self.log("注意：这一关没有印章条，时钟数的是费用条。费用满 99 以后没有东西能数帧，那之后的时间是推的，可能差几帧；"
-                         "Auto 在涤墨以外的关还没在真机上验证过")
+                         "涤墨以外的关真机上只试过一局 1-7")
         if not errs and ax.groups():
             if check_points and self.v_mode.get() == "live" and self.v_points.get().strip():
                 groups = ax.groups()

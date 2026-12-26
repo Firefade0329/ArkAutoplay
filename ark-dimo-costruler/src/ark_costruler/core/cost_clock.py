@@ -165,7 +165,7 @@ class CostClock:
         self._due = self._most = 0.0                         # frames since the last one counted: by real time, at most
         self._rate = 0.0                                     # frames a second at the last look
         self._hidden = True                                  # the bar was empty in the last picture
-        self._shown = True                                   # what the pause button showed last
+        self._shown = False                                  # what the pause button showed last (not running before it is there)
         self._misfit = 0
         self._learn = 0
         self._trail: deque[tuple[int, float]] = deque(maxlen=240)   # (frame, bar position) within one turn
@@ -225,7 +225,7 @@ class CostClock:
         rate = 0.0
         if running or running is None and seen.hud:          # with the DP panel gone as well it is a menu: time stands still
             self._most += min(dt, 1.0) * (RUN_FPS if running else SLOW_FPS) * 1.25
-            if self._shown:                                  # picked up during a pause: most likely still paused
+            if self._shown:                                  # picked up in a pause or still opening: no time goes by
                 rate = self._fps if running else SLOW_FPS
         self._due += min(dt, 1.0) * (self._rate + rate) / 2  # the speed changed somewhere between the two pictures
         self._rate = rate
