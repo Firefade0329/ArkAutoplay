@@ -171,8 +171,7 @@ class Panel:
                   self.v_smart, self.v_speed_up, self.v_speed_back):
             v.trace_add("write", lambda *_a: self._revoke("改了设置"))
         self.v_axis.trace_add("write", lambda *_a: self.v_points.set(""))
-        for v in (self.v_ui, self.v_server):
-            v.trace_add("write", lambda *_a: self._tell_clock())
+        self.v_ui.trace_add("write", lambda *_a: self._tell_clock())
         for v in (self.v_offset, self.v_beep):                # 报轴的偏移、提示音改了：报轴重新照新的来
             v.trace_add("write", lambda *_a: self._new_watch())
         self.v_smart.trace_add("write", lambda *_a: self._show_speed_note())
@@ -426,6 +425,7 @@ class Panel:
         sid = gamesettings.chosen_server(self._legacy_server)
         if self.v_server.get() != self._server_label(sid):
             self.v_server.set(self._server_label(sid))
+            self._tell_clock()
         return sid
 
     @staticmethod
@@ -504,6 +504,7 @@ class Panel:
             self._server()
             return
         self._revoke("改了区服")
+        self._tell_clock()                                    # 选单变量先变，写完共享设置再读这个区服的界面缩放
         self.log(f"区服：{self.v_server.get()}（和费用尺记的是同一份）")
 
     @staticmethod

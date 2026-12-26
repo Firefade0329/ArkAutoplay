@@ -1003,6 +1003,18 @@ class NextRound(unittest.TestCase):
         self.p._poll()
         self.assertIn("这一关没有印章条", self.log())
 
+    def test_server_selection_updates_the_cost_clock_after_saving(self):
+        from arkautoplay import cli
+        told = []
+        self.p.clock.set_stage = lambda *a: told.append(a)
+        self.axis.write_text("关卡: 1-7\n90 暂停\n卡栏: 桃金娘\n", encoding="utf-8")
+        with self.mock.patch.object(cli, "game_ui", lambda h, sid: 1.0 if sid == "jp" else 0.9):
+            self.assertIsNotNone(self.p.check_axis(), self.p.axis_errs)
+            self.assertEqual(told[-1], (False, 0.9))
+            self.p.v_server.set(self.p._server_label("jp"))
+            self.p.choose_server()
+            self.assertEqual(told[-1], (False, 1.0))
+
     def test_cost_clock_dot_distinguishes_read_covered_and_estimated(self):
         from arkautoplay import window as W
         for source, flaky, color in (("cost_bar", False, W.CYAN), ("cost_covered", False, W.AMBER),
